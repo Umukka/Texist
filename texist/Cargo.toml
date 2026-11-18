@@ -8,6 +8,7 @@ license = "Apache-2.0"
 readme = "README.md"
 keywords = ["text", "rope", "anchors", "editor"]
 categories = ["text-processing", "data-structures"]
+repository = "https://codeberg.org/umukka/Texist.git"
 
 [dependencies]
 unyk = { version = "0.3.1", features = ["slab-array", "slab-pool", "rationals", "mem"]}
