@@ -1,0 +1,21 @@
+[package]
+name = "texist"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Text anchors and ropes backed by a Boundary Subdivision Tree"
+license = "Apache-2.0"
+readme = "README.md"
+keywords = ["text", "rope", "anchors", "editor"]
+categories = ["text-processing", "data-structures"]
+
+[dependencies]
+unyk = { version = "0.3.1", features = ["slab-array", "slab-pool", "rationals", "mem"]}
+
+[dev-dependencies]
+criterion = { version = "=0.5.1", features = ["html_reports"] }
+editor-core = "=0.4.1"
+
+[[bench]]
+name = "anchor_comparison"
+harness = false

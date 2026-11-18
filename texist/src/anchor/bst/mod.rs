@@ -1,0 +1,2533 @@
+//! Anchor and pair ownership on top of an implicit Boundary Subdivision Tree.
+//!
+//! Each stored anchor owns one boundary reference and one slot in that boundary's
+//! reverse membership list. A pair owns both endpoint anchors. Text deletion
+//! destroys selected anchors; selecting either pair endpoint destroys the whole
+//! pair. Sentinels resolve to document edges without stored anchor entries.
+//!
+//! Handles are model-local and cease to be usable after destruction. Their derived
+//! ordering compares allocation IDs; position ordering is provided by the model.
+
+pub mod structural;
+
+use crate::{
+    bst::{
+        BoundaryHandle, BoundaryQueryResult, Bst, BstBoundaryCursor, BytePosition, Left,
+        LineLookup, LineSummary, NodeIndex, Right, SizeIn, TextSegment,
+    },
+    model::{
+        AbsolutePosition, BoundsSpan, Extent, ExtentBatch, LineEnd, LineStart, OffsetSpan, Point,
+        PositionArrayBatch, Row, SortedAbsolutePositionBatch, SpanArrayBatch, TextOffset,
+        TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
+        anchor::{
+            AnchorAffinity, AnchorContainsRelation, AnchorDistance, AnchorHandle, AnchorModel,
+            AtRelation, BatchCreateAnchors, BatchCreatePairs, BetweenRelation,
+            CoincidentAnchorAccess, CoincidentAnchorsHandle, ContainsRelation, CreateAnchor,
+            CreatePair, DestroyAnchor, DestroyPair, PairAffinity, PairAnchors,
+            PairContainsRelation, PairHandle, PositionOperations, PositionQuery,
+            PositionQueryResult, PositionResolution, SpanOperations, SpanQuery, SpanQueryResult,
+            SpanResolution, SurroundingAnchors,
+        },
+        unit::{ByteUnit, TextUnit},
+    },
+};
+use std::{cmp, collections::HashSet, mem::MaybeUninit, num::NonZeroU32, ops::Range, slice};
+use unyk::{
+    collections::{SlabArray, SlabPool},
+    mem::OutputBuffer,
+};
+
+/// An anchor/pair model whose boundaries are stored in a generic BST.
+///
+/// Anchor affinity and ownership live here, independently of segment storage.
+/// Queries can enumerate coincident groups without allocating one result per
+/// anchor. Contained-pair queries can find candidates through those groups.
+pub struct AnchorBst<S: TextSegment> {
+    /// Structural storage, kept independent of anchor ownership and stickiness.
+    bst: Bst<S>,
+    /// Pool of live anchor ownership records.
+    anchors: SlabPool<AnchorEntry>,
+    /// Pool of records owning both endpoints of each live pair.
+    pairs: SlabPool<PairEntry>,
+    // Boundary IDs index this table; group membership is owned by AnchorBst.
+    /// Reverse lists indexed by boundary ID, containing all anchors sharing each cut.
+    coincident_anchors: SlabArray<Vec<Anchor>>,
+}
+
+/// One live anchor's boundary reference, reverse-list slot, affinity, and owner.
+#[derive(Debug, Clone)]
+struct AnchorEntry {
+    /// One structural boundary reference owned by this anchor.
+    boundary: BoundaryHandle,
+    /// This anchor's slot in the boundary's reverse list.
+    group_slot: usize,
+    /// Independent insertion stickiness and deletion-edge inclusion.
+    affinity: AnchorAffinity,
+    /// Direct ownership or the pair owning this endpoint.
+    user: AnchorUser,
+}
+
+/// An opaque group of anchors sharing a boundary. Membership can change, and
+/// the handle is valid only while at least one member remains in its model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct CoincidentAnchors(BoundaryHandle);
+
+impl CoincidentAnchorsHandle for CoincidentAnchors {}
+
+/// Normalize two intervals and return their nonempty overlap; touching endpoints yield None.
+fn intersect_intervals<T: Copy + Ord>(a: (T, T), b: (T, T)) -> Option<(T, T)> {
+    let start = a.0.min(a.1).max(b.0.min(b.1));
+    let end = a.0.max(a.1).min(b.0.max(b.1));
+    (start < end).then_some((start, end))
+}
+
+/// Normalize and unite touching or overlapping intervals.
+///
+/// Ignore an empty operand; two empty operands choose the earlier coordinate.
+/// Disjoint nonempty intervals yield None.
+fn unite_intervals<T: Copy + Ord>(a: (T, T), b: (T, T)) -> Option<(T, T)> {
+    let (a_start, a_end) = (a.0.min(a.1), a.0.max(a.1));
+    let (b_start, b_end) = (b.0.min(b.1), b.0.max(b.1));
+    if a_start == a_end {
+        return Some(if b_start == b_end {
+            let position = a_start.min(b_start);
+            (position, position)
+        } else {
+            (b_start, b_end)
+        });
+    }
+    if b_start == b_end {
+        return Some((a_start, a_end));
+    }
+    if a_start.max(b_start) > a_end.min(b_end) {
+        return None;
+    }
+    Some((a_start.min(b_start), a_end.max(b_end)))
+}
+
+fn offset_position<U: TextUnit>(base: AbsolutePosition<U>, offset: i32) -> AbsolutePosition<U> {
+    AbsolutePosition::new(
+        base.raw
+            .checked_add_signed(offset)
+            .expect("position is out of bounds"),
+    )
+}
+
+/// Test complete pair containment, including empty pairs only at positions in the nonempty query interval.
+fn pair_within_span(start: u32, end: u32, pair_start: u32, pair_end: u32) -> bool {
+    // Empty pairs are included only when their position is in [start, end).
+    start < end && start <= pair_start && pair_start < end && pair_end <= end
+}
+
+/// Test pair enclosure; an empty query uses half-open position containment.
+fn pair_encloses_span(start: u32, end: u32, pair_start: u32, pair_end: u32) -> bool {
+    pair_start <= start
+        && if start == end {
+            start < pair_end
+        } else {
+            end <= pair_end
+        }
+}
+
+/// Ownership of an anchor: direct caller ownership or one endpoint of a pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnchorUser {
+    /// The caller owns this anchor independently of any pair.
+    Direct,
+    /// This anchor is an endpoint owned by the specified pair.
+    Pair(Pair),
+}
+
+// Only a start cut whose entire group stays before inserted text can
+// participate in a leaf replacement without changing anchor ownership.
+fn preserves_start_cut<'a>(
+    anchors: &'a SlabPool<AnchorEntry>,
+    groups: &'a SlabArray<Vec<Anchor>>,
+) -> impl Fn(BoundaryHandle) -> bool + Copy + 'a {
+    move |boundary| {
+        groups.get_strict(boundary.as_usize()).iter().all(|anchor| {
+            // SAFETY: A reverse-group member has a live anchor entry.
+            let entry = unsafe { anchors.get_unchecked(anchor.as_usize()) };
+            entry.affinity == AnchorAffinity::Before
+        })
+    }
+}
+
+/// The two endpoint anchors owned by a pair.
+#[derive(Debug, Clone)]
+struct PairEntry {
+    /// Start-role anchor owned by this pair.
+    start: Anchor,
+    /// End-role anchor owned by this pair.
+    end: Anchor,
+}
+
+// Keep an anchor-relative origin when the input supplies one, so relative
+// queries can use the BST's finger navigation instead of restarting at root.
+/// Private position adapter retaining an anchor-relative navigation origin.
+///
+/// The optional boundary and signed displacement avoid a root search when possible.
+/// A missing boundary makes the displacement an absolute document coordinate.
+trait QueryOrigin<S: TextSegment, U: TextUnit>: TextPosition {
+    /// Return an optional retained-boundary origin and a signed displacement in U.
+    ///
+    /// A missing origin denotes an absolute coordinate. Extents retain their base
+    /// origin and add their displacement instead of restarting navigation.
+    fn query_origin(self, model: &AnchorBst<S>) -> (Option<BoundaryHandle>, i64)
+    where
+        S::Summary: SizeIn<U>;
+}
+
+impl<S: TextSegment, P: TextPosition + Into<Anchor>, U: TextUnit> QueryOrigin<S, U> for P {
+    /// Return an optional retained-boundary origin and a signed displacement in U.
+    ///
+    /// A missing origin denotes an absolute coordinate. Extents retain their base
+    /// origin and add their displacement instead of restarting navigation.
+    fn query_origin(self, model: &AnchorBst<S>) -> (Option<BoundaryHandle>, i64)
+    where
+        S::Summary: SizeIn<U>,
+    {
+        match self.into() {
+            Anchor::START_SENTINEL => (None, 0),
+            Anchor::END_SENTINEL => (None, i64::from(model.bst.size_in::<U>())),
+            anchor => (Some(model.boundary_of(anchor)), 0),
+        }
+    }
+}
+
+impl<S: TextSegment, U: TextUnit> QueryOrigin<S, U> for AbsolutePosition<U> {
+    /// Return an optional retained-boundary origin and a signed displacement in U.
+    ///
+    /// A missing origin denotes an absolute coordinate. Extents retain their base
+    /// origin and add their displacement instead of restarting navigation.
+    fn query_origin(self, _: &AnchorBst<S>) -> (Option<BoundaryHandle>, i64)
+    where
+        S::Summary: SizeIn<U>,
+    {
+        (None, i64::from(self.raw))
+    }
+}
+
+impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> QueryOrigin<S, U> for Extent<P, U> {
+    /// Return an optional retained-boundary origin and a signed displacement in U.
+    ///
+    /// A missing origin denotes an absolute coordinate. Extents retain their base
+    /// origin and add their displacement instead of restarting navigation.
+    fn query_origin(self, model: &AnchorBst<S>) -> (Option<BoundaryHandle>, i64)
+    where
+        S::Summary: SizeIn<U>,
+    {
+        let (boundary, offset) = self.base.query_origin(model);
+        (
+            boundary,
+            offset
+                .checked_add(i64::from(self.offset.raw))
+                .expect("position is out of bounds"),
+        )
+    }
+}
+
+/// Private adapter resolving a span to two absolute query coordinates.
+///
+/// OffsetSpan and Extent evaluate their common base once. Normalization and final
+/// document-bound checks are performed by the query entry point.
+trait QuerySpanBounds<S: TextSegment, U: TextUnit>: TextSpan {
+    /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
+    fn query_bounds(self, model: &AnchorBst<S>) -> (u32, u32)
+    where
+        S::Summary: SizeIn<U>;
+}
+
+impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> QuerySpanBounds<S, U> for BoundsSpan<P> {
+    /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
+    fn query_bounds(self, model: &AnchorBst<S>) -> (u32, u32)
+    where
+        S::Summary: SizeIn<U>,
+    {
+        let first = self.start.query_origin(model);
+        let second = self.end.query_origin(model);
+        if first.0 == second.0 {
+            let base = first.0.map_or(0, |boundary| {
+                i64::from(model.bst.resolve_boundary::<U>(boundary))
+            });
+            return (
+                u32::try_from(base + first.1).expect("position is out of bounds"),
+                u32::try_from(base + second.1).expect("position is out of bounds"),
+            );
+        }
+        (
+            model.query_origin_position::<U>(first),
+            model.query_origin_position::<U>(second),
+        )
+    }
+}
+
+impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> QuerySpanBounds<S, U> for OffsetSpan<P, U> {
+    /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
+    fn query_bounds(self, model: &AnchorBst<S>) -> (u32, u32)
+    where
+        S::Summary: SizeIn<U>,
+    {
+        let base = model.query_origin_position::<U>(self.base.query_origin(model));
+        (
+            base.checked_add_signed(self.start.raw)
+                .expect("position is out of bounds"),
+            base.checked_add_signed(self.end.raw)
+                .expect("position is out of bounds"),
+        )
+    }
+}
+
+impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> QuerySpanBounds<S, U> for Extent<P, U> {
+    /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
+    fn query_bounds(self, model: &AnchorBst<S>) -> (u32, u32)
+    where
+        S::Summary: SizeIn<U>,
+    {
+        OffsetSpan::new(self.base, TextOffset::new(0), self.offset).query_bounds(model)
+    }
+}
+
+impl<S: TextSegment, U: TextUnit> QuerySpanBounds<S, U> for Pair {
+    /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
+    fn query_bounds(self, model: &AnchorBst<S>) -> (u32, u32)
+    where
+        S::Summary: SizeIn<U>,
+    {
+        <BoundsSpan<Anchor> as QuerySpanBounds<S, U>>::query_bounds(model.pair_anchors(self), model)
+    }
+}
+
+impl<S: TextSegment> AnchorModel for AnchorBst<S> {
+    /// A model-local anchor identity, with reserved document-edge sentinels.
+    ///
+    /// Derived Ord compares handle IDs. Use PositionOperations to compare text
+    /// positions. Destroyed handles cannot be reused, even if their pool slot is recycled.
+    type Anchor = Anchor;
+    /// A model-local span identity owning two endpoint anchors.
+    ///
+    /// Destroy it through DestroyPair; its endpoint handles are borrowed identities,
+    /// not independently destroyable anchors. Derived ordering compares handle IDs.
+    type Pair = Pair;
+    /// The model's identity for anchors sharing a boundary.
+    type CoincidentAnchors = CoincidentAnchors;
+}
+
+impl<S: TextSegment> CoincidentAnchorAccess for AnchorBst<S> {
+    /// Return the current reverse-group identity for a live stored anchor.
+    fn coincident_anchors_of(&self, anchor: Anchor) -> CoincidentAnchors {
+        CoincidentAnchors(self.boundary_of(anchor))
+    }
+
+    /// Borrow an iterator over current group members; the group must still be live.
+    fn coincident_anchors(
+        &self,
+        group: CoincidentAnchors,
+    ) -> impl ExactSizeIterator<Item = Anchor> + '_ {
+        let anchors = self.coincident_anchors.get_strict(group.0.as_usize());
+        assert!(
+            !anchors.is_empty(),
+            "coincident anchor group has been released"
+        );
+        anchors.iter().copied()
+    }
+
+    /// Return the pair owning this endpoint, or None for an independently owned anchor.
+    fn anchor_pair(&self, anchor: Anchor) -> Option<Pair> {
+        match self.get_anchor_entry(anchor).user {
+            AnchorUser::Direct => None,
+            AnchorUser::Pair(pair) => Some(pair),
+        }
+    }
+}
+
+/// A model-local anchor identity, with reserved document-edge sentinels.
+///
+/// Derived Ord compares handle IDs. Use PositionOperations to compare text
+/// positions. Destroyed handles cannot be reused, even if their pool slot is recycled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct Anchor(NonZeroU32);
+
+impl Anchor {
+    /// Wrap an allocated nonzero pool ID. The caller must supply a live, nonzero identity.
+    #[inline]
+    fn new(x: u32) -> Self {
+        Self(NonZeroU32::new(x).expect("pool ID is zero"))
+    }
+
+    /// Return the raw stored coordinate or identity.
+    #[inline]
+    fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    /// Convert the raw handle/index to the corresponding slab lookup index.
+    #[inline]
+    fn as_usize(self) -> usize {
+        self.get() as usize
+    }
+
+    /// Test whether this handle is one of the reserved document-edge identities.
+    #[inline]
+    fn is_sentinel(self) -> bool {
+        self == Self::START_SENTINEL || self == Self::END_SENTINEL
+    }
+}
+
+impl AnchorHandle for Anchor {
+    /// Reserved identity resolving to document end without a stored anchor entry.
+    const END_SENTINEL: Self = Self(NonZeroU32::MAX);
+    /// Reserved identity resolving to document start without a stored anchor entry.
+    const START_SENTINEL: Self = Self(NonZeroU32::new(NonZeroU32::MAX.get() - 1).unwrap());
+}
+
+impl TextPosition for Anchor {
+    /// The batch representation for values of this position or span type.
+    type Batch = PositionArrayBatch<Self>;
+}
+
+/// A model-local span identity owning two endpoint anchors.
+///
+/// Destroy it through DestroyPair; its endpoint handles are borrowed identities,
+/// not independently destroyable anchors. Derived ordering compares handle IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct Pair(NonZeroU32);
+
+impl Pair {
+    /// Wrap an allocated nonzero pool ID. The caller must supply a live, nonzero identity.
+    #[inline]
+    fn new(x: u32) -> Self {
+        Self(NonZeroU32::new(x).expect("pool ID is zero"))
+    }
+
+    /// Return the raw stored coordinate or identity.
+    #[inline]
+    fn get(self) -> u32 {
+        self.0.get()
+    }
+
+    /// Convert the raw handle/index to the corresponding slab lookup index.
+    #[inline]
+    fn as_usize(self) -> usize {
+        self.get() as usize
+    }
+}
+
+impl PairHandle for Pair {}
+
+impl TextSpan for Pair {
+    /// The batch representation for values of this position or span type.
+    type Batch = SpanArrayBatch<Self>;
+}
+
+impl<S: TextSegment> AnchorBst<S> {
+    /// Resolve an origin/displacement pair to a representable u32 coordinate.
+    ///
+    /// This checks arithmetic representability; the query or edit entry point checks
+    /// the resulting coordinate against document length.
+    fn query_origin_position<U: TextUnit>(
+        &self,
+        (boundary, offset): (Option<BoundaryHandle>, i64),
+    ) -> u32
+    where
+        S::Summary: SizeIn<U>,
+    {
+        let base = boundary.map_or(0, |boundary| {
+            i64::from(self.bst.resolve_boundary::<U>(boundary))
+        });
+        u32::try_from(base + offset).expect("position is out of bounds")
+    }
+
+    /// Resolve a span, normalize endpoint order, and reject endpoints past the document end.
+    fn normalized_query_bounds<T: QuerySpanBounds<S, U>, U: TextUnit>(&self, span: T) -> (u32, u32)
+    where
+        S::Summary: SizeIn<U>,
+    {
+        let (start, end) = span.query_bounds(self);
+        let bounds = (start.min(end), start.max(end));
+        assert!(
+            bounds.1 <= self.bst.size_in::<U>(),
+            "position is out of bounds"
+        );
+        bounds
+    }
+
+    /// Return the represented length in U.
+    #[inline]
+    pub fn size_in<U: TextUnit>(&self) -> u32
+    where
+        S::Summary: SizeIn<U>,
+    {
+        self.bst.size_in::<U>()
+    }
+
+    /// Walk to the nearest anchor boundary or document edge during nearby queries.
+    ///
+    /// The focus must be a retained, nonsentinel anchor. The cursor borrows the
+    /// model for a read pass, keeping its cached positions valid.
+    pub fn boundary_cursor<U: TextUnit>(&self, focus: Anchor) -> BstBoundaryCursor<'_, S, U>
+    where
+        S::Summary: SizeIn<U>,
+    {
+        self.bst.session(self.boundary_of(focus)).boundary_cursor()
+    }
+
+    /// Repack the entire document tree into compact heap slots.
+    ///
+    /// All retained anchors and pairs remain valid. Returns whether the shape changed.
+    pub fn rebalance_tree(&mut self) -> bool {
+        self.bst.rebalance_tree()
+    }
+
+    /// Append resolved positions for the anchors a caller will reuse in a read pass.
+    ///
+    /// Results preserve caller order and are a snapshot of the current model. Use
+    /// a caller-owned buffer to reuse its allocation across frames.
+    pub fn resolve_anchor_frame<U: TextUnit>(
+        &self,
+        anchors: &[Anchor],
+        positions: &mut Vec<AbsolutePosition<U>>,
+    ) where
+        S::Summary: SizeIn<U>,
+    {
+        positions.extend(anchors.iter().map(|&anchor| self.resolve_position(anchor)));
+    }
+
+    /// Borrow structural storage for crate-level rope traversal without exposing
+    /// mutable tree access or anchor ownership records.
+    pub(crate) fn bst(&self) -> &Bst<S> {
+        &self.bst
+    }
+
+    /// Construct a tree with one owned leaf, an empty prefix, and no allocated boundaries.
+    #[inline]
+    pub fn with_root(segment: S) -> Self {
+        Self {
+            bst: Bst::with_root(segment),
+            anchors: SlabPool::new(),
+            pairs: SlabPool::new(),
+            coincident_anchors: SlabArray::new(),
+        }
+    }
+}
+
+impl<U: TextUnit, S: TextSegment> BatchCreateAnchors<SortedAbsolutePositionBatch<U>>
+    for AnchorBst<S>
+where
+    S::Summary: SizeIn<U>,
+    S: BytePosition<U>,
+{
+    /// Write one newly owned anchor per input into out, preserving input order.
+    ///
+    /// The output must have at least as many slots as the batch. Sorted absolute
+    /// batches use shared subtree descent and retain duplicate boundaries separately.
+    fn batch_create_anchors(
+        &mut self,
+        batch: &SortedAbsolutePositionBatch<U>,
+        out: &mut [Self::Anchor],
+        affinity: AnchorAffinity,
+    ) -> () {
+        let positions = batch.as_raw_ref();
+        assert!(out.len() >= positions.len(), "output buffer is too short");
+        {
+            // Both handle types are transparent NonZeroU32 wrappers. Borrow the
+            // storage for boundary output, then end that borrow before replacing
+            // the handles with anchors in place.
+            let buffer = unsafe {
+                slice::from_raw_parts_mut(
+                    out.as_mut_ptr().cast::<MaybeUninit<BoundaryHandle>>(),
+                    positions.len(),
+                )
+            };
+            self.bst
+                .create_boundary_at_sorted_positions::<U>(positions, OutputBuffer::new(buffer));
+        }
+        for i in 0..positions.len() {
+            // Every requested slot was initialized by the boundary batch above.
+            let boundary = unsafe { out.as_ptr().add(i).cast::<BoundaryHandle>().read() };
+            out[i] = self.acquire_anchor(boundary, affinity, AnchorUser::Direct);
+        }
+    }
+}
+
+impl<S: TextSegment> DestroyAnchor for AnchorBst<S> {
+    /// Release an independently owned anchor; pair endpoints must instead be destroyed through their pair.
+    fn destroy_anchor(&mut self, anchor: Self::Anchor) -> () {
+        assert_eq!(
+            self.get_anchor_entry(anchor).user,
+            AnchorUser::Direct,
+            "owned anchors must be destroyed through their pair"
+        );
+        self.release_anchor(anchor);
+    }
+}
+
+impl<S: TextSegment> DestroyPair for AnchorBst<S> {
+    /// Remove a live pair and release both owned endpoint anchors.
+    #[inline]
+    fn destroy_pair(&mut self, pair: Self::Pair) -> () {
+        let entry = self.take_pair_entry(pair);
+        self.release_anchor(entry.start);
+        self.release_anchor(entry.end);
+    }
+}
+
+impl<S: TextSegment> PairAnchors for AnchorBst<S> {
+    /// Return the endpoint identities owned by a live pair without transferring ownership.
+    #[inline]
+    fn pair_anchors(&self, pair: Self::Pair) -> BoundsSpan<Self::Anchor> {
+        let pair = self.get_pair_entry(pair);
+        BoundsSpan::new(pair.start, pair.end)
+    }
+}
+
+impl<S: TextSegment> AnchorBst<S> {
+    /// Use boundary-relative navigation when its displacement fits i32, otherwise query an absolute coordinate.
+    fn query_from_origin<U: TextUnit>(
+        &self,
+        (boundary, offset): (Option<BoundaryHandle>, i64),
+    ) -> BoundaryQueryResult
+    where
+        S::Summary: SizeIn<U>,
+    {
+        if let Some(boundary) = boundary {
+            if let Ok(offset) = i32::try_from(offset) {
+                return self.bst.query_boundary_at_offset::<U>(boundary, offset);
+            }
+        }
+        let position = self.query_origin_position::<U>((boundary, offset));
+        self.bst.query_position::<U>(position)
+    }
+
+    /// Project raw surrounding boundary handles to coincident-group identities without enumerating members.
+    fn surrounding_groups<U: TextUnit>(
+        query: &BoundaryQueryResult,
+    ) -> SurroundingAnchors<CoincidentAnchors, U> {
+        SurroundingAnchors {
+            left: AnchorDistance::new(
+                query.left.boundary.map(CoincidentAnchors),
+                query.left.distance,
+            ),
+            right: AnchorDistance::new(
+                query.right.boundary.map(CoincidentAnchors),
+                query.right.distance,
+            ),
+        }
+    }
+
+    /// Collect live pairs containing the position under half-open containment.
+    fn pairs_at_position<U: TextUnit>(&self, position: u32) -> Box<[Pair]>
+    where
+        S::Summary: SizeIn<U>,
+    {
+        self.matching_pairs::<U>(|start, end| start <= position && position < end)
+    }
+
+    /// Resolve every live pair once and visit its normalized endpoints in U.
+    fn visit_pairs<U: TextUnit>(&self, mut visit: impl FnMut(Pair, u32, u32))
+    where
+        S::Summary: SizeIn<U>,
+    {
+        self.bst.assert_usable();
+        for (index, entry) in &self.pairs {
+            let pair = Pair::new(u32::try_from(index).expect("pair ID overflow"));
+            // SAFETY: Live pair records own both endpoint anchors.
+            let (start, end) = unsafe {
+                (
+                    self.live_anchor_position::<U>(entry.start),
+                    self.live_anchor_position::<U>(entry.end),
+                )
+            };
+            visit(pair, start.min(end), start.max(end));
+        }
+    }
+
+    /// Collect pair identities whose resolved, normalized bounds satisfy the supplied predicate.
+    fn matching_pairs<U: TextUnit>(&self, mut matches: impl FnMut(u32, u32) -> bool) -> Box<[Pair]>
+    where
+        S::Summary: SizeIn<U>,
+    {
+        let mut pairs = Vec::new();
+        self.visit_pairs::<U>(|pair, start, end| {
+            if matches(start, end) {
+                pairs.push(pair);
+            }
+        });
+        pairs.into_boxed_slice()
+    }
+
+    /// A contained pair has an earlier endpoint in the requested window.
+    /// Use the existing cut groups as an index, with no upkeep during edits.
+    fn contained_pairs<U: TextUnit>(&self, start: u32, end: u32) -> Box<[Pair]>
+    where
+        S::Summary: SizeIn<U>,
+    {
+        if self.pairs.is_empty() || start == end {
+            return Box::new([]);
+        }
+        // Small pools and whole-document queries can use native pool iteration.
+        if self.pairs.len() <= 16 || (start == 0 && end == self.size_in::<U>()) {
+            return self.matching_pairs::<U>(|a, b| pair_within_span(start, end, a, b));
+        }
+        let mut matches = Vec::new();
+        self.bst
+            .visit_cut_positions::<U>(start, end, |boundary, position| {
+                for &anchor in self.coincident_anchors.get_strict(boundary.as_usize()) {
+                    // SAFETY: Every reverse-group member has a live anchor entry.
+                    let owner = unsafe { self.anchors.get_unchecked(anchor.as_usize()) }.user;
+                    let AnchorUser::Pair(pair) = owner else {
+                        continue;
+                    };
+                    // SAFETY: The active member is owned by an occupied pair entry.
+                    let entry = unsafe { self.pairs.get_unchecked(pair.as_usize()) };
+                    let first_role = entry.start == anchor;
+                    let other = if first_role { entry.end } else { entry.start };
+                    // SAFETY: The live pair owns this endpoint, which retains its boundary.
+                    let other = unsafe { self.anchors.get_unchecked(other.as_usize()) }.boundary;
+                    let other = if other == boundary {
+                        position
+                    } else {
+                        let node = unsafe { self.bst.live_boundary_node(other) };
+                        self.bst.resolve_boundary_node::<U>(node)
+                    };
+                    if other <= end && (position < other || (position == other && first_role)) {
+                        matches.push(pair);
+                    }
+                }
+            });
+        // Match the ascending handle order of pool iteration.
+        matches.sort_unstable_by_key(|pair| pair.as_usize());
+        matches.into_boxed_slice()
+    }
+
+    /// Collect anchors on cuts in [start, end) using subtree pruning and the reverse group index.
+    fn anchors_in_span<U: TextUnit>(&self, start: u32, end: u32) -> Box<[Anchor]>
+    where
+        S::Summary: SizeIn<U>,
+    {
+        let mut anchors = Vec::new();
+        self.bst
+            .visit_boundaries_in_span::<U>(start, end, |boundary| {
+                if let Some(group) = self.coincident_anchors.get(boundary.as_usize()) {
+                    anchors.extend_from_slice(group);
+                }
+            });
+        anchors.into_boxed_slice()
+    }
+
+    // Each caller supplies one boundary reference for the new anchor to own.
+    /// Allocate an anchor and register it in its boundary's reverse membership list.
+    ///
+    /// The caller transfers one retained boundary reference to the new anchor; this
+    /// helper does not acquire an additional reference.
+    fn acquire_anchor(
+        &mut self,
+        boundary: BoundaryHandle,
+        affinity: AnchorAffinity,
+        user: AnchorUser,
+    ) -> Anchor {
+        let index = boundary.as_usize();
+        while self.coincident_anchors.len() < index {
+            self.coincident_anchors.grow_with_default();
+        }
+        // SAFETY: Storage was grown through this slot just above.
+        let group = unsafe { self.coincident_anchors.get_mut_unchecked(index) };
+        let group_slot = group.len();
+        let id = self.anchors.acquire(AnchorEntry {
+            boundary,
+            group_slot,
+            affinity,
+            user,
+        });
+        let id = u32::try_from(id).expect("anchor ID overflow");
+        assert!(
+            id < Anchor::START_SENTINEL.get(),
+            "anchor ID overlaps reserved sentinels"
+        );
+        let anchor = Anchor::new(id);
+        group.push(anchor);
+        anchor
+    }
+
+    // The key orders endpoints without resolving summaries. None identifies a
+    // sentinel, which resolves separately to zero or the document's size.
+    /// Return an in-order key and optional node location without resolving summaries.
+    ///
+    /// Sentinels have no node and use the reserved minimum/maximum keys.
+    fn anchor_position(&self, anchor: Anchor) -> (u64, Option<NodeIndex>) {
+        match anchor {
+            Anchor::START_SENTINEL => (0, None),
+            Anchor::END_SENTINEL => (u64::MAX, None),
+            _ => {
+                let boundary = self.boundary_of(anchor);
+                // SAFETY: The checked live anchor retains the cut.
+                let node = unsafe { self.bst.live_boundary_node(boundary) };
+                (node.order_key(), Some(node))
+            }
+        }
+    }
+
+    /// Normalize anchor bounds using topology keys without reading their numeric offsets.
+    fn ordered_span_positions(
+        &self,
+        span: BoundsSpan<Anchor>,
+    ) -> ((u64, Option<NodeIndex>), (u64, Option<NodeIndex>)) {
+        let start = self.anchor_position(span.start);
+        let end = self.anchor_position(span.end);
+        if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        }
+    }
+
+    /// Resolve only selected topology endpoints, reusing the result for identical endpoints.
+    fn resolve_anchor_positions<U: TextUnit>(
+        &self,
+        start: (u64, Option<NodeIndex>),
+        end: (u64, Option<NodeIndex>),
+    ) -> BoundsSpan<AbsolutePosition<U>>
+    where
+        S::Summary: SizeIn<U>,
+    {
+        let resolve = |(key, node)| {
+            AbsolutePosition::new(match node {
+                Some(node) => self.bst.resolve_boundary_node::<U>(node),
+                None if key == 0 => 0,
+                None => self.bst.size_in::<U>(),
+            })
+        };
+        let start_pos = resolve(start);
+        let end_pos = if start == end {
+            start_pos
+        } else {
+            resolve(end)
+        };
+        BoundsSpan::new(start_pos, end_pos)
+    }
+
+    /// Resolve an endpoint already known to be owned by a live pair.
+    ///
+    /// # Safety
+    /// The tree must be usable and the anchor slot must be occupied.
+    unsafe fn live_anchor_position<U: TextUnit>(&self, anchor: Anchor) -> u32
+    where
+        S::Summary: SizeIn<U>,
+    {
+        let entry = unsafe { self.anchors.get_unchecked(anchor.as_usize()) };
+        let node = unsafe { self.bst.live_boundary_node(entry.boundary) };
+        self.bst.resolve_boundary_node::<U>(node)
+    }
+
+    /// Borrow a live stored anchor entry; sentinel anchors are rejected because they have no pool entry.
+    #[inline]
+    fn get_anchor_entry(&self, anchor: Anchor) -> &AnchorEntry {
+        self.bst.assert_usable();
+        assert!(
+            !anchor.is_sentinel(),
+            "sentinel anchors do not have stored anchor entries"
+        );
+        &self.anchors[anchor.as_usize()]
+    }
+
+    /// Return the structural boundary owned by a live, nonsentinel anchor.
+    #[inline]
+    fn boundary_of(&self, anchor: <Self as AnchorModel>::Anchor) -> BoundaryHandle {
+        self.get_anchor_entry(anchor).boundary
+    }
+
+    /// Remove an anchor from its reverse list and repair a swapped member's slot.
+    ///
+    /// Return the old boundary without releasing its reference or freeing the anchor.
+    fn detach_anchor_group(&mut self, anchor: Anchor) -> BoundaryHandle {
+        let entry = self.get_anchor_entry(anchor);
+        let (boundary, slot) = (entry.boundary, entry.group_slot);
+        // SAFETY: A checked live anchor has a reverse-group slot.
+        let group = unsafe {
+            self.coincident_anchors
+                .get_mut_unchecked(boundary.as_usize())
+        };
+        debug_assert_eq!(group[slot], anchor);
+        group.swap_remove(slot);
+        if let Some(&moved) = group.get(slot) {
+            // SAFETY: The swapped value is another live member of this group.
+            unsafe { self.anchors.get_unchecked_mut(moved.as_usize()) }.group_slot = slot;
+        }
+        if group.is_empty() {
+            // Drop the allocation before the boundary ID can be reused.
+            *group = Vec::new();
+        }
+        boundary
+    }
+
+    /// Move an anchor to another reverse group, retaining the destination.
+    ///
+    /// Return its still-retained old boundary for immediate or deferred release;
+    /// return None when it already belongs to the destination.
+    fn rebind_anchor_group(
+        &mut self,
+        anchor: Anchor,
+        boundary: BoundaryHandle,
+    ) -> Option<BoundaryHandle> {
+        if self.boundary_of(anchor) == boundary {
+            return None;
+        }
+        while self.coincident_anchors.len() < boundary.as_usize() {
+            self.coincident_anchors.grow_with_default();
+        }
+        self.bst.retain_boundary(boundary);
+        let old_boundary = self.detach_anchor_group(anchor);
+        // SAFETY: The destination index was reserved before retaining the cut.
+        let group = unsafe {
+            self.coincident_anchors
+                .get_mut_unchecked(boundary.as_usize())
+        };
+        // SAFETY: Detaching checked the anchor without freeing its entry.
+        let entry = unsafe { self.anchors.get_unchecked_mut(anchor.as_usize()) };
+        entry.boundary = boundary;
+        entry.group_slot = group.len();
+        group.push(anchor);
+        Some(old_boundary)
+    }
+
+    /// Move an anchor to a new boundary and immediately release its old boundary reference.
+    fn rebind_anchor_boundary(&mut self, anchor: Anchor, boundary: BoundaryHandle) {
+        if let Some(old_boundary) = self.rebind_anchor_group(anchor, boundary) {
+            // SAFETY: Rebinding returned the still-retained old boundary.
+            unsafe { self.bst.release_live_boundary(old_boundary) };
+        }
+    }
+
+    /// Remove an anchor and defer zero-reference boundary repair to the caller's deletion batch.
+    fn release_anchor_deferred(&mut self, anchor: Anchor, released: &mut Vec<BoundaryHandle>) {
+        let boundary = self.detach_anchor_group(anchor);
+        // SAFETY: Detaching checked the anchor without freeing its entry.
+        unsafe { self.anchors.release_unchecked(anchor.as_usize()) };
+        if self.bst.release_boundary_deferred(boundary) {
+            released.push(boundary);
+        }
+    }
+
+    /// Detach and free an anchor, immediately releasing its boundary reference.
+    #[inline]
+    fn release_anchor(&mut self, anchor: Anchor) -> () {
+        let boundary = self.detach_anchor_group(anchor);
+        // SAFETY: Detaching checked the anchor without freeing its entry.
+        unsafe { self.anchors.release_unchecked(anchor.as_usize()) };
+        // SAFETY: The removed anchor owned this reference until release.
+        unsafe { self.bst.release_live_boundary(boundary) };
+    }
+
+    /// Borrow the ownership record of a live pair in this model.
+    #[inline]
+    fn get_pair_entry(&self, pair: Pair) -> &PairEntry {
+        self.bst.assert_usable();
+        &self.pairs[pair.as_usize()]
+    }
+
+    /// Remove a pair's record. The caller releases its endpoint anchors.
+    fn take_pair_entry(&mut self, pair: Pair) -> PairEntry {
+        self.bst.assert_usable();
+        self.pairs.take_strict(pair.as_usize())
+    }
+}
+
+impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> PositionQuery<P, U> for AnchorBst<S>
+where
+    S::Summary: SizeIn<U>,
+{
+    /// Return exact and surrounding relations for a position in the selected query unit.
+    fn query_position(&mut self, pos: P) -> PositionQueryResult<Self, U> {
+        let query = self.query_from_origin::<U>(pos.query_origin(self));
+        PositionQueryResult {
+            at: query.at.map(|boundary| AtRelation {
+                anchors: CoincidentAnchors(boundary),
+            }),
+            between: BetweenRelation {
+                surrounding_anchors: Self::surrounding_groups::<U>(&query),
+                pairs: self.pairs_at_position::<U>(query.position),
+            },
+        }
+    }
+
+    /// Return strict neighboring groups with distances in U, without requiring pair results.
+    fn query_position_surrounding(&mut self, pos: P) -> SurroundingAnchors<CoincidentAnchors, U> {
+        let query = self.query_from_origin::<U>(pos.query_origin(self));
+        Self::surrounding_groups::<U>(&query)
+    }
+
+    /// Return the exact coincident group, if any, without retaining it.
+    fn query_position_at(&mut self, pos: P) -> Option<AtRelation<Self>> {
+        let origin = pos.query_origin(self);
+        let boundary = match origin {
+            (Some(boundary), 0) => Some(boundary),
+            (None, offset) => self.bst.boundary_at_position::<U>(
+                u32::try_from(offset).expect("position is out of bounds"),
+            ),
+            _ => self.query_from_origin::<U>(origin).at,
+        };
+        boundary.map(|boundary| AtRelation {
+            anchors: CoincidentAnchors(boundary),
+        })
+    }
+}
+
+impl<S: TextSegment, T: QuerySpanBounds<S, U>, U: TextUnit> SpanQuery<T, U> for AnchorBst<S>
+where
+    S::Summary: SizeIn<U>,
+{
+    /// Query normalized span bounds, endpoint relations, and contained/enclosing identities.
+    fn query_span(&mut self, span: T) -> SpanQueryResult<Self, U> {
+        let (start, end) = self.normalized_query_bounds::<T, U>(span);
+        let (left, right) = self.bst.query_span::<U>(start, end);
+        let left_surrounding = Self::surrounding_groups::<U>(&left);
+        let right_surrounding = Self::surrounding_groups::<U>(&right);
+        let surrounding = SurroundingAnchors {
+            left: left_surrounding.left,
+            right: right_surrounding.right,
+        };
+
+        // Resolve each live pair once for all four relations, rather than
+        // invoking the two full position queries and scanning pairs repeatedly.
+        let mut contained = Vec::new();
+        let mut enclosing = Vec::new();
+        let mut at_left = Vec::new();
+        let mut at_right = Vec::new();
+        self.visit_pairs::<U>(|pair, pair_start, pair_end| {
+            if pair_within_span(start, end, pair_start, pair_end) {
+                contained.push(pair);
+            }
+            if pair_encloses_span(start, end, pair_start, pair_end) {
+                enclosing.push(pair);
+            }
+            if pair_start <= start && start < pair_end {
+                at_left.push(pair);
+            }
+            if pair_start <= end && end < pair_end {
+                at_right.push(pair);
+            }
+        });
+
+        SpanQueryResult {
+            contains: ContainsRelation {
+                anchors: AnchorContainsRelation(self.anchors_in_span::<U>(start, end)),
+                pairs: PairContainsRelation(contained.into_boxed_slice()),
+            },
+            left: PositionQueryResult {
+                at: left.at.map(|boundary| AtRelation {
+                    anchors: CoincidentAnchors(boundary),
+                }),
+                between: BetweenRelation {
+                    surrounding_anchors: left_surrounding,
+                    pairs: at_left.into_boxed_slice(),
+                },
+            },
+            right: PositionQueryResult {
+                at: right.at.map(|boundary| AtRelation {
+                    anchors: CoincidentAnchors(boundary),
+                }),
+                between: BetweenRelation {
+                    surrounding_anchors: right_surrounding,
+                    pairs: at_right.into_boxed_slice(),
+                },
+            },
+            between: BetweenRelation {
+                surrounding_anchors: surrounding,
+                pairs: enclosing.into_boxed_slice(),
+            },
+        }
+    }
+
+    /// Collect anchors and pairs contained by the normalized span.
+    fn query_span_contains(&mut self, span: T) -> ContainsRelation<Self> {
+        let (start, end) = self.normalized_query_bounds::<T, U>(span);
+        let pairs = self.contained_pairs::<U>(start, end);
+        ContainsRelation {
+            anchors: AnchorContainsRelation(self.anchors_in_span::<U>(start, end)),
+            pairs: PairContainsRelation(pairs),
+        }
+    }
+
+    /// Collect anchors in the normalized half-open span without requiring pair results.
+    fn query_span_contains_anchors(&mut self, span: T) -> AnchorContainsRelation<Anchor> {
+        let (start, end) = self.normalized_query_bounds::<T, U>(span);
+        AnchorContainsRelation(self.anchors_in_span::<U>(start, end))
+    }
+
+    /// Collect wholly contained pairs; empty query spans contain no pairs.
+    fn query_span_contains_pairs(&mut self, span: T) -> PairContainsRelation<Pair> {
+        let (start, end) = self.normalized_query_bounds::<T, U>(span);
+        PairContainsRelation(self.contained_pairs::<U>(start, end))
+    }
+
+    /// Return the outer strict neighbors and pairs enclosing the complete span.
+    fn query_span_between(&mut self, span: T) -> BetweenRelation<Self, U> {
+        let (start, end) = self.normalized_query_bounds::<T, U>(span);
+        let (left, right) = self.bst.query_span::<U>(start, end);
+        BetweenRelation {
+            surrounding_anchors: SurroundingAnchors {
+                left: AnchorDistance::new(
+                    left.left.boundary.map(CoincidentAnchors),
+                    left.left.distance,
+                ),
+                right: AnchorDistance::new(
+                    right.right.boundary.map(CoincidentAnchors),
+                    right.right.distance,
+                ),
+            },
+            pairs: self.matching_pairs::<U>(|pair_start, pair_end| {
+                pair_encloses_span(start, end, pair_start, pair_end)
+            }),
+        }
+    }
+
+    /// Return strict neighbors outside normalized span bounds without scanning pair ownership.
+    fn query_span_surrounding(&mut self, span: T) -> SurroundingAnchors<CoincidentAnchors, U> {
+        let (start, end) = self.normalized_query_bounds::<T, U>(span);
+        let (left, right) = self.bst.query_span::<U>(start, end);
+        SurroundingAnchors {
+            left: AnchorDistance::new(
+                left.left.boundary.map(CoincidentAnchors),
+                left.left.distance,
+            ),
+            right: AnchorDistance::new(
+                right.right.boundary.map(CoincidentAnchors),
+                right.right.distance,
+            ),
+        }
+    }
+}
+
+impl<S: TextSegment, T: TextPosition + Into<Anchor>, U: TextUnit> PositionResolution<T, U>
+    for AnchorBst<S>
+where
+    S::Summary: SizeIn<U>,
+{
+    /// Resolve the supplied position to an absolute coordinate in U.
+    fn resolve_position(&self, pos: T) -> AbsolutePosition<U> {
+        let anchor = pos.into();
+        let raw = match anchor {
+            Anchor::START_SENTINEL => 0,
+            Anchor::END_SENTINEL => self.bst.size_in::<U>(),
+            _ => {
+                let boundary = self.boundary_of(anchor);
+                // SAFETY: The checked live anchor retains the cut.
+                let node = unsafe { self.bst.live_boundary_node(boundary) };
+                self.bst.resolve_boundary_node::<U>(node)
+            }
+        };
+        AbsolutePosition::new(raw)
+    }
+}
+
+impl<S: TextSegment, U: TextUnit> PositionResolution<AbsolutePosition<U>, U> for AnchorBst<S>
+where
+    S::Summary: SizeIn<U>,
+{
+    /// Resolve the supplied position to an absolute coordinate in U.
+    fn resolve_position(&self, pos: AbsolutePosition<U>) -> AbsolutePosition<U> {
+        assert!(
+            pos.raw <= self.bst.size_in::<U>(),
+            "position is out of bounds"
+        );
+        pos
+    }
+}
+
+impl<S: LineLookup<U>, U: TextUnit> PositionResolution<LineStart, U> for AnchorBst<S>
+where
+    S::Summary: SizeIn<U> + LineSummary,
+{
+    /// Resolve the supplied position to an absolute coordinate in U.
+    fn resolve_position(&self, pos: LineStart) -> AbsolutePosition<U> {
+        AbsolutePosition::new(self.bst.resolve_line_start::<U>(pos.row().get()))
+    }
+}
+
+impl<S: LineLookup<U>, U: TextUnit> PositionResolution<LineEnd, U> for AnchorBst<S>
+where
+    S::Summary: SizeIn<U> + LineSummary,
+{
+    /// Resolve the supplied position to an absolute coordinate in U.
+    fn resolve_position(&self, pos: LineEnd) -> AbsolutePosition<U> {
+        AbsolutePosition::new(self.bst.resolve_line_end::<U>(pos.row().get()))
+    }
+}
+
+impl<S: TextSegment> AnchorBst<S> {
+    /// Visit a half-open range of row starts in order, including the trailing empty
+    /// row when requested. Adjacent rows share descent and leaf-local scanning.
+    pub fn visit_row_starts<U: TextUnit>(
+        &self,
+        rows: Range<u32>,
+        mut visit: impl FnMut(AbsolutePosition<U>),
+    ) where
+        S: LineLookup<U>,
+        S::Summary: SizeIn<U> + LineSummary,
+    {
+        self.bst
+            .visit_line_starts::<U>(rows, |start| visit(AbsolutePosition::new(start)));
+    }
+
+    fn checked_row_start<U: TextUnit>(&self, row: Row, max_column: u32) -> u32
+    where
+        S: LineLookup<U>,
+        S::Summary: SizeIn<U> + LineSummary,
+    {
+        let (start, end) = self.bst.resolve_line_bounds::<U>(row.get());
+        assert!(max_column <= end - start, "column is out of bounds");
+        start
+    }
+}
+
+impl<S: LineLookup<U>, U: TextUnit> PositionResolution<Point<U>, U> for AnchorBst<S>
+where
+    S::Summary: SizeIn<U> + LineSummary,
+{
+    /// Resolve the supplied position to an absolute coordinate in U.
+    fn resolve_position(&self, pos: Point<U>) -> AbsolutePosition<U> {
+        self.resolve_span(pos).end
+    }
+
+    fn resolve_position_pair(
+        &self,
+        first: Point<U>,
+        second: Point<U>,
+    ) -> BoundsSpan<AbsolutePosition<U>> {
+        if first.row == second.row {
+            let start = self.checked_row_start::<U>(first.row, first.col.max(second.col));
+            return BoundsSpan::new(
+                AbsolutePosition::new(start + first.col),
+                AbsolutePosition::new(start + second.col),
+            );
+        }
+        BoundsSpan::new(self.resolve_position(first), self.resolve_position(second))
+    }
+}
+
+impl<S: LineLookup<U>, U: TextUnit> SpanResolution<Row, U> for AnchorBst<S>
+where
+    S::Summary: SizeIn<U> + LineSummary,
+{
+    /// Resolve both endpoints in U, preserving their representation's direction.
+    ///
+    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
+    /// Rows exclude LF, and Point spans cover the row prefix through the column.
+    fn resolve_span(&self, row: Row) -> BoundsSpan<AbsolutePosition<U>> {
+        let (start, end) = self.bst.resolve_line_bounds::<U>(row.get());
+        BoundsSpan::new(AbsolutePosition::new(start), AbsolutePosition::new(end))
+    }
+}
+
+impl<S: LineLookup<U>, U: TextUnit> SpanResolution<Point<U>, U> for AnchorBst<S>
+where
+    S::Summary: SizeIn<U> + LineSummary,
+{
+    /// Resolve both endpoints in U, preserving their representation's direction.
+    ///
+    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
+    /// Rows exclude LF, and Point spans cover the row prefix through the column.
+    fn resolve_span(&self, point: Point<U>) -> BoundsSpan<AbsolutePosition<U>> {
+        let start = self.checked_row_start::<U>(point.row, point.col);
+        BoundsSpan::new(
+            AbsolutePosition::new(start),
+            AbsolutePosition::new(start + point.col),
+        )
+    }
+
+    /// Return the unsigned span length in U. Offset-based forms can compute it without resolving their base.
+    fn resolve_span_size(&self, point: Point<U>) -> TextSize<U> {
+        TextSize::new(point.col)
+    }
+}
+
+impl<S: TextSegment, P: TextPosition, U: TextUnit> PositionResolution<Extent<P, U>, U>
+    for AnchorBst<S>
+where
+    Self: PositionResolution<P, U>,
+{
+    /// Resolve the supplied position to an absolute coordinate in U.
+    fn resolve_position(&self, pos: Extent<P, U>) -> AbsolutePosition<U> {
+        offset_position(self.resolve_position(pos.base), pos.offset.raw)
+    }
+
+    fn resolve_position_pair(
+        &self,
+        first: Extent<P, U>,
+        second: Extent<P, U>,
+    ) -> BoundsSpan<AbsolutePosition<U>> {
+        if first.base == second.base {
+            let origin = self.resolve_position(first.base);
+            return BoundsSpan::new(
+                offset_position(origin, first.offset.raw),
+                offset_position(origin, second.offset.raw),
+            );
+        }
+        let resolve = <Self as PositionResolution<Extent<P, U>, U>>::resolve_position;
+        BoundsSpan::new(resolve(self, first), resolve(self, second))
+    }
+}
+
+impl<S: TextSegment, P: TextPosition, U: TextUnit> SpanResolution<BoundsSpan<P>, U> for AnchorBst<S>
+where
+    Self: PositionResolution<P, U>,
+{
+    /// Resolve both endpoints in U, preserving their representation's direction.
+    ///
+    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
+    /// Rows exclude LF, and Point spans cover the row prefix through the column.
+    fn resolve_span(&self, span: BoundsSpan<P>) -> BoundsSpan<AbsolutePosition<U>> {
+        self.resolve_position_pair(span.start, span.end)
+    }
+}
+
+impl<S: TextSegment, U: TextUnit> SpanResolution<Pair, U> for AnchorBst<S>
+where
+    S::Summary: SizeIn<U>,
+{
+    /// Resolve both endpoints in U, preserving their representation's direction.
+    ///
+    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
+    /// Rows exclude LF, and Point spans cover the row prefix through the column.
+    fn resolve_span(&self, span: Pair) -> BoundsSpan<AbsolutePosition<U>> {
+        self.resolve_span(self.pair_anchors(span))
+    }
+}
+
+impl<S: TextSegment, P: TextPosition, U: TextUnit> SpanResolution<Extent<P, U>, U> for AnchorBst<S>
+where
+    Self: PositionResolution<P, U>,
+{
+    /// Resolve both endpoints in U, preserving their representation's direction.
+    ///
+    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
+    /// Rows exclude LF, and Point spans cover the row prefix through the column.
+    fn resolve_span(&self, span: Extent<P, U>) -> BoundsSpan<AbsolutePosition<U>> {
+        let start = self.resolve_position(span.base);
+        let end = AbsolutePosition::new(
+            start
+                .raw
+                .checked_add_signed(span.offset.raw)
+                .expect("position is out of bounds"),
+        );
+        BoundsSpan::new(start, end)
+    }
+
+    /// Return the unsigned span length in U. Offset-based forms can compute it without resolving their base.
+    fn resolve_span_size(&self, span: Extent<P, U>) -> TextSize<U> {
+        TextSize::new(span.offset.raw.unsigned_abs())
+    }
+}
+
+impl<S: TextSegment, P: TextPosition, U: TextUnit> SpanResolution<OffsetSpan<P, U>, U>
+    for AnchorBst<S>
+where
+    Self: PositionResolution<P, U>,
+{
+    /// Resolve both endpoints in U, preserving their representation's direction.
+    ///
+    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
+    /// Rows exclude LF, and Point spans cover the row prefix through the column.
+    fn resolve_span(&self, span: OffsetSpan<P, U>) -> BoundsSpan<AbsolutePosition<U>> {
+        let base = self.resolve_position(span.base);
+        BoundsSpan::new(
+            AbsolutePosition::new(
+                base.raw
+                    .checked_add_signed(span.start.raw)
+                    .expect("position is out of bounds"),
+            ),
+            AbsolutePosition::new(
+                base.raw
+                    .checked_add_signed(span.end.raw)
+                    .expect("position is out of bounds"),
+            ),
+        )
+    }
+
+    /// Return the unsigned span length in U. Offset-based forms can compute it without resolving their base.
+    fn resolve_span_size(&self, span: OffsetSpan<P, U>) -> TextSize<U> {
+        span.size()
+    }
+}
+
+impl<S: TextSegment> PositionOperations<Anchor> for AnchorBst<S> {
+    /// Compare document coordinates; handle identities must not be used as positional ordering.
+    fn compare_pos(&mut self, p1: Anchor, p2: Anchor) -> cmp::Ordering {
+        if p1 == p2 {
+            return cmp::Ordering::Equal;
+        }
+        match (p1, p2) {
+            (Anchor::START_SENTINEL, _) | (_, Anchor::END_SENTINEL) => cmp::Ordering::Less,
+            (Anchor::END_SENTINEL, _) | (_, Anchor::START_SENTINEL) => cmp::Ordering::Greater,
+            _ => {
+                let first = self.boundary_of(p1);
+                let second = self.boundary_of(p2);
+                // SAFETY: Both cuts are retained by the checked anchors.
+                unsafe {
+                    self.bst
+                        .live_boundary_node(first)
+                        .cmp(&self.bst.live_boundary_node(second))
+                }
+            }
+        }
+    }
+}
+
+impl<S: TextSegment, U: TextUnit> PositionOperations<AbsolutePosition<U>> for AnchorBst<S> {
+    /// Compare document coordinates; handle identities must not be used as positional ordering.
+    fn compare_pos(&mut self, p1: AbsolutePosition<U>, p2: AbsolutePosition<U>) -> cmp::Ordering {
+        p1.raw.cmp(&p2.raw)
+    }
+}
+
+impl<S: TextSegment, P: TextPosition, U: TextUnit> PositionOperations<Extent<P, U>> for AnchorBst<S>
+where
+    Self: PositionResolution<P, U>,
+{
+    /// Compare document coordinates; handle identities must not be used as positional ordering.
+    fn compare_pos(&mut self, p1: Extent<P, U>, p2: Extent<P, U>) -> cmp::Ordering {
+        if p1.base == p2.base {
+            return p1.offset.raw.cmp(&p2.offset.raw);
+        }
+        let first = <Self as PositionResolution<Extent<P, U>, U>>::resolve_position(self, p1);
+        let second = <Self as PositionResolution<Extent<P, U>, U>>::resolve_position(self, p2);
+        first.raw.cmp(&second.raw)
+    }
+}
+
+impl<S: TextSegment, U: TextUnit> SpanOperations<BoundsSpan<Anchor>, U> for AnchorBst<S>
+where
+    S::Summary: SizeIn<U>,
+{
+    /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
+    fn resolve_intersection(
+        &mut self,
+        s1: BoundsSpan<Anchor>,
+        s2: BoundsSpan<Anchor>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        let (a_start, a_end) = self.ordered_span_positions(s1);
+        let (b_start, b_end) = self.ordered_span_positions(s2);
+        let start = a_start.max(b_start);
+        let end = a_end.min(b_end);
+        if start >= end {
+            return None;
+        }
+        Some(self.resolve_anchor_positions::<U>(start, end))
+    }
+
+    /// Return a contiguous normalized union, or None for disjoint nonempty spans.
+    ///
+    /// Touching spans join; empty operands are ignored, with two empties choosing
+    /// the earlier coordinate.
+    fn resolve_union(
+        &mut self,
+        s1: BoundsSpan<Anchor>,
+        s2: BoundsSpan<Anchor>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        let (a_start, a_end) = self.ordered_span_positions(s1);
+        let (b_start, b_end) = self.ordered_span_positions(s2);
+        if a_start == a_end {
+            if b_start == b_end {
+                let position = a_start.min(b_start);
+                return Some(self.resolve_anchor_positions::<U>(position, position));
+            }
+            return Some(self.resolve_anchor_positions::<U>(b_start, b_end));
+        }
+        if b_start == b_end {
+            return Some(self.resolve_anchor_positions::<U>(a_start, a_end));
+        }
+        if a_start.max(b_start) > a_end.min(b_end) {
+            return None;
+        }
+        Some(self.resolve_anchor_positions::<U>(a_start.min(b_start), a_end.max(b_end)))
+    }
+}
+
+impl<S: TextSegment, U: TextUnit> SpanOperations<<Self as AnchorModel>::Pair, U> for AnchorBst<S>
+where
+    Self: SpanOperations<BoundsSpan<Self::Anchor>, U> + PairAnchors,
+{
+    /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
+    fn resolve_intersection(
+        &mut self,
+        s1: <Self as AnchorModel>::Pair,
+        s2: <Self as AnchorModel>::Pair,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        self.resolve_intersection(self.pair_anchors(s1), self.pair_anchors(s2))
+    }
+
+    /// Return the intersection length, using zero for empty or disjoint spans.
+    fn intersection_size(
+        &mut self,
+        s1: <Self as AnchorModel>::Pair,
+        s2: <Self as AnchorModel>::Pair,
+    ) -> TextSize<U> {
+        self.intersection_size(self.pair_anchors(s1), self.pair_anchors(s2))
+    }
+
+    /// Return a contiguous normalized union, or None for disjoint nonempty spans.
+    ///
+    /// Touching spans join; empty operands are ignored, with two empties choosing
+    /// the earlier coordinate.
+    fn resolve_union(
+        &mut self,
+        s1: <Self as AnchorModel>::Pair,
+        s2: <Self as AnchorModel>::Pair,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        self.resolve_union(self.pair_anchors(s1), self.pair_anchors(s2))
+    }
+
+    /// Return the contiguous union length, or zero when no contiguous union exists.
+    fn union_size(
+        &mut self,
+        s1: <Self as AnchorModel>::Pair,
+        s2: <Self as AnchorModel>::Pair,
+    ) -> TextSize<U> {
+        self.union_size(self.pair_anchors(s1), self.pair_anchors(s2))
+    }
+}
+
+impl<S: TextSegment, U: TextUnit> SpanOperations<BoundsSpan<AbsolutePosition<U>>, U>
+    for AnchorBst<S>
+{
+    /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
+    fn resolve_intersection(
+        &mut self,
+        s1: BoundsSpan<AbsolutePosition<U>>,
+        s2: BoundsSpan<AbsolutePosition<U>>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        let (start, end) =
+            intersect_intervals((s1.start.raw, s1.end.raw), (s2.start.raw, s2.end.raw))?;
+        Some(BoundsSpan::new(
+            AbsolutePosition::new(start),
+            AbsolutePosition::new(end),
+        ))
+    }
+
+    /// Return a contiguous normalized union, or None for disjoint nonempty spans.
+    ///
+    /// Touching spans join; empty operands are ignored, with two empties choosing
+    /// the earlier coordinate.
+    fn resolve_union(
+        &mut self,
+        s1: BoundsSpan<AbsolutePosition<U>>,
+        s2: BoundsSpan<AbsolutePosition<U>>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        let (start, end) = unite_intervals((s1.start.raw, s1.end.raw), (s2.start.raw, s2.end.raw))?;
+        Some(BoundsSpan::new(
+            AbsolutePosition::new(start),
+            AbsolutePosition::new(end),
+        ))
+    }
+}
+
+impl<S: TextSegment, P: TextPosition, U: TextUnit> SpanOperations<OffsetSpan<P, U>, U>
+    for AnchorBst<S>
+where
+    Self: PositionResolution<P, U>,
+{
+    /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
+    fn resolve_intersection(
+        &mut self,
+        s1: OffsetSpan<P, U>,
+        s2: OffsetSpan<P, U>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        if s1.base == s2.base {
+            let (start, end) =
+                intersect_intervals((s1.start.raw, s1.end.raw), (s2.start.raw, s2.end.raw))?;
+            let base = self.resolve_position(s1.base);
+            return Some(BoundsSpan::new(
+                AbsolutePosition::new(
+                    base.raw
+                        .checked_add_signed(start)
+                        .expect("position is out of bounds"),
+                ),
+                AbsolutePosition::new(
+                    base.raw
+                        .checked_add_signed(end)
+                        .expect("position is out of bounds"),
+                ),
+            ));
+        }
+        let first = self.resolve_span(s1);
+        let second = self.resolve_span(s2);
+        self.resolve_intersection(first, second)
+    }
+
+    /// Return the intersection length, using zero for empty or disjoint spans.
+    fn intersection_size(&mut self, s1: OffsetSpan<P, U>, s2: OffsetSpan<P, U>) -> TextSize<U> {
+        if s1.base == s2.base {
+            return intersect_intervals((s1.start.raw, s1.end.raw), (s2.start.raw, s2.end.raw))
+                .map_or(TextSize::zero(), |(start, end)| {
+                    TextSize::new(start.abs_diff(end))
+                });
+        }
+        let first = self.resolve_span(s1);
+        let second = self.resolve_span(s2);
+        self.intersection_size(first, second)
+    }
+
+    /// Return a contiguous normalized union, or None for disjoint nonempty spans.
+    ///
+    /// Touching spans join; empty operands are ignored, with two empties choosing
+    /// the earlier coordinate.
+    fn resolve_union(
+        &mut self,
+        s1: OffsetSpan<P, U>,
+        s2: OffsetSpan<P, U>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        if s1.base == s2.base {
+            let (start, end) =
+                unite_intervals((s1.start.raw, s1.end.raw), (s2.start.raw, s2.end.raw))?;
+            let base = self.resolve_position(s1.base);
+            return Some(BoundsSpan::new(
+                AbsolutePosition::new(
+                    base.raw
+                        .checked_add_signed(start)
+                        .expect("position is out of bounds"),
+                ),
+                AbsolutePosition::new(
+                    base.raw
+                        .checked_add_signed(end)
+                        .expect("position is out of bounds"),
+                ),
+            ));
+        }
+        let first = self.resolve_span(s1);
+        let second = self.resolve_span(s2);
+        self.resolve_union(first, second)
+    }
+
+    /// Return the contiguous union length, or zero when no contiguous union exists.
+    fn union_size(&mut self, s1: OffsetSpan<P, U>, s2: OffsetSpan<P, U>) -> TextSize<U> {
+        if s1.base == s2.base {
+            return unite_intervals((s1.start.raw, s1.end.raw), (s2.start.raw, s2.end.raw))
+                .map_or(TextSize::zero(), |(start, end)| {
+                    TextSize::new(start.abs_diff(end))
+                });
+        }
+        let first = self.resolve_span(s1);
+        let second = self.resolve_span(s2);
+        self.union_size(first, second)
+    }
+}
+
+impl<S: TextSegment, P: TextPosition, U: TextUnit> SpanOperations<Extent<P, U>, U> for AnchorBst<S>
+where
+    Self: PositionResolution<P, U>,
+{
+    /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
+    fn resolve_intersection(
+        &mut self,
+        s1: Extent<P, U>,
+        s2: Extent<P, U>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        self.resolve_intersection(
+            OffsetSpan::new(s1.base, TextOffset::new(0), s1.offset),
+            OffsetSpan::new(s2.base, TextOffset::new(0), s2.offset),
+        )
+    }
+
+    /// Return the intersection length, using zero for empty or disjoint spans.
+    fn intersection_size(&mut self, s1: Extent<P, U>, s2: Extent<P, U>) -> TextSize<U> {
+        self.intersection_size(
+            OffsetSpan::new(s1.base, TextOffset::new(0), s1.offset),
+            OffsetSpan::new(s2.base, TextOffset::new(0), s2.offset),
+        )
+    }
+
+    /// Return a contiguous normalized union, or None for disjoint nonempty spans.
+    ///
+    /// Touching spans join; empty operands are ignored, with two empties choosing
+    /// the earlier coordinate.
+    fn resolve_union(
+        &mut self,
+        s1: Extent<P, U>,
+        s2: Extent<P, U>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        self.resolve_union(
+            OffsetSpan::new(s1.base, TextOffset::new(0), s1.offset),
+            OffsetSpan::new(s2.base, TextOffset::new(0), s2.offset),
+        )
+    }
+
+    /// Return the contiguous union length, or zero when no contiguous union exists.
+    fn union_size(&mut self, s1: Extent<P, U>, s2: Extent<P, U>) -> TextSize<U> {
+        self.union_size(
+            OffsetSpan::new(s1.base, TextOffset::new(0), s1.offset),
+            OffsetSpan::new(s2.base, TextOffset::new(0), s2.offset),
+        )
+    }
+}
+
+impl<S: TextSegment> AnchorBst<S> {
+    /// Create or retain a cut using a cached boundary session for representable relative offsets.
+    fn create_boundary_from_origin<U: TextUnit>(
+        &mut self,
+        origin: (Option<BoundaryHandle>, i64),
+    ) -> BoundaryHandle
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        if let (Some(boundary), Ok(offset)) = (origin.0, i32::try_from(origin.1)) {
+            return self
+                .bst
+                .session_mut(boundary)
+                .create_boundary_at_offset::<U>(offset);
+        }
+        let position = self.query_origin_position::<U>(origin);
+        let size = self.bst.size_in::<U>();
+        assert!(position <= size, "position is out of bounds");
+        // Absolute inputs and offsets beyond i32 use the root search.
+        self.bst.create_boundary_at_absolute_position::<U>(position)
+    }
+}
+
+impl<S: TextSegment> CreateAnchor<Anchor> for AnchorBst<S> {
+    /// Create an independently owned anchor sharing the supplied anchor's boundary.
+    ///
+    /// A sentinel materializes a document-edge boundary instead. Neither case requires
+    /// unit-specific size or conversion traits; the supplied affinity belongs to the
+    /// new anchor independently of the original.
+    fn create_anchor(&mut self, pos: Anchor, affinity: AnchorAffinity) -> Anchor {
+        let boundary = match pos {
+            Anchor::START_SENTINEL => self.bst.create_endpoint_boundary::<Left>(),
+            Anchor::END_SENTINEL => self.bst.create_endpoint_boundary::<Right>(),
+            _ => {
+                let boundary = self.boundary_of(pos);
+                // SAFETY: The checked live anchor owns this cut.
+                unsafe { self.bst.retain_live_boundary(boundary) };
+                boundary
+            }
+        };
+        self.acquire_anchor(boundary, affinity, AnchorUser::Direct)
+    }
+}
+
+impl<S: BytePosition<U>, U: TextUnit> CreateAnchor<AbsolutePosition<U>> for AnchorBst<S>
+where
+    S::Summary: SizeIn<U>,
+{
+    /// Create an independently owned anchor at an absolute coordinate in U.
+    ///
+    /// The coordinate must be within the document and convert to a valid byte split
+    /// position. An existing cut is retained instead of creating a duplicate cut.
+    fn create_anchor(&mut self, pos: AbsolutePosition<U>, affinity: AnchorAffinity) -> Anchor {
+        let boundary = self.create_boundary_from_origin::<U>((None, i64::from(pos.raw)));
+        self.acquire_anchor(boundary, affinity, AnchorUser::Direct)
+    }
+}
+
+impl<S: BytePosition<U>, P: QueryOrigin<S, U>, U: TextUnit> CreateAnchor<Extent<P, U>>
+    for AnchorBst<S>
+where
+    S::Summary: SizeIn<U>,
+{
+    /// Create an anchor at the displaced position in U.
+    ///
+    /// Anchor-relative bases retain finger navigation through a boundary session.
+    /// A zero displacement retains the base cut; unanchored document endpoints are
+    /// created through the absolute path.
+    fn create_anchor(&mut self, pos: Extent<P, U>, affinity: AnchorAffinity) -> Anchor {
+        let origin = pos.query_origin(self);
+        let boundary = self.create_boundary_from_origin::<U>(origin);
+        self.acquire_anchor(boundary, affinity, AnchorUser::Direct)
+    }
+}
+
+/// Create anchors from resolved positions, using typed units only where coordinates require them.
+macro_rules! resolved_anchor_creation {
+    ($position:ty, $unit:ty $(, $generic:ident : $bound:path)*) => {
+        impl<S: BytePosition<$unit>, $($generic: $bound),*> CreateAnchor<$position> for AnchorBst<S>
+        where
+            Self: PositionResolution<$position, $unit> + AnchorModel<Anchor = Anchor>,
+            S::Summary: SizeIn<$unit>,
+        {
+            /// Resolve the line or point input once, then create its anchor at that absolute coordinate.
+            fn create_anchor(&mut self, pos: $position, affinity: AnchorAffinity) -> Anchor {
+                let position = self.resolve_position(pos);
+                self.create_anchor(position, affinity)
+            }
+        }
+    };
+}
+
+resolved_anchor_creation!(LineStart, ByteUnit);
+resolved_anchor_creation!(LineEnd, ByteUnit);
+resolved_anchor_creation!(Point<U>, U, U: TextUnit);
+
+impl<S: TextSegment, P: TextPosition> BatchCreateAnchors<PositionArrayBatch<P>> for AnchorBst<S> where
+    Self: CreateAnchor<P>
+{
+}
+
+impl<S: TextSegment, P: TextPosition, U: TextUnit> BatchCreateAnchors<ExtentBatch<P, U>>
+    for AnchorBst<S>
+where
+    Self: CreateAnchor<Extent<P, U>>,
+{
+}
+
+impl<S: TextSegment, P: TextPosition> CreatePair<BoundsSpan<P>> for AnchorBst<S>
+where
+    Self: CreateAnchor<P> + AnchorModel<Anchor = Anchor, Pair = Pair>,
+{
+    /// Create an owned pair using the creation capability of each supplied endpoint.
+    ///
+    /// Both newly created anchors transfer to pair ownership. In particular, anchor
+    /// bounds only retain existing boundaries and require no unit-specific capabilities.
+    fn create_pair(&mut self, span: BoundsSpan<P>, affinity: PairAffinity) -> Pair {
+        let (start_affinity, end_affinity) = affinity.anchors();
+        let start = self.create_anchor(span.start, start_affinity);
+        let end = self.create_anchor(span.end, end_affinity);
+        // Custom CreateAnchor implementations must supply independent live endpoints.
+        assert_ne!(start, end, "pair endpoints must own separate anchors");
+        assert_eq!(self.get_anchor_entry(start).user, AnchorUser::Direct);
+        assert_eq!(self.get_anchor_entry(end).user, AnchorUser::Direct);
+        let id = self.pairs.acquire(PairEntry { start, end });
+        let pair = Pair::new(u32::try_from(id).expect("pair ID overflow"));
+        // SAFETY: Both owned endpoints were checked above and neither was removed.
+        unsafe {
+            self.anchors.get_unchecked_mut(start.as_usize()).user = AnchorUser::Pair(pair);
+            self.anchors.get_unchecked_mut(end.as_usize()).user = AnchorUser::Pair(pair);
+        }
+        pair
+    }
+}
+
+/// Resolve a span once, then create its two owned endpoint anchors.
+macro_rules! resolved_pair_creation {
+    ($span:ty, $unit:ty $(, $generic:ident : $bound:path)*) => {
+        impl<S: BytePosition<$unit>, $($generic: $bound),*> CreatePair<$span> for AnchorBst<S>
+        where
+            Self: SpanResolution<$span, $unit> + AnchorModel<Anchor = Anchor, Pair = Pair>,
+            S::Summary: SizeIn<$unit>,
+        {
+            /// Resolve both coordinates before creation, then create the owned endpoints.
+            ///
+            /// OffsetSpan and Extent evaluate their base once rather than resolving a base
+            /// independently for each offset.
+            fn create_pair(&mut self, span: $span, affinity: PairAffinity) -> Pair {
+                // Resolve OffsetSpan and Extent once before either endpoint is created.
+                let bounds = self.resolve_span(span);
+                self.create_pair(bounds, affinity)
+            }
+        }
+    };
+}
+
+resolved_pair_creation!(OffsetSpan<P, U>, U, P: TextPosition, U: TextUnit);
+resolved_pair_creation!(Extent<P, U>, U, P: TextPosition, U: TextUnit);
+resolved_pair_creation!(Point<U>, U, U: TextUnit);
+resolved_pair_creation!(Row, ByteUnit);
+
+impl<S: TextSegment> CreatePair<Pair> for AnchorBst<S> {
+    /// Create an independent pair sharing the original pair's boundary locations.
+    ///
+    /// The new pair owns new anchors with the supplied affinity; no unit-specific
+    /// resolution or conversion is needed.
+    fn create_pair(&mut self, pair: Pair, affinity: PairAffinity) -> Pair {
+        self.create_pair(self.pair_anchors(pair), affinity)
+    }
+}
+
+impl<S: TextSegment, B: TextSpanBatch> BatchCreatePairs<B> for AnchorBst<S> where
+    Self: CreatePair<B::Member>
+{
+}
+
+// Resolve model inputs before editing; the core operations below use absolute
+// coordinates. Model-specific APIs supply replacement and empty segments.
+// Anchor ownership, affinity, and batch snapshot handling live only here.
+impl<S: TextSegment> AnchorBst<S> {
+    /// Resolve the complete span before any mutation and replace its normalized bounds with one segment.
+    pub(crate) fn replace_span_with_segment<T: TextSpan, U: TextUnit>(
+        &mut self,
+        span: T,
+        replacement: S,
+        empty: impl Fn() -> S,
+    ) where
+        Self: SpanResolution<T, U>,
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        let bounds = self.resolve_span(span);
+        self.replace_segment_range::<U>(
+            bounds.start.raw.min(bounds.end.raw),
+            bounds.start.raw.max(bounds.end.raw),
+            replacement,
+            empty,
+        );
+    }
+
+    /// Resolve both endpoints before deletion can destroy input anchor identities, then delete normalized bounds.
+    pub(crate) fn delete_span_content<T: TextSpan, U: TextUnit>(
+        &mut self,
+        span: T,
+        empty: impl Fn() -> S,
+    ) where
+        Self: SpanResolution<T, U>,
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        let bounds = self.resolve_span(span);
+        self.delete_segment_range::<U>(
+            bounds.start.raw.min(bounds.end.raw),
+            bounds.start.raw.max(bounds.end.raw),
+            empty,
+        );
+    }
+
+    /// Resolve one position and its signed selection endpoint, then perform the shared segment replacement.
+    pub(crate) fn apply_segment_edit<P: TextPosition, U: TextUnit>(
+        &mut self,
+        pos: P,
+        selection_offset: TextOffset<U>,
+        replacement: S,
+        empty: impl Fn() -> S,
+    ) where
+        Self: PositionResolution<P, U>,
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        let start = self.resolve_position(pos).raw;
+        let end = start
+            .checked_add_signed(selection_offset.raw)
+            .expect("selection is out of bounds");
+        self.replace_segment_range::<U>(start.min(end), start.max(end), replacement, empty);
+    }
+
+    /// Snapshot every position and signed selection endpoint before executing the shared replacement batch.
+    pub(crate) fn batch_apply_segment_edit<B: TextPositionBatch, U: TextUnit>(
+        &mut self,
+        positions: &B,
+        selection_offset: TextOffset<U>,
+        replacement: S,
+        empty: impl Fn() -> S,
+    ) where
+        Self: PositionResolution<B::Member, U>,
+        S: BytePosition<U> + Clone,
+        S::Summary: SizeIn<U>,
+    {
+        let mut ranges = Vec::with_capacity(positions.len() as usize);
+        for index in 0..positions.len() {
+            let start = self.resolve_position(positions.get(index)).raw;
+            let end = start
+                .checked_add_signed(selection_offset.raw)
+                .expect("selection is out of bounds");
+            ranges.push((start.min(end), start.max(end)));
+        }
+        self.replace_segment_ranges::<U>(ranges, replacement, empty);
+    }
+
+    /// Snapshot all span endpoints before applying the same replacement segment to every normalized selection.
+    pub(crate) fn batch_replace_spans_with_segment<B: TextSpanBatch, U: TextUnit>(
+        &mut self,
+        spans: &B,
+        replacement: S,
+        empty: impl Fn() -> S,
+    ) where
+        Self: SpanResolution<B::Member, U>,
+        S: BytePosition<U> + Clone,
+        S::Summary: SizeIn<U>,
+    {
+        let mut ranges = Vec::with_capacity(spans.len() as usize);
+        for index in 0..spans.len() {
+            let bounds = self.resolve_span(spans.get(index));
+            ranges.push((
+                bounds.start.raw.min(bounds.end.raw),
+                bounds.start.raw.max(bounds.end.raw),
+            ));
+        }
+        self.replace_segment_ranges::<U>(ranges, replacement, empty);
+    }
+
+    /// Insert a segment at an absolute coordinate in U, splitting mixed-affinity groups as needed.
+    ///
+    /// Before anchors retain the original cut; After anchors are rebound to the cut
+    /// after inserted content. Empty insertion does not change anchor ownership.
+    pub(crate) fn insert_segment_at<U: TextUnit>(&mut self, position: u32, inserted: S)
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        let inserted_size = inserted.summary().size_in();
+        let size = self.bst.size_in::<U>();
+        assert!(position <= size, "position is out of bounds");
+        let end = position
+            .checked_add(inserted_size)
+            .expect("text size overflow");
+        size.checked_add(inserted_size).expect("text size overflow");
+        if inserted_size == 0 {
+            return;
+        }
+        let Some(boundary) = self.bst.boundary_at_position::<U>(position) else {
+            self.bst.insert_segment_at_position::<U>(position, inserted);
+            return;
+        };
+        let group = self.coincident_anchors.get_strict(boundary.as_usize());
+        let after_count = group
+            .iter()
+            .filter(|&&anchor| {
+                // SAFETY: Reverse-group membership guarantees a live slot.
+                unsafe { self.anchors.get_unchecked(anchor.as_usize()) }.affinity
+                    == AnchorAffinity::After
+            })
+            .count();
+        if after_count == 0 {
+            self.bst
+                .insert_segment_at_boundary::<Right>(boundary, inserted);
+        } else if after_count == group.len() {
+            self.bst
+                .insert_segment_at_boundary::<Left>(boundary, inserted);
+        } else {
+            // Retain the original boundary for Before anchors and split off
+            // After anchors at the end of the inserted segment.
+            let after_boundary = {
+                let mut session = self.bst.session_mut(boundary);
+                session.insert_segment::<Right>(inserted);
+                i32::try_from(inserted_size)
+                    .ok()
+                    .map(|offset| session.create_boundary_at_offset::<U>(offset))
+            };
+            let after_boundary = after_boundary
+                .unwrap_or_else(|| self.bst.create_boundary_at_absolute_position::<U>(end));
+            let mut slot = 0;
+            while let Some(&anchor) = self
+                .coincident_anchors
+                .get_strict(boundary.as_usize())
+                .get(slot)
+            {
+                // SAFETY: The anchor was read from the current reverse group.
+                let entry = unsafe { self.anchors.get_unchecked(anchor.as_usize()) };
+                if entry.affinity == AnchorAffinity::After {
+                    self.rebind_anchor_boundary(anchor, after_boundary);
+                } else {
+                    slot += 1;
+                }
+            }
+            // Each moved anchor owns a reference; release creation's temporary one.
+            self.bst.release_boundary(after_boundary);
+        }
+    }
+
+    /// Preflight the resulting length, delete normalized absolute bounds, and insert replacement at start.
+    pub(crate) fn replace_segment_range<U: TextUnit>(
+        &mut self,
+        start: u32,
+        end: u32,
+        replacement: S,
+        empty: impl Fn() -> S,
+    ) where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        let size = self.bst.size_in::<U>();
+        assert!(start <= end && end <= size, "replacement is out of bounds");
+        let inserted_size = replacement.summary().size_in();
+        (size - (end - start))
+            .checked_add(inserted_size)
+            .expect("text size overflow");
+        if start == end {
+            self.insert_segment_at::<U>(start, replacement);
+            return;
+        }
+        let keep_start = preserves_start_cut(&self.anchors, &self.coincident_anchors);
+        if let Some(leaf) = self.bst.leaf_for_replacement::<U>(start, end, &keep_start) {
+            self.bst.replace_in_leaf::<U>(leaf, start, end, replacement);
+            return;
+        }
+        self.delete_segment_range::<U>(start, end, empty);
+        self.insert_segment_at::<U>(start, replacement);
+    }
+
+    /// Coordinates refer to the original document. Nonempty selections may
+    /// touch but cannot overlap; duplicate insertions are allowed. Snapshot
+    /// resolution belongs to the caller, before any anchor can be destroyed.
+    pub(crate) fn replace_segment_ranges<U: TextUnit>(
+        &mut self,
+        mut ranges: Vec<(u32, u32)>,
+        replacement: S,
+        empty: impl Fn() -> S,
+    ) where
+        S: BytePosition<U> + Clone,
+        S::Summary: SizeIn<U>,
+    {
+        ranges.sort_unstable();
+        let original_size = self.bst.size_in::<U>();
+        let mut previous_end = 0;
+        for &(start, end) in &ranges {
+            assert!(
+                start <= end && end <= original_size,
+                "replacement is out of bounds"
+            );
+            assert!(start >= previous_end, "batch selections overlap");
+            previous_end = end;
+        }
+        let replacement_size = replacement.summary().size_in();
+        let mut size = original_size;
+        for &(start, end) in ranges.iter().rev() {
+            size = (size - (end - start))
+                .checked_add(replacement_size)
+                .expect("text size overflow");
+        }
+        if replacement_size == 0 {
+            ranges.retain(|&(start, end)| start != end);
+        }
+        let replacement = if ranges.len() > 1 {
+            let keep_start = preserves_start_cut(&self.anchors, &self.coincident_anchors);
+            match self
+                .bst
+                .try_replace_leaf_ranges::<U>(&ranges, replacement, &keep_start)
+            {
+                Ok(()) => return,
+                Err(replacement) => replacement,
+            }
+        } else {
+            replacement
+        };
+
+        // A cut-changing edit can relocate other cuts or release a pair's distant
+        // endpoint. Discover each safe run against the current tree, right to left.
+        let mut end = ranges.len();
+        let mut replacement = Some(replacement);
+        while end > 0 {
+            let (start, finish) = ranges[end - 1];
+            let mut first = end - 1;
+            let keep_start = preserves_start_cut(&self.anchors, &self.coincident_anchors);
+            if self
+                .bst
+                .leaf_for_replacement::<U>(start, finish, &keep_start)
+                .is_some()
+            {
+                while first > 0 {
+                    let (start, finish) = ranges[first - 1];
+                    if self
+                        .bst
+                        .leaf_for_replacement::<U>(start, finish, &keep_start)
+                        .is_none()
+                    {
+                        break;
+                    }
+                    first -= 1;
+                }
+            }
+
+            let inserted = if first == 0 {
+                replacement.take().unwrap()
+            } else {
+                replacement.as_ref().unwrap().clone()
+            };
+            if end - first == 1 {
+                self.replace_segment_range::<U>(start, finish, inserted, &empty);
+            } else {
+                let result = self.bst.try_replace_leaf_ranges::<U>(
+                    &ranges[first..end],
+                    inserted,
+                    &keep_start,
+                );
+                assert!(result.is_ok(), "run was checked against the current tree");
+            }
+            end = first;
+        }
+    }
+
+    /// Destroy selected anchors and owning pairs, coalesce surviving endpoints,
+    /// then let BST repair the text range and released cuts in one batch.
+    /// `empty` must construct a segment with the additive-identity summary.
+    pub(crate) fn delete_segment_range<U: TextUnit>(
+        &mut self,
+        start: u32,
+        end: u32,
+        empty: impl Fn() -> S,
+    ) where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        assert!(
+            start <= end && end <= self.bst.size_in::<U>(),
+            "deletion is out of bounds"
+        );
+        if start == end {
+            return;
+        }
+        let (left, right) = self.bst.boundaries_at_span_ends::<U>(start, end);
+        let mut direct = Vec::new();
+        let mut pairs = HashSet::new();
+        let mut select = |anchor, owner| match owner {
+            AnchorUser::Direct => direct.push(anchor),
+            AnchorUser::Pair(pair) => {
+                pairs.insert(pair);
+            }
+        };
+        self.bst
+            .visit_boundaries_in_span::<U>(start, end, |boundary| {
+                for &anchor in self.coincident_anchors.get_strict(boundary.as_usize()) {
+                    // SAFETY: The cut's reverse group contains only live anchors.
+                    let entry = unsafe { self.anchors.get_unchecked(anchor.as_usize()) };
+                    if Some(boundary) != left || entry.affinity == AnchorAffinity::After {
+                        select(anchor, entry.user);
+                    }
+                }
+            });
+        if let Some(boundary) = right {
+            for &anchor in self.coincident_anchors.get_strict(boundary.as_usize()) {
+                // SAFETY: The cut's reverse group contains only live anchors.
+                let entry = unsafe { self.anchors.get_unchecked(anchor.as_usize()) };
+                if entry.affinity == AnchorAffinity::Before {
+                    select(anchor, entry.user);
+                }
+            }
+        }
+
+        let mut released = Vec::new();
+        for pair in pairs {
+            let entry = self.take_pair_entry(pair);
+            self.release_anchor_deferred(entry.start, &mut released);
+            self.release_anchor_deferred(entry.end, &mut released);
+        }
+        for anchor in direct {
+            self.release_anchor_deferred(anchor, &mut released);
+        }
+
+        let left = left.filter(|boundary| {
+            !self
+                .coincident_anchors
+                .get_strict(boundary.as_usize())
+                .is_empty()
+        });
+        let right = right.filter(|boundary| {
+            !self
+                .coincident_anchors
+                .get_strict(boundary.as_usize())
+                .is_empty()
+        });
+        let seam = left.or(right);
+        if let (Some(destination), Some(source)) = (left, right) {
+            while let Some(&anchor) = self.coincident_anchors.get_strict(source.as_usize()).last() {
+                let old_boundary = self.rebind_anchor_group(anchor, destination).unwrap();
+                if self.bst.release_boundary_deferred(old_boundary) {
+                    released.push(old_boundary);
+                }
+            }
+        }
+        self.bst
+            .delete_range::<U>(start, end, seam, &released, empty);
+    }
+}
+
+/// Adapt line and point positions to absolute query origins through existing resolution.
+macro_rules! resolved_query_origin {
+    ($position:ty) => {
+        impl<S: TextSegment, U: TextUnit> QueryOrigin<S, U> for $position
+        where
+            AnchorBst<S>: PositionResolution<$position, U>,
+        {
+            /// Return an optional retained-boundary origin and a signed displacement in U.
+            ///
+            /// A missing origin denotes an absolute coordinate. Extents retain their base
+            /// origin and add their displacement instead of restarting navigation.
+            fn query_origin(self, model: &AnchorBst<S>) -> (Option<BoundaryHandle>, i64)
+            where
+                S::Summary: SizeIn<U>,
+            {
+                (None, i64::from(model.resolve_position(self).raw))
+            }
+        }
+    };
+}
+
+resolved_query_origin!(LineStart);
+resolved_query_origin!(LineEnd);
+resolved_query_origin!(Point<U>);
+
+/// Adapt row and point spans to endpoint query coordinates through existing resolution.
+macro_rules! resolved_query_span {
+    ($span:ty) => {
+        impl<S: TextSegment, U: TextUnit> QuerySpanBounds<S, U> for $span
+        where
+            AnchorBst<S>: SpanResolution<$span, U>,
+        {
+            /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
+            fn query_bounds(self, model: &AnchorBst<S>) -> (u32, u32)
+            where
+                S::Summary: SizeIn<U>,
+            {
+                let bounds = model.resolve_span(self);
+                (bounds.start.raw, bounds.end.raw)
+            }
+        }
+    };
+}
+
+resolved_query_span!(Row);
+resolved_query_span!(Point<U>);
+
+impl<S: TextSegment> PositionOperations<LineStart> for AnchorBst<S> {
+    /// Compare document coordinates; handle identities must not be used as positional ordering.
+    fn compare_pos(&mut self, first: LineStart, second: LineStart) -> cmp::Ordering {
+        first.row().cmp(&second.row())
+    }
+}
+
+impl<S: TextSegment> PositionOperations<LineEnd> for AnchorBst<S> {
+    /// Compare document coordinates; handle identities must not be used as positional ordering.
+    fn compare_pos(&mut self, first: LineEnd, second: LineEnd) -> cmp::Ordering {
+        first.row().cmp(&second.row())
+    }
+}
+
+impl<S: TextSegment, U: TextUnit> PositionOperations<Point<U>> for AnchorBst<S> {
+    /// Compare document coordinates; handle identities must not be used as positional ordering.
+    fn compare_pos(&mut self, first: Point<U>, second: Point<U>) -> cmp::Ordering {
+        first
+            .row
+            .cmp(&second.row)
+            .then_with(|| first.col.cmp(&second.col))
+    }
+}
+
+// Anchor bounds retain their topology-based implementation. Other new bounds
+// resolve through the existing numeric interval operations, keeping their
+// normalization and empty-span semantics consistent.
+/// Resolve non-anchor bounds and reuse the numeric interval-operation semantics.
+macro_rules! resolved_span_operations {
+    ($span:ty $(, $generic:ident : $bound:path)*) => {
+        impl<S: TextSegment, U: TextUnit, $($generic: $bound),*> SpanOperations<$span, U>
+            for AnchorBst<S>
+        where
+            Self: SpanResolution<$span, U>,
+        {
+            /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
+            fn resolve_intersection(
+                &mut self,
+                first: $span,
+                second: $span,
+            ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+                let first = self.resolve_span(first);
+                let second = self.resolve_span(second);
+                self.resolve_intersection(first, second)
+            }
+
+            /// Return a contiguous normalized union, or None for disjoint nonempty spans.
+            ///
+            /// Touching spans join; empty operands are ignored, with two empties choosing
+            /// the earlier coordinate.
+            fn resolve_union(
+                &mut self,
+                first: $span,
+                second: $span,
+            ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+                let first = self.resolve_span(first);
+                let second = self.resolve_span(second);
+                self.resolve_union(first, second)
+            }
+        }
+    };
+}
+
+resolved_span_operations!(Row);
+resolved_span_operations!(BoundsSpan<LineStart>);
+resolved_span_operations!(BoundsSpan<LineEnd>);
+
+enum BoundsOperation {
+    Intersection,
+    Union,
+}
+
+impl BoundsOperation {
+    fn apply<T: Copy + Ord>(&self, first: (T, T), second: (T, T)) -> Option<(T, T)> {
+        match self {
+            Self::Intersection => intersect_intervals(first, second),
+            Self::Union => unite_intervals(first, second),
+        }
+    }
+}
+
+impl<S: TextSegment> AnchorBst<S> {
+    fn absolute_bounds_operation<P: TextPosition, U: TextUnit>(
+        &self,
+        first: BoundsSpan<P>,
+        second: BoundsSpan<P>,
+        operation: BoundsOperation,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>>
+    where
+        Self: SpanResolution<BoundsSpan<P>, U>,
+    {
+        let a = self.resolve_span(first);
+        let b = self.resolve_span(second);
+        let (start, end) = operation.apply((a.start.raw, a.end.raw), (b.start.raw, b.end.raw))?;
+        Some(BoundsSpan::new(
+            AbsolutePosition::new(start),
+            AbsolutePosition::new(end),
+        ))
+    }
+
+    fn point_bounds_operation<U: TextUnit>(
+        &self,
+        first: BoundsSpan<Point<U>>,
+        second: BoundsSpan<Point<U>>,
+        operation: BoundsOperation,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>>
+    where
+        Self: SpanResolution<BoundsSpan<Point<U>>, U>,
+    {
+        let row = first.start.row;
+        if row != first.end.row || row != second.start.row || row != second.end.row {
+            return self.absolute_bounds_operation(first, second, operation);
+        }
+        let a = (first.start.col, first.end.col);
+        let b = (second.start.col, second.end.col);
+        let result = operation.apply(a, b);
+        // Validate every input even if the intersection or union is empty.
+        let max = a.0.max(a.1).max(b.0).max(b.1);
+        let origin = self
+            .resolve_span(BoundsSpan::new(Point::new(row, 0), Point::new(row, max)))
+            .start
+            .raw;
+        let (start, end) = result?;
+        Some(BoundsSpan::new(
+            AbsolutePosition::new(origin + start),
+            AbsolutePosition::new(origin + end),
+        ))
+    }
+
+    fn extent_bounds_operation<P: TextPosition, U: TextUnit>(
+        &self,
+        first: BoundsSpan<Extent<P, U>>,
+        second: BoundsSpan<Extent<P, U>>,
+        operation: BoundsOperation,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>>
+    where
+        Self: SpanResolution<BoundsSpan<Extent<P, U>>, U>,
+    {
+        let base = &first.start.base;
+        if *base != first.end.base || *base != second.start.base || *base != second.end.base {
+            return self.absolute_bounds_operation(first, second, operation);
+        }
+        let a = (first.start.offset.raw, first.end.offset.raw);
+        let b = (second.start.offset.raw, second.end.offset.raw);
+        let result = operation.apply(a, b);
+        // The extreme offsets validate all operands against the u32 coordinate space.
+        let min = a.0.min(a.1).min(b.0).min(b.1);
+        let max = a.0.max(a.1).max(b.0).max(b.1);
+        let start = Extent {
+            base: base.clone(),
+            offset: TextOffset::new(min),
+        };
+        let end = Extent {
+            base: first.start.base,
+            offset: TextOffset::new(max),
+        };
+        let minimum = self.resolve_span(BoundsSpan::new(start, end)).start.raw;
+        let (start, end) = result?;
+        Some(BoundsSpan::new(
+            AbsolutePosition::new(minimum + min.abs_diff(start)),
+            AbsolutePosition::new(minimum + min.abs_diff(end)),
+        ))
+    }
+}
+
+impl<S: TextSegment, U: TextUnit> SpanOperations<BoundsSpan<Point<U>>, U> for AnchorBst<S>
+where
+    Self: SpanResolution<BoundsSpan<Point<U>>, U>,
+{
+    fn resolve_intersection(
+        &mut self,
+        first: BoundsSpan<Point<U>>,
+        second: BoundsSpan<Point<U>>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        self.point_bounds_operation(first, second, BoundsOperation::Intersection)
+    }
+
+    fn resolve_union(
+        &mut self,
+        first: BoundsSpan<Point<U>>,
+        second: BoundsSpan<Point<U>>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        self.point_bounds_operation(first, second, BoundsOperation::Union)
+    }
+}
+
+impl<S: TextSegment, P: TextPosition, U: TextUnit> SpanOperations<BoundsSpan<Extent<P, U>>, U>
+    for AnchorBst<S>
+where
+    Self: SpanResolution<BoundsSpan<Extent<P, U>>, U>,
+{
+    fn resolve_intersection(
+        &mut self,
+        first: BoundsSpan<Extent<P, U>>,
+        second: BoundsSpan<Extent<P, U>>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        self.extent_bounds_operation(first, second, BoundsOperation::Intersection)
+    }
+
+    fn resolve_union(
+        &mut self,
+        first: BoundsSpan<Extent<P, U>>,
+        second: BoundsSpan<Extent<P, U>>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        self.extent_bounds_operation(first, second, BoundsOperation::Union)
+    }
+}
+
+impl<S: TextSegment, U: TextUnit> SpanOperations<Point<U>, U> for AnchorBst<S>
+where
+    Self: SpanResolution<Point<U>, U>,
+{
+    /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
+    fn resolve_intersection(
+        &mut self,
+        first: Point<U>,
+        second: Point<U>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        if first.row == second.row {
+            let col = first.col.min(second.col);
+            return (col != 0).then(|| self.resolve_span(Point::new(first.row, col)));
+        }
+        let first = self.resolve_span(first);
+        let second = self.resolve_span(second);
+        self.resolve_intersection(first, second)
+    }
+
+    /// Return the intersection length, using zero for empty or disjoint spans.
+    fn intersection_size(&mut self, first: Point<U>, second: Point<U>) -> TextSize<U> {
+        if first.row == second.row {
+            return TextSize::new(first.col.min(second.col));
+        }
+        let first = self.resolve_span(first);
+        let second = self.resolve_span(second);
+        self.intersection_size(first, second)
+    }
+
+    /// Return a contiguous normalized union, or None for disjoint nonempty spans.
+    ///
+    /// Touching spans join; empty operands are ignored, with two empties choosing
+    /// the earlier coordinate.
+    fn resolve_union(
+        &mut self,
+        first: Point<U>,
+        second: Point<U>,
+    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
+        if first.row == second.row {
+            return Some(self.resolve_span(Point::new(first.row, first.col.max(second.col))));
+        }
+        let first = self.resolve_span(first);
+        let second = self.resolve_span(second);
+        self.resolve_union(first, second)
+    }
+
+    /// Return the contiguous union length, or zero when no contiguous union exists.
+    fn union_size(&mut self, first: Point<U>, second: Point<U>) -> TextSize<U> {
+        if first.row == second.row {
+            return TextSize::new(first.col.max(second.col));
+        }
+        let first = self.resolve_span(first);
+        let second = self.resolve_span(second);
+        self.union_size(first, second)
+    }
+}

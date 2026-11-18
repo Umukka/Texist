@@ -1,0 +1,532 @@
+//! Capabilities and query relations for models with anchors and owned pairs.
+//!
+//! Anchor identity is separate from position. Affinity controls insertion stickiness
+//! and deletion-edge inclusion independently for each anchor. Coincident group
+//! handles identify anchors on one boundary, rather than arbitrary collections.
+
+use super::{AbsolutePosition, BoundsSpan, TextOffset, TextPosition, TextSize, TextSpan, TextUnit};
+use crate::model::{TextPositionBatch, TextSpanBatch};
+use std::{cmp, collections::HashSet, hash::Hash};
+use unyk::marker::PhantomInvariant;
+
+/// Associated identity types used by an anchor-capable model.
+pub trait AnchorModel: Sized {
+    /// The model's anchor identity type, including document-edge sentinels.
+    type Anchor: AnchorHandle;
+    /// The model's identity for a pair owning two endpoint anchors.
+    type Pair: PairHandle;
+    /// The model's identity for anchors sharing a boundary.
+    type CoincidentAnchors: CoincidentAnchorsHandle;
+}
+
+/// An opaque identity for a group sharing one text boundary.
+///
+/// It does not represent arbitrary anchors. Group validity and membership lifetime
+/// are controlled by the model.
+pub trait CoincidentAnchorsHandle: Copy + Eq + Hash {}
+
+/// Inspect coincident-group membership and pair ownership without copying anchors.
+pub trait CoincidentAnchorAccess: AnchorModel {
+    /// Return the current reverse-group identity for a live stored anchor.
+    fn coincident_anchors_of(&self, anchor: Self::Anchor) -> Self::CoincidentAnchors;
+
+    /// Enumerates the group's current members. Enumeration order is unspecified.
+    fn coincident_anchors(
+        &self,
+        group: Self::CoincidentAnchors,
+    ) -> impl ExactSizeIterator<Item = Self::Anchor> + '_;
+
+    /// Return the pair owning this endpoint, or None for an independently owned anchor.
+    fn anchor_pair(&self, anchor: Self::Anchor) -> Option<Self::Pair>;
+}
+
+/// Create an independently owned anchor from a position representation.
+///
+/// The input may carry a unit or be unit-independent, such as another anchor.
+pub trait CreateAnchor<P: TextPosition>: AnchorModel {
+    /// Create an independently owned anchor at pos with the supplied affinity.
+    ///
+    /// Inputs may be unit-bound coordinates or unit-independent identities. Cloning
+    /// an identity must not require unit conversion merely to retain its boundary.
+    fn create_anchor(&mut self, pos: P, affinity: AnchorAffinity) -> Self::Anchor;
+}
+
+/// Create one anchor per batch member, preserving input order in the output.
+pub trait BatchCreateAnchors<B: TextPositionBatch>: CreateAnchor<B::Member> {
+    /// Write one newly owned anchor per input into out, preserving input order.
+    ///
+    /// The output must have at least as many slots as the batch. This default performs
+    /// individual creation; a model may specialize batches with additional structure.
+    #[inline]
+    fn batch_create_anchors(
+        &mut self,
+        batch: &B,
+        out: &mut [Self::Anchor],
+        affinity: AnchorAffinity,
+    ) -> () {
+        for i in 0..batch.len() {
+            out[i as usize] = self.create_anchor(batch.get(i), affinity);
+        }
+    }
+}
+
+/// Destroy an independently owned anchor and release its structural reference.
+pub trait DestroyAnchor: AnchorModel {
+    /// Release an independently owned anchor; pair endpoints must instead be destroyed through their pair.
+    fn destroy_anchor(&mut self, anchor: Self::Anchor) -> ();
+}
+
+/// Create a span identity owning two anchors with endpoint affinities.
+pub trait CreatePair<S: TextSpan>: AnchorModel {
+    /// Create two owned endpoint anchors with the selected pair-affinity policy.
+    fn create_pair(&mut self, span: S, affinity: PairAffinity) -> Self::Pair;
+}
+
+/// Create one owned pair per batch span, preserving input order.
+pub trait BatchCreatePairs<B: TextSpanBatch>: CreatePair<B::Member> {
+    /// Write one newly owned pair per input span into out; the output must fit the complete batch.
+    #[inline]
+    fn batch_create_pairs(
+        &mut self,
+        batch: &B,
+        out: &mut [Self::Pair],
+        affinity: PairAffinity,
+    ) -> () {
+        for i in 0..batch.len() {
+            out[i as usize] = self.create_pair(batch.get(i), affinity);
+        }
+    }
+}
+
+/// Destroy a pair together with both owned endpoint anchors.
+pub trait DestroyPair: AnchorModel {
+    /// Remove a live pair and release both owned endpoint anchors.
+    fn destroy_pair(&mut self, pair: Self::Pair) -> ();
+}
+
+/// Borrow the endpoint identities owned by a pair.
+pub trait PairAnchors: AnchorModel {
+    /// Return the endpoint identities owned by a live pair without transferring ownership.
+    fn pair_anchors(&self, pair: Self::Pair) -> BoundsSpan<Self::Anchor>;
+}
+
+/// Query exact groups, strict neighbors, and containing pairs around a position.
+pub trait PositionQuery<P: TextPosition, U: TextUnit>: AnchorModel {
+    /// Return exact and surrounding relations for a position in the selected query unit.
+    fn query_position(&mut self, pos: P) -> PositionQueryResult<Self, U>;
+
+    /// Return strict neighbors and the pairs containing this position.
+    #[inline]
+    fn query_position_between(&mut self, pos: P) -> BetweenRelation<Self, U> {
+        self.query_position(pos).between
+    }
+
+    /// Return strict neighboring groups with distances in U, without requiring pair results.
+    #[inline]
+    fn query_position_surrounding(
+        &mut self,
+        pos: P,
+    ) -> SurroundingAnchors<Self::CoincidentAnchors, U> {
+        self.query_position_between(pos).surrounding_anchors
+    }
+
+    /// Return the strictly preceding group and its distance, or the distance to document start.
+    #[inline]
+    fn query_position_left(&mut self, pos: P) -> AnchorDistance<Self::CoincidentAnchors, U> {
+        self.query_position_surrounding(pos).left
+    }
+
+    /// Return the strictly following group and its distance, or the distance to document end.
+    #[inline]
+    fn query_position_right(&mut self, pos: P) -> AnchorDistance<Self::CoincidentAnchors, U> {
+        self.query_position_surrounding(pos).right
+    }
+
+    /// Return the exact coincident group, if any, without retaining it.
+    #[inline]
+    fn query_position_at(&mut self, pos: P) -> Option<AtRelation<Self>> {
+        self.query_position(pos).at
+    }
+}
+
+/// Query endpoint relations, contained identities, and enclosing pairs for a span.
+pub trait SpanQuery<S: TextSpan, U: TextUnit>: AnchorModel {
+    /// Queries normalized bounds. Contained anchors use [start, end); contained
+    /// pairs fit wholly inside, with empty pairs included only at positions in
+    /// that interval. Empty query spans contain no anchors or pairs and use
+    /// position containment when finding enclosing pairs.
+    fn query_span(&mut self, span: S) -> SpanQueryResult<Self, U>;
+
+    /// Collect anchors and pairs contained by the normalized span.
+    #[inline]
+    fn query_span_contains(&mut self, span: S) -> ContainsRelation<Self> {
+        self.query_span(span).contains
+    }
+
+    /// Collect anchors in the normalized half-open span without requiring pair results.
+    #[inline]
+    fn query_span_contains_anchors(&mut self, span: S) -> AnchorContainsRelation<Self::Anchor> {
+        self.query_span_contains(span).anchors
+    }
+
+    /// Collect wholly contained pairs; empty query spans contain no pairs.
+    #[inline]
+    fn query_span_contains_pairs(&mut self, span: S) -> PairContainsRelation<Self::Pair> {
+        self.query_span_contains(span).pairs
+    }
+
+    /// Return the outer strict neighbors and pairs enclosing the complete span.
+    #[inline]
+    fn query_span_between(&mut self, span: S) -> BetweenRelation<Self, U> {
+        self.query_span(span).between
+    }
+
+    /// Return strict neighbors outside normalized span bounds without scanning pair ownership.
+    #[inline]
+    fn query_span_surrounding(
+        &mut self,
+        span: S,
+    ) -> SurroundingAnchors<Self::CoincidentAnchors, U> {
+        self.query_span(span).between.surrounding_anchors
+    }
+}
+
+/// Resolve a position representation to an absolute coordinate in U.
+pub trait PositionResolution<P: TextPosition, U: TextUnit> {
+    /// Resolve the supplied position to an absolute coordinate in U.
+    fn resolve_position(&self, pos: P) -> AbsolutePosition<U>;
+
+    /// Resolve two positions in caller order, sharing a lookup when supported.
+    #[inline]
+    fn resolve_position_pair(&self, first: P, second: P) -> BoundsSpan<AbsolutePosition<U>> {
+        BoundsSpan::new(self.resolve_position(first), self.resolve_position(second))
+    }
+}
+
+/// Compare positions in document order rather than by handle identity.
+pub trait PositionOperations<P: TextPosition>: AnchorModel {
+    /// Compare document coordinates; handle identities must not be used as positional ordering.
+    fn compare_pos(&mut self, p1: P, p2: P) -> cmp::Ordering;
+
+    /// Test whether the two positions compare equal in document order.
+    #[inline]
+    fn is_eq_pos(&mut self, p1: P, p2: P) -> bool {
+        self.compare_pos(p1, p2) == cmp::Ordering::Equal
+    }
+
+    /// Test whether the two positions differ in document order.
+    #[inline]
+    fn is_ne_pos(&mut self, p1: P, p2: P) -> bool {
+        self.compare_pos(p1, p2) != cmp::Ordering::Equal
+    }
+
+    /// Test whether the first position is strictly after the second.
+    #[inline]
+    fn is_gt_pos(&mut self, p1: P, p2: P) -> bool {
+        self.compare_pos(p1, p2) == cmp::Ordering::Greater
+    }
+
+    /// Test whether the first position is strictly before the second.
+    #[inline]
+    fn is_lt_pos(&mut self, p1: P, p2: P) -> bool {
+        self.compare_pos(p1, p2) == cmp::Ordering::Less
+    }
+
+    /// Test whether the first position is at or after the second.
+    #[inline]
+    fn is_ge_pos(&mut self, p1: P, p2: P) -> bool {
+        matches!(
+            self.compare_pos(p1, p2),
+            cmp::Ordering::Greater | cmp::Ordering::Equal
+        )
+    }
+
+    /// Test whether the first position is at or before the second.
+    #[inline]
+    fn is_le_pos(&mut self, p1: P, p2: P) -> bool {
+        matches!(
+            self.compare_pos(p1, p2),
+            cmp::Ordering::Less | cmp::Ordering::Equal
+        )
+    }
+}
+
+/// Resolve span endpoints and lengths in a chosen coordinate unit.
+pub trait SpanResolution<S: TextSpan, U: TextUnit>: AnchorModel {
+    /// Resolve both endpoints in U, preserving their representation's direction.
+    ///
+    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
+    /// Rows exclude LF, and Point spans cover the row prefix through the column.
+    fn resolve_span(&self, span: S) -> BoundsSpan<AbsolutePosition<U>>;
+
+    /// Return the unsigned span length in U. Offset-based forms can compute it without resolving their base.
+    fn resolve_span_size(&self, span: S) -> TextSize<U> {
+        self.resolve_span(span).size()
+    }
+}
+
+/// Intersection and contiguous union of normalized spans.
+///
+/// An empty intersection is None. Touching nonempty spans can form a union;
+/// disjoint nonempty spans cannot. Empty spans are ignored in unions; two empty
+/// spans select the earlier position.
+pub trait SpanOperations<S: TextSpan, U: TextUnit>: AnchorModel {
+    /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
+    fn resolve_intersection(&mut self, s1: S, s2: S) -> Option<BoundsSpan<AbsolutePosition<U>>>;
+
+    /// Return the intersection length, using zero for empty or disjoint spans.
+    fn intersection_size(&mut self, s1: S, s2: S) -> TextSize<U> {
+        if let Some(span) = self.resolve_intersection(s1, s2) {
+            span.size()
+        } else {
+            TextSize::zero()
+        }
+    }
+
+    /// Return a contiguous normalized union, or None for disjoint nonempty spans.
+    ///
+    /// Touching spans join; empty operands are ignored, with two empties choosing
+    /// the earlier coordinate.
+    fn resolve_union(&mut self, s1: S, s2: S) -> Option<BoundsSpan<AbsolutePosition<U>>>;
+
+    /// Return the contiguous union length, or zero when no contiguous union exists.
+    fn union_size(&mut self, s1: S, s2: S) -> TextSize<U> {
+        if let Some(span) = self.resolve_union(s1, s2) {
+            span.size()
+        } else {
+            TextSize::zero()
+        }
+    }
+}
+
+/// Replace a signed selection using length-only structural metadata.
+///
+/// This capability does not supply replacement text or line-break metadata.
+pub trait StructuralEdit<P: TextPosition, U: TextUnit>: AnchorModel {
+    /// Replaces the range between pos and pos + selection_offset. A zero
+    /// selection inserts; replacement begins at the lower endpoint.
+    fn apply_edit(&mut self, pos: P, selection_offset: TextOffset<U>, new_size: TextSize<U>) -> ();
+
+    /// Resolves positions against the document before the batch. Selections
+    /// must not overlap, though they may touch. Repeated insertions at a single
+    /// position are allowed. Invalid bounds or overlapping selections panic
+    /// before mutation.
+    fn batch_apply_edit(
+        &mut self,
+        positions: &P::Batch,
+        selection_offset: TextOffset<U>,
+        new_size: TextSize<U>,
+    ) -> ();
+}
+
+/// Replace span selections using length-only structural metadata.
+pub trait StructuralSpanEdit<S: TextSpan, U: TextUnit>: AnchorModel {
+    /// Replace the normalized span with the supplied structural length.
+    fn collapse_span(&mut self, span: S, new_size: TextSize<U>) -> ();
+    /// Resolves all spans before mutation. Nonempty selections may touch but
+    /// must not overlap; insertions strictly inside a selection are rejected.
+    fn batch_collapse_spans(&mut self, spans: &S::Batch, new_size: TextSize<U>) -> ();
+}
+
+/// An anchor identity supporting reserved document-start and document-end sentinels.
+pub trait AnchorHandle: TextPosition + Hash {
+    /// Reserved identity resolving to document start without a stored anchor entry.
+    const START_SENTINEL: Self;
+    /// Reserved identity resolving to document end without a stored anchor entry.
+    const END_SENTINEL: Self;
+}
+
+/// An opaque identity for an owned pair of endpoint anchors.
+pub trait PairHandle: TextSpan + Hash {}
+
+/// Independent stickiness and deletion-edge inclusion for one anchor.
+///
+/// At an insertion Before stays before the text and After moves after it. For
+/// deletion, After at the start and Before at the end are included in destruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorAffinity {
+    /// Stay before insertion; exclude this endpoint at deletion start and include it at deletion end.
+    Before,
+    /// Move after insertion; include this endpoint at deletion start and exclude it at deletion end.
+    After,
+}
+
+/// A convenience policy selecting affinities for the two owned endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairAffinity {
+    /// Use After at the start and Before at the end; each endpoint retains independent stickiness.
+    Inner,
+    /// Use Before at the start and After at the end; each endpoint retains independent stickiness.
+    Outer,
+}
+
+impl PairAffinity {
+    /// Return the endpoint affinities: Inner is (After, Before), Outer is (Before, After).
+    #[inline]
+    pub const fn anchors(self) -> (AnchorAffinity, AnchorAffinity) {
+        match self {
+            PairAffinity::Inner => (AnchorAffinity::After, AnchorAffinity::Before),
+            PairAffinity::Outer => (AnchorAffinity::Before, AnchorAffinity::After),
+        }
+    }
+}
+
+/// Contained identities, endpoint relations, and enclosing pairs for a span.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SpanQueryResult<M: AnchorModel, U: TextUnit> {
+    /// Anchors and pairs contained in normalized query bounds.
+    pub contains: ContainsRelation<M>,
+    /// Exact, surrounding, and pair-containment relations at the normalized start.
+    pub left: PositionQueryResult<M, U>,
+    /// Exact, surrounding, and pair-containment relations at the normalized end.
+    pub right: PositionQueryResult<M, U>,
+    /// Outer strict neighbors and pairs enclosing the complete span.
+    pub between: BetweenRelation<M, U>,
+}
+
+/// Exact coincident anchors and surrounding/containing relations at a position.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PositionQueryResult<M: AnchorModel, U: TextUnit> {
+    /// The exact coincident group, if any.
+    pub at: Option<AtRelation<M>>,
+    /// Strict surrounding groups and pairs containing the query position.
+    pub between: BetweenRelation<M, U>,
+}
+
+/// Strict surrounding anchor groups together with containing pairs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BetweenRelation<M: AnchorModel, U: TextUnit> {
+    /// Strict neighboring groups with distances in the selected coordinate unit.
+    pub surrounding_anchors: SurroundingAnchors<M::CoincidentAnchors, U>,
+    /// All pairs containing the query position (or span), in unspecified order.
+    /// Position containment is half-open; empty pairs contain no positions.
+    pub pairs: Box<[M::Pair]>,
+}
+
+/// Strictly preceding and following groups, with distances in U.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurroundingAnchors<H: CoincidentAnchorsHandle, U: TextUnit> {
+    /// Strictly preceding group, or document-start distance when absent.
+    pub left: AnchorDistance<H, U>,
+    /// Strictly following group, or document-end distance when absent.
+    pub right: AnchorDistance<H, U>,
+}
+
+impl<H: CoincidentAnchorsHandle, U: TextUnit> From<SurroundingAnchors<H, U>>
+    for (AnchorDistance<H, U>, AnchorDistance<H, U>)
+{
+    /// Consume the relation into its component values.
+    #[inline]
+    fn from(value: SurroundingAnchors<H, U>) -> Self {
+        (value.left, value.right)
+    }
+}
+
+/// The coincident anchor group exactly at a queried position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AtRelation<M: AnchorModel> {
+    /// Opaque identity for all anchors sharing the exact boundary.
+    pub anchors: M::CoincidentAnchors,
+}
+
+/// A surrounding coincident group and its nonnegative distance in U.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnchorDistance<H: CoincidentAnchorsHandle, U: TextUnit> {
+    /// None means document start on the left, or document end on the right.
+    pub anchors: Option<H>,
+    /// Nonnegative separation measured in U.
+    pub distance: u32,
+    /// Invariant marker keeping distance units distinct.
+    _unit: PhantomInvariant<U>,
+}
+
+impl<H: CoincidentAnchorsHandle, U: TextUnit> AnchorDistance<H, U> {
+    /// Construct a typed distance to a group or document-edge fallback.
+    pub const fn new(anchors: Option<H>, distance: u32) -> Self {
+        Self {
+            anchors,
+            distance,
+            _unit: std::marker::PhantomData,
+        }
+    }
+}
+
+/// Owned query results for anchors and pairs contained in a span.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ContainsRelation<M: AnchorModel> {
+    /// Contained anchor identities, owned by the query result.
+    pub anchors: AnchorContainsRelation<M::Anchor>,
+    /// Wholly contained pair identities, owned by the query result.
+    pub pairs: PairContainsRelation<M::Pair>,
+}
+
+impl<M: AnchorModel> From<ContainsRelation<M>>
+    for (
+        AnchorContainsRelation<M::Anchor>,
+        PairContainsRelation<M::Pair>,
+    )
+{
+    /// Consume the relation into its component values.
+    #[inline]
+    fn from(value: ContainsRelation<M>) -> Self {
+        (value.anchors, value.pairs)
+    }
+}
+
+/// An owned collection of contained anchor identities; enumeration order is unspecified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct AnchorContainsRelation<H: AnchorHandle>(pub Box<[H]>);
+
+impl<H: AnchorHandle> From<Box<[H]>> for AnchorContainsRelation<H> {
+    /// Transfer the supplied representation into its wrapper without changing member order.
+    #[inline]
+    fn from(value: Box<[H]>) -> Self {
+        Self(value)
+    }
+}
+
+impl<H: AnchorHandle> From<AnchorContainsRelation<H>> for Box<[H]> {
+    /// Consume the wrapper and return its owned identity array.
+    #[inline]
+    fn from(value: AnchorContainsRelation<H>) -> Self {
+        value.0
+    }
+}
+
+impl<H: AnchorHandle> From<AnchorContainsRelation<H>> for HashSet<H> {
+    /// Consume the query result into a set of unique identities.
+    #[inline]
+    fn from(value: AnchorContainsRelation<H>) -> Self {
+        value.0.into_iter().collect()
+    }
+}
+
+/// An owned collection of contained pair identities; enumeration order is unspecified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct PairContainsRelation<H: PairHandle>(pub Box<[H]>);
+
+impl<H: PairHandle> From<Box<[H]>> for PairContainsRelation<H> {
+    /// Transfer the supplied representation into its wrapper without changing member order.
+    #[inline]
+    fn from(value: Box<[H]>) -> Self {
+        Self(value)
+    }
+}
+
+impl<H: PairHandle> From<PairContainsRelation<H>> for Box<[H]> {
+    /// Consume the wrapper and return its owned identity array.
+    #[inline]
+    fn from(value: PairContainsRelation<H>) -> Self {
+        value.0
+    }
+}
+
+impl<H: PairHandle> From<PairContainsRelation<H>> for HashSet<H> {
+    /// Consume the query result into a set of unique identities.
+    #[inline]
+    fn from(value: PairContainsRelation<H>) -> Self {
+        value.0.into_iter().collect()
+    }
+}
