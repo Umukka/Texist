@@ -1,6 +1,6 @@
 # Boundary Subdivision Tree
 
-*Design and implementation specification for Texist 0.3.0*
+*Design and implementation specification for Texist 0.4.0*
 
 ## Abstract
 
@@ -82,9 +82,14 @@ well-defined.
    the larger child height. Texist also uses this distinction to select the
    active arm of the node's storage union.
 6. **Identity.** Every internal node corresponds to one allocated boundary
-   entry, and that entry points back to the node. Every live entry has a
-   positive reference count. A zero-count entry may exist during deferred
-   deletion repair and must be removed before the repaired tree is exposed.
+   entry, and that entry points back to the node. Counts from 1 through 65,534
+   identify live boundaries. `u16::MAX` identifies a storage cut, which anchor
+   queries skip. Zero identifies a released cut pending deletion repair.
+7. **Leaf weight.** Each leaf has at most `MAX_WEIGHT` canonical bytes. The
+   structural anchor BSTs use `u32::MAX`; both rope aliases use 1,024 bytes.
+   Construction and edits plan valid split offsets for oversized leaves and
+   build a complete subtree from the resulting pieces. Final release keeps a
+   storage cut if its two adjacent leaves would exceed the cap when merged.
 
 The invariants apply on successful return. Mutations can temporarily create
 holes or stale summaries while performing repair.
@@ -512,11 +517,11 @@ summary clone and composition, and callbacks when they are material.
 | Resolve a live cut | One boundary pool lookup and at most O(h + 1) local summary reads. Each contributor consumes a right turn in the path. |
 | Compare two live cuts | A fixed number of pool lookups and topology key operations. |
 | Absolute descent or line-break selection | O(h + 1) node visits, plus leaf-specific work where applicable. |
-| Neighbor query | A search plus neighbor walks. Runs of coincident cuts can add work beyond the initial descent. |
+| Neighbor query | A search plus neighbor walks. The walks may cross coincident cuts and storage cuts. |
 | Relative search | One focus lookup and O(V) for the search. Numeric distance alone does not bound the number of visited nodes. |
 | Single subdivision | A search, at most one split, up to O(h + 1) height work, and any storage growth G. |
 | Sorted subdivision | Shared traversal through existing cuts, one new internal node per distinct new cut, one output per request, and growth G. |
-| Final release | Fringe walks and ancestor repair, one segment merge, and relocation and cleanup work. |
+| Final release | Fringe walks and, if the leaves fit together, a segment merge, ancestor repair, and relocation. |
 | Insertion and range deletion | O(V + A + R) for node visits, summary writes, and relocation, counting repeat work and cleanup visits. Model ownership work is additional. A leaf-local insertion refreshes at most O(h + 1) nodes. |
 
 Calling `rebalance_tree()` on the BST or anchor model repacks the entire
@@ -525,8 +530,10 @@ handles and uses the earliest slots starting at the document root. Repacking
 visits the occupied nodes a constant number of times and reuses the allocated
 slab capacity for subsequent cuts. Callers choose when to pay this cost.
 
-Texist does not automatically balance the tree. In an abstract full binary
-tree h can grow linearly in the number of cuts, and indexing a path at depth
+Installing storage cuts can trigger a complete repack to avoid allocating
+disproportionately many vacant slots. Ordinary anchor creation can still make
+a deep path. In an abstract full binary tree h can grow linearly in the number
+of cuts, and indexing a path at depth
 d requires an index of at least 2^d. The implementation allocates slab
 storage through the required slot and initializes unused slots. Memory can
 therefore grow much faster than the occupied node count when repeated splits
@@ -535,7 +542,7 @@ Practical memory limits can be reached much earlier. A new split must be
 able to represent and allocate both child indices.
 
 Coordinates and summary sizes have finite integer representations.
-A boundary can hold at most 255 simultaneous references, counting both
+A boundary can hold at most 65,534 simultaneous references, counting both
 standalone anchors and pair endpoints. Single and batch acquisitions check
 that limit. Checked operations on the concrete BST, anchor, and rope types
 return `EditError` for invalid positions, full reference counts, and other

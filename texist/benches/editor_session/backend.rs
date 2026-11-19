@@ -75,8 +75,8 @@ pub fn shifted(at: usize, edits: &[Edit], inserted: usize) -> usize {
     (at as isize + shift) as usize
 }
 
-fn create_anchors<U: TextUnit, S: BytePosition<U>>(
-    model: &mut AnchorBst<S>,
+fn create_anchors<U: TextUnit, S: BytePosition<U>, const MAX_WEIGHT: u32>(
+    model: &mut AnchorBst<S, MAX_WEIGHT>,
     trace: &Trace,
 ) -> Vec<Anchor>
 where
@@ -117,7 +117,7 @@ impl Backend for TexistAnchor {
         let mut model = StructuralAnchorBst1D::with_size(trace.chars as u32);
         // A structural byte is one abstract position unit. These offsets count
         // Unicode scalars in the trace and do not address a UTF-8 buffer.
-        let anchors = create_anchors::<ByteUnit, _>(&mut model, trace);
+        let anchors = create_anchors::<ByteUnit, _, _>(&mut model, trace);
         Self {
             model,
             anchors,
@@ -262,7 +262,7 @@ impl Backend for Texist {
     const STORES_TEXT: bool = true;
     fn new(trace: &Trace) -> Self {
         let mut rope = RopeBst2D::from_text(trace.text.as_str());
-        let anchors = create_anchors::<CharUnit, _>(&mut rope, trace);
+        let anchors = create_anchors::<CharUnit, _, _>(&mut rope, trace);
         Self {
             rope,
             anchors,

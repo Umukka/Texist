@@ -5,7 +5,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 use texist::{
-    anchor::bst::{Anchor, structural::StructuralSegment2D},
+    anchor::bst::{Anchor, AnchorBst, structural::StructuralSegment2D},
     bst::{BytePosition, LineLookup, TextSegment},
     model::{
         AbsolutePosition, BoundsSpan, Extent, OffsetSpan, Point, PositionArrayBatch,
@@ -39,7 +39,7 @@ fn boundaries(text: &str) -> Vec<usize> {
 }
 
 /// Read all text through unitless sentinel bounds rather than rebuilding it from test metadata.
-fn text(rope: &RopeBst2D) -> String {
+fn text<const MAX_WEIGHT: u32>(rope: &AnchorBst<RopeSegment2D, MAX_WEIGHT>) -> String {
     rope.read_span(BoundsSpan::new(
         Anchor::START_SENTINEL,
         Anchor::END_SENTINEL,
@@ -47,7 +47,7 @@ fn text(rope: &RopeBst2D) -> String {
 }
 
 /// Validate full reads, every row, and three independently counted size/line coordinate systems.
-fn assert_text(rope: &RopeBst2D, expected: &str) {
+fn assert_text<const MAX_WEIGHT: u32>(rope: &AnchorBst<RopeSegment2D, MAX_WEIGHT>, expected: &str) {
     assert_eq!(text(rope), expected);
     assert_eq!(rope.size_in::<ByteUnit>(), expected.len() as u32);
     assert_eq!(rope.size_in::<CharUnit>(), expected.chars().count() as u32);
@@ -77,6 +77,30 @@ fn assert_text(rope: &RopeBst2D, expected: &str) {
         check_line!(Utf16Unit, |s: &str| s.encode_utf16().count());
         prefix += content.len() + 1;
     }
+}
+
+#[test]
+fn bounded_rope_edits_preserve_mixed_affinity_and_unicode_rows() {
+    let mut expected = "aé🙂\n".repeat(200);
+    let mut rope = AnchorBst::<RopeSegment2D, 100>::from_text(expected.clone());
+    let before = rope
+        .try_create_anchor(pos(80), AnchorAffinity::Before)
+        .unwrap();
+    let after = rope
+        .try_create_anchor(pos(80), AnchorAffinity::After)
+        .unwrap();
+    let inserted = "界🙂\n".repeat(32);
+    rope.try_insert(pos(80), &inserted).unwrap();
+    expected.insert_str(80, &inserted);
+    assert_eq!(rope.resolve_position(before), pos(80));
+    assert_eq!(rope.resolve_position(after), pos(80 + inserted.len()));
+    assert_text(&rope, &expected);
+
+    let end = 80 + inserted.len() + 480;
+    rope.try_replace(span(80, end), "é\n🙂").unwrap();
+    expected.replace_range(80..end, "é\n🙂");
+    assert_eq!(rope.resolve_position(before), pos(80));
+    assert_text(&rope, &expected);
 }
 
 /// Summaries and content compose correctly at every Unicode scalar split position.
@@ -761,7 +785,7 @@ fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
     let mut rope = RopeBst2D::from_text("abcdefg");
     let mut left = Vec::new();
     let mut right = Vec::new();
-    for _ in 0..128 {
+    for _ in 0..32_767 {
         left.push(
             rope.try_create_anchor(pos(1), AnchorAffinity::Before)
                 .unwrap(),
@@ -771,6 +795,10 @@ fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
                 .unwrap(),
         );
     }
+    left.push(
+        rope.try_create_anchor(pos(1), AnchorAffinity::Before)
+            .unwrap(),
+    );
     let interior = rope
         .try_create_anchor(pos(3), AnchorAffinity::After)
         .unwrap();

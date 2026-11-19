@@ -160,26 +160,32 @@ impl std::error::Error for EditError {}
 /// indices encode topology and can change during promotion. Boundary identities
 /// are kept separately in a reference-counted pool.
 ///
+/// `MAX_WEIGHT` caps each leaf's canonical byte length. Storage cuts introduced
+/// by the cap are skipped by boundary queries.
+///
 /// If you catch a panic from a mutation in an unwind build, discard the tree and
 /// its handles. A panic during topology repair can leave the tree unusable.
-pub struct Bst<S: TextSegment> {
+pub struct Bst<S: TextSegment, const MAX_WEIGHT: u32 = { u32::MAX }> {
     /// Sparse occupied slots addressed by implicit topology indices.
     nodes: SlabArray<Option<Node<S>>>,
     /// Stable boundary identities, reference counts, and current node locations.
     boundaries: SlabPool<BoundaryEntry>,
-    delta_edits: Option<DeltaEdits<S>>,
+    delta_edits: Option<DeltaEdits<S, MAX_WEIGHT>>,
+    /// Leaves to split once the current edit no longer holds their indices.
+    oversized: Vec<NodeIndex>,
 }
 
-struct DeltaEdits<S: TextSegment> {
-    update_ancestors: fn(&mut Bst<S>, NodeIndex, &S::Summary, &S::Summary),
-    apply_batch: fn(&mut Bst<S>, &[LeafEdit], &mut dyn FnMut(S, &[LeafEdit]) -> S),
+struct DeltaEdits<S: TextSegment, const MAX_WEIGHT: u32> {
+    update_ancestors: fn(&mut Bst<S, MAX_WEIGHT>, NodeIndex, &S::Summary, &S::Summary),
+    apply_batch: fn(&mut Bst<S, MAX_WEIGHT>, &[LeafEdit], &mut dyn FnMut(S, &[LeafEdit]) -> S),
 }
 
 /// Walk neighboring cuts during a sequence of nearby queries in one coordinate unit.
 ///
 /// The immutable borrow keeps both topology and cached positions current.
-pub struct BstBoundaryCursor<'s, S: TextSegment, U: TextUnit> {
-    bst: &'s Bst<S>,
+pub struct BstBoundaryCursor<'s, S: TextSegment, U: TextUnit, const MAX_WEIGHT: u32 = { u32::MAX }>
+{
+    bst: &'s Bst<S, MAX_WEIGHT>,
     origin: u32,
     size: u32,
     left: Option<(NodeIndex, u32)>,
@@ -187,7 +193,7 @@ pub struct BstBoundaryCursor<'s, S: TextSegment, U: TextUnit> {
     unit: PhantomInvariant<U>,
 }
 
-impl<S: TextSegment, U: TextUnit> BstBoundaryCursor<'_, S, U>
+impl<S: TextSegment, U: TextUnit, const MAX_WEIGHT: u32> BstBoundaryCursor<'_, S, U, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U>,
 {
@@ -223,25 +229,33 @@ where
         }
     }
 
-    fn adjacent<B: Branch>(&self, node: NodeIndex, at: u32) -> Option<(NodeIndex, u32)> {
-        let (leaf, entry) = self.bst.fringe_leaf::<B>(node);
-        let next = Bst::<S>::adjacent_ancestor::<B>(leaf)?;
-        let distance = entry.local_summary.size_in();
-        let next_at = if B::SIBLING_OFFSET == Left::SIBLING_OFFSET {
-            at - distance
-        } else {
-            at + distance
-        };
-        Some((next, next_at))
+    fn adjacent<B: Branch>(&self, mut node: NodeIndex, mut at: u32) -> Option<(NodeIndex, u32)> {
+        loop {
+            let (leaf, entry) = self.bst.fringe_leaf::<B>(node);
+            node = Bst::<S, MAX_WEIGHT>::adjacent_ancestor::<B>(leaf)?;
+            let distance = entry.local_summary.size_in();
+            if B::SIBLING_OFFSET == Left::SIBLING_OFFSET {
+                at -= distance;
+            } else {
+                at += distance;
+            }
+            if self
+                .bst
+                .visible_boundary(unsafe { self.bst.get_node_unchecked(node) })
+                .is_some()
+            {
+                return Some((node, at));
+            }
+        }
     }
 }
 
-impl<S: TextSegment> Bst<S> {
+impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// Start a moving nearest-boundary cursor at a live cut.
     pub fn boundary_cursor<U: TextUnit>(
         &self,
         boundary: BoundaryHandle,
-    ) -> BstBoundaryCursor<'_, S, U>
+    ) -> BstBoundaryCursor<'_, S, U, MAX_WEIGHT>
     where
         S::Summary: SizeIn<U>,
     {
@@ -303,7 +317,7 @@ pub(crate) enum DeletionSite {
     Cuts(Option<BoundaryHandle>, Option<BoundaryHandle>),
 }
 
-impl<S: TextSegment> Bst<S> {
+impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// Locate the segment containing a unit at position, returning its local
     /// offset in U. Cuts select text on their right; EOF has no unit to read.
     pub fn segment_at_position<U: TextUnit>(&self, position: u32) -> (&S, u32)
@@ -404,6 +418,7 @@ impl<S: TextSegment> Bst<S> {
     /// Deletes text and repairs all cuts released by the model as one batch.
     /// The caller has destroyed interior handles and coalesced surviving edge
     /// handles onto `seam`; no other live cut may lie inside the deleted range.
+    /// `released` may omit cuts the caller knows are strictly inside the range.
     pub(crate) fn delete_range<U: TextUnit>(
         &mut self,
         start: u32,
@@ -506,7 +521,8 @@ impl<S: TextSegment> Bst<S> {
             self.reduce_deleted_range::<U>(node.left(), first, range.clone(), seam, dirty, empty);
         let right = self.reduce_deleted_range::<U>(node.right(), cut, range, seam, dirty, empty);
         // SAFETY: This node's cut survives both child reductions.
-        if unsafe { self.boundaries.live_slot(boundary.as_usize()) }.ref_count != 0 {
+        let state = unsafe { self.boundaries.live_slot(boundary.as_usize()) }.ref_count;
+        if state != 0 && state != STORAGE_CUT {
             // A live endpoint cut must retain two children even if one side
             // (or the entire document) has become empty.
             for (present, child) in [(left, node.left()), (right, node.right())] {
@@ -515,6 +531,10 @@ impl<S: TextSegment> Bst<S> {
                         Some(Node::new_leaf(empty()));
                 }
             }
+            self.refresh_node(node);
+            return true;
+        }
+        if state == STORAGE_CUT && (cut <= start || end <= cut) && left && right {
             self.refresh_node(node);
             return true;
         }
@@ -534,22 +554,21 @@ impl<S: TextSegment> Bst<S> {
                 true
             }
             (true, true) => {
+                self.get_boundary_mut(boundary).ref_count = 0;
                 self.coalesce_released_boundary(node);
                 true
             }
         }
     }
 
-    /// Drop an occupied subtree whose internal boundaries all have zero references.
+    /// Drop an occupied subtree whose internal boundaries have no live references.
     ///
     /// Panics if a live boundary would be discarded.
     fn free_released_subtree(&mut self, node: NodeIndex) {
         let entry = unsafe { self.take_node_unchecked(node) };
         if let Some(boundary) = entry.get_boundary() {
-            assert_eq!(
-                // SAFETY: The occupied node owns this cut until release below.
-                unsafe { self.boundaries.live_slot(boundary.as_usize()) }.ref_count,
-                0,
+            assert!(
+                !unsafe { self.boundaries.live_slot(boundary.as_usize()) }.is_live(),
                 "live boundary inside deleted subtree"
             );
             // SAFETY: The cut was just checked and has no remaining references.
@@ -574,6 +593,11 @@ impl<S: TextSegment> Bst<S> {
         let mut right = node.right();
         while unsafe { self.get_node_unchecked(right) }.is_internal() {
             right = right.left();
+        }
+        if !self.leaves_fit_together(left, right) {
+            self.get_boundary_mut(boundary).ref_count = STORAGE_CUT;
+            self.refresh_node(node);
+            return;
         }
         let left_leaf = unsafe { self.take_node_unchecked(left) };
         let right_leaf = unsafe { self.take_node_unchecked(right) };
@@ -650,10 +674,12 @@ impl<S: TextSegment> Bst<S> {
         match self.locate_insertion::<U>(position) {
             InsertionSite::Cut(node, _) => {
                 self.insert_at_known_cut::<Right>(node, inserted);
-                Ok(())
             }
-            InsertionSite::Leaf(node, local) => self.try_insert_at_leaf::<U>(node, local, inserted),
+            InsertionSite::Leaf(node, local) => {
+                self.try_insert_at_leaf::<U>(node, local, inserted)?
+            }
         }
+        self.normalize_storage()
     }
 
     pub(crate) fn locate_insertion<U: TextUnit>(&self, position: u32) -> InsertionSite
@@ -662,7 +688,11 @@ impl<S: TextSegment> Bst<S> {
     {
         let (node, local) = self.query_relative::<U>(position, NodeIndex::ROOT);
         match unsafe { self.get_node_unchecked(node) }.get_boundary() {
-            Some(handle) => InsertionSite::Cut(node, handle),
+            Some(handle) if self.cut_is_live(handle) => InsertionSite::Cut(node, handle),
+            Some(_) => match self.visible_cut_at_node::<U>(node) {
+                Some(handle) => InsertionSite::Cut(self.boundary_node(handle), handle),
+                None => InsertionSite::Leaf(self.fringe_leaf::<Right>(node).0, 0),
+            },
             None => InsertionSite::Leaf(node, local),
         }
     }
@@ -723,6 +753,7 @@ impl<S: TextSegment> Bst<S> {
         let node = self
             .boundaries
             .get(boundary.as_usize())
+            .filter(|entry| entry.is_live())
             .ok_or(EditError::InvalidHandle)?
             .node;
         self.try_insert_beside_cut::<B>(node, inserted)
@@ -742,7 +773,7 @@ impl<S: TextSegment> Bst<S> {
         } else {
             self.insert_at_known_cut::<Right>(node, inserted);
         }
-        Ok(())
+        self.normalize_storage()
     }
 
     #[inline]
@@ -771,7 +802,7 @@ impl<S: TextSegment> Bst<S> {
                 }
                 existing = true;
                 let handle = unsafe { self.get_node_unchecked(index).get_boundary_unchecked() };
-                if self.boundary_ref_count(handle) + moved + 1 > usize::from(u8::MAX) {
+                if self.boundary_ref_count(handle) + moved + 1 > usize::from(MAX_BOUNDARY_REFS) {
                     return Err(EditError::ReferenceOverflow);
                 }
                 next = self.adjacent_boundary::<Right>(index);
@@ -828,7 +859,7 @@ impl<S: TextSegment> Bst<S> {
                 }
                 node = node.left();
             } else {
-                if start == cut && !keep_start(boundary) {
+                if start == cut && self.cut_is_live(boundary) && !keep_start(boundary) {
                     return None;
                 }
                 prefix = cut;
@@ -901,7 +932,7 @@ impl<S: TextSegment> Bst<S> {
         }
         if let [edit] = edits {
             self.replace_leaf_bytes(edit.clone(), replacement);
-            return Ok(());
+            return self.normalize_storage();
         }
 
         let mut remaining = edits.len();
@@ -932,7 +963,7 @@ impl<S: TextSegment> Bst<S> {
                 |_, _| {},
             );
         }
-        Ok(())
+        self.normalize_storage()
     }
 
     /// Share descent, collecting edits right to left until a cut needs repair.
@@ -971,9 +1002,12 @@ impl<S: TextSegment> Bst<S> {
 
         let cut = prefix + self.subtree_size::<U>(node.left());
         let (left, right) = ranges.split_at(ranges.partition_point(|&(start, _)| start < cut));
-        let blocked_start = right
-            .first()
-            .is_some_and(|&(start, _)| start == cut && !keep_start(entry.get_boundary().unwrap()));
+        let blocked_start = right.first().is_some_and(|&(start, _)| {
+            start == cut
+                && self
+                    .visible_boundary(entry)
+                    .is_some_and(|handle| !keep_start(handle))
+        });
         // A blocked cut can have repeated empty insertions followed by a
         // nonempty range with the same start.
         let skip = if blocked_start {
@@ -1007,6 +1041,7 @@ impl<S: TextSegment> Bst<S> {
             let previous =
                 between.map(|_| std::mem::replace(&mut entry.local_summary, S::Summary::ZERO));
             let leaf = Node::new_leaf(update_leaf(entry.into_leaf_segment(), edits));
+            self.track_leaf_weight(node, &leaf);
             let delta = between
                 .zip(previous)
                 .map(|(between, previous)| between(&previous, &leaf.local_summary));
@@ -1041,6 +1076,7 @@ impl<S: TextSegment> Bst<S> {
         let mut entry = unsafe { self.take_node_unchecked(node) };
         let previous = std::mem::replace(&mut entry.local_summary, S::Summary::ZERO);
         let leaf = Node::new_leaf(update(entry.into_leaf_segment()));
+        self.track_leaf_weight(node, &leaf);
         let mut refresh = !previous.same_summary(&leaf.local_summary);
         if refresh && let Some(deltas) = &self.delta_edits {
             (deltas.update_ancestors)(self, node, &previous, &leaf.local_summary);
@@ -1097,7 +1133,7 @@ impl<S: TextSegment> Bst<S> {
     {
         assert!(position <= self.size_in::<U>(), "position is out of bounds");
         let (node, _) = self.query_relative::<U>(position, NodeIndex::ROOT);
-        unsafe { self.get_node_unchecked(node) }.get_boundary()
+        self.visible_cut_at_node::<U>(node)
     }
 
     /// Validate both split positions and locate the leaf or endpoint cuts in one descent.
@@ -1114,7 +1150,7 @@ impl<S: TextSegment> Bst<S> {
         let mut node = NodeIndex::ROOT;
         loop {
             let entry = unsafe { self.get_node_unchecked(node) };
-            let Some(boundary) = entry.get_boundary() else {
+            if entry.is_leaf() {
                 let leaf = unsafe { entry.leaf_unchecked() };
                 let first = leaf
                     .try_byte_position(start)
@@ -1124,7 +1160,7 @@ impl<S: TextSegment> Bst<S> {
                     leaf: node,
                     bytes: first..last,
                 }));
-            };
+            }
             let left = node.left();
             let cut = self.subtree_size::<U>(left);
             if end < cut {
@@ -1135,12 +1171,12 @@ impl<S: TextSegment> Bst<S> {
                 node = node.right();
             } else {
                 let start_cut = if start == cut {
-                    Some(boundary)
+                    self.visible_cut_at_node::<U>(node)
                 } else {
                     self.checked_endpoint_cut::<U>(left, start)?
                 };
                 let end_cut = if end == cut {
-                    Some(boundary)
+                    self.visible_cut_at_node::<U>(node)
                 } else {
                     self.checked_endpoint_cut::<U>(node.right(), end - cut)?
                 };
@@ -1161,13 +1197,12 @@ impl<S: TextSegment> Bst<S> {
     {
         let (node, local) = self.query_relative::<U>(position, root);
         let entry = unsafe { self.get_node_unchecked(node) };
-        let boundary = entry.get_boundary();
-        if boundary.is_none() {
+        if entry.is_leaf() {
             let leaf = unsafe { entry.leaf_unchecked() };
             leaf.try_byte_position(local)
                 .ok_or(EditError::InvalidSplit)?;
         }
-        Ok(boundary)
+        Ok(self.visible_cut_at_node::<U>(node))
     }
 
     /// Return exact and surrounding relations for a position in the selected query unit.
@@ -1266,7 +1301,7 @@ impl<S: TextSegment> Bst<S> {
             if start <= position {
                 self.visit_boundaries_under::<U>(node.left(), prefix, start, end, visit);
             }
-            if start <= position && position < end {
+            if start <= position && position < end && self.cut_is_live(boundary) {
                 visit(boundary, position);
             }
             if position < end {
@@ -1314,7 +1349,7 @@ impl<S: TextSegment> Bst<S> {
                     }
                     return self.query_position_with_neighbors::<U>(
                         position,
-                        entry.get_boundary(),
+                        self.visible_boundary(entry),
                         left,
                         right,
                     );
@@ -1411,6 +1446,49 @@ impl<S: TextSegment> Bst<S> {
         None
     }
 
+    #[inline]
+    fn cut_is_live(&self, boundary: BoundaryHandle) -> bool {
+        MAX_WEIGHT == u32::MAX || self.get_boundary(boundary).is_live()
+    }
+
+    #[inline]
+    fn visible_boundary(&self, node: &Node<S>) -> Option<BoundaryHandle> {
+        node.get_boundary()
+            .filter(|&boundary| self.cut_is_live(boundary))
+    }
+
+    fn visible_cut_at_node<U: TextUnit>(&self, node: NodeIndex) -> Option<BoundaryHandle>
+    where
+        S::Summary: SizeIn<U>,
+    {
+        let boundary = unsafe { self.get_node_unchecked(node) }.get_boundary()?;
+        if self.cut_is_live(boundary) {
+            return Some(boundary);
+        }
+        self.coincident_live_cut::<Left, U>(node)
+            .or_else(|| self.coincident_live_cut::<Right, U>(node))
+    }
+
+    fn coincident_live_cut<B: Branch, U: TextUnit>(
+        &self,
+        mut node: NodeIndex,
+    ) -> Option<BoundaryHandle>
+    where
+        S::Summary: SizeIn<U>,
+    {
+        loop {
+            let (leaf, entry) = self.fringe_leaf::<B>(node);
+            if entry.local_summary.size_in() != 0 {
+                return None;
+            }
+            node = Self::adjacent_ancestor::<B>(leaf)?;
+            if let Some(boundary) = self.visible_boundary(unsafe { self.get_node_unchecked(node) })
+            {
+                return Some(boundary);
+            }
+        }
+    }
+
     /// Build an exact-or-between relation from a located node and its topological neighbors.
     fn query_position_from_node<U: TextUnit>(
         &self,
@@ -1420,7 +1498,7 @@ impl<S: TextSegment> Bst<S> {
     where
         S::Summary: SizeIn<U>,
     {
-        let at = unsafe { self.get_node_unchecked(node) }.get_boundary();
+        let at = self.visible_boundary(unsafe { self.get_node_unchecked(node) });
         self.query_position_with_neighbors::<U>(
             position,
             at,
@@ -1433,7 +1511,7 @@ impl<S: TextSegment> Bst<S> {
     fn query_position_with_neighbors<U: TextUnit>(
         &self,
         position: u32,
-        at: Option<BoundaryHandle>,
+        mut at: Option<BoundaryHandle>,
         mut left: Option<NodeIndex>,
         mut right: Option<NodeIndex>,
     ) -> BoundaryQueryResult
@@ -1443,12 +1521,19 @@ impl<S: TextSegment> Bst<S> {
         let left = loop {
             match left {
                 Some(index) => {
-                    let value = self.resolve_boundary_node::<U>(index);
-                    if value < position {
-                        break BoundaryDistance {
-                            boundary: unsafe { self.get_node_unchecked(index) }.get_boundary(),
-                            distance: position - value,
-                        };
+                    if let Some(boundary) =
+                        self.visible_boundary(unsafe { self.get_node_unchecked(index) })
+                    {
+                        let value = self.resolve_boundary_node::<U>(index);
+                        if value < position {
+                            break BoundaryDistance {
+                                boundary: Some(boundary),
+                                distance: position - value,
+                            };
+                        }
+                        if value == position {
+                            at.get_or_insert(boundary);
+                        }
                     }
                     left = self.adjacent_boundary::<Left>(index);
                 }
@@ -1463,12 +1548,19 @@ impl<S: TextSegment> Bst<S> {
         let right = loop {
             match right {
                 Some(index) => {
-                    let value = self.resolve_boundary_node::<U>(index);
-                    if value > position {
-                        break BoundaryDistance {
-                            boundary: unsafe { self.get_node_unchecked(index) }.get_boundary(),
-                            distance: value - position,
-                        };
+                    if let Some(boundary) =
+                        self.visible_boundary(unsafe { self.get_node_unchecked(index) })
+                    {
+                        let value = self.resolve_boundary_node::<U>(index);
+                        if value > position {
+                            break BoundaryDistance {
+                                boundary: Some(boundary),
+                                distance: value - position,
+                            };
+                        }
+                        if value == position {
+                            at.get_or_insert(boundary);
+                        }
                     }
                     right = self.adjacent_boundary::<Right>(index);
                 }
@@ -1699,7 +1791,9 @@ impl<S: TextSegment> Bst<S> {
     /// Look up the current internal-node location of a live boundary handle.
     #[inline]
     pub(crate) fn boundary_node(&self, boundary: BoundaryHandle) -> NodeIndex {
-        self.get_boundary(boundary).node
+        let entry = self.get_boundary(boundary);
+        assert!(entry.is_live(), "boundary has no references");
+        entry.node
     }
 
     /// Resolve the cut as the prefix before its right subtree.
@@ -1717,24 +1811,33 @@ impl<S: TextSegment> Bst<S> {
         if left == right {
             return cmp::Ordering::Equal;
         }
-        self.get_boundary(left)
-            .node
-            .cmp(&self.get_boundary(right).node)
+        self.boundary_node(left).cmp(&self.boundary_node(right))
     }
 
-    /// Construct a tree with one owned leaf, an empty prefix, and no allocated boundaries.
+    /// Construct a tree with no retained boundaries, splitting oversized storage leaves.
     #[inline]
     pub fn with_root(segment: S) -> Self {
+        assert!(
+            MAX_WEIGHT >= S::MIN_LEAF_WEIGHT && MAX_WEIGHT != 0,
+            "maximum leaf weight is too small"
+        );
         let nodes = SlabArray::with_first(Some(Node::new_leaf(segment)));
         let boundaries = SlabPool::new();
-        Self {
+        let mut tree = Self {
             nodes,
             boundaries,
             delta_edits: None,
+            oversized: Vec::new(),
+        };
+        if tree.byte_len() > MAX_WEIGHT {
+            tree.oversized.push(NodeIndex::ROOT);
+            tree.normalize_storage()
+                .unwrap_or_else(|error| panic!("{error}"));
         }
+        tree
     }
 
-    /// Construct a single-leaf tree that uses additive summary deltas for leaf-local edits.
+    /// Construct a tree that uses additive summary deltas for leaf-local edits.
     pub fn with_delta_root(segment: S) -> Self
     where
         S: DeltaSegment,
@@ -1760,15 +1863,23 @@ impl<S: TextSegment> Bst<S> {
             .boundaries
             .get_mut(boundary.as_usize())
             .ok_or(EditError::InvalidHandle)?;
-        entry.ref_count = entry
-            .ref_count
-            .checked_add(1)
-            .ok_or(EditError::ReferenceOverflow)?;
-        Ok(())
+        if !entry.is_live() {
+            return Err(EditError::InvalidHandle);
+        }
+        entry.add_refs(1)
     }
 
     pub(crate) fn boundary_ref_count(&self, boundary: BoundaryHandle) -> usize {
-        usize::from(self.get_boundary(boundary).ref_count)
+        let entry = self.get_boundary(boundary);
+        if entry.is_live() {
+            usize::from(entry.ref_count)
+        } else {
+            0
+        }
+    }
+
+    fn acquire_cut_refs(&mut self, boundary: BoundaryHandle, count: u16) -> Result<(), EditError> {
+        self.get_boundary_mut(boundary).add_refs(count)
     }
 
     /// Retain a cut already proven live.
@@ -1780,7 +1891,7 @@ impl<S: TextSegment> Bst<S> {
         unsafe { self.boundaries.live_slot_mut(boundary.as_usize()) }.inc_ref_count();
     }
 
-    /// Release one logical reference; final release removes the cut and merges its adjacent text.
+    /// Release one logical reference. Final release merges adjacent leaves if they fit.
     pub fn release_boundary(&mut self, boundary: BoundaryHandle) {
         let node = self.boundary_node(boundary);
         // SAFETY: A successful lookup established an occupied boundary slot.
@@ -1792,6 +1903,7 @@ impl<S: TextSegment> Bst<S> {
         let entry = self
             .boundaries
             .get(boundary.as_usize())
+            .filter(|entry| entry.is_live())
             .ok_or(EditError::InvalidHandle)?;
         let node = entry.node;
         // The checked entry owns this node and carries a positive count.
@@ -1816,12 +1928,29 @@ impl<S: TextSegment> Bst<S> {
     unsafe fn release_live_boundary_at(&mut self, boundary: BoundaryHandle, node: NodeIndex) {
         let entry = unsafe { self.boundaries.live_slot_mut(boundary.as_usize()) };
         if entry.dec_ref_count() {
+            if MAX_WEIGHT != u32::MAX
+                && !self.leaves_fit_together(
+                    self.fringe_leaf::<Left>(node).0,
+                    self.fringe_leaf::<Right>(node).0,
+                )
+            {
+                self.get_boundary_mut(boundary).ref_count = STORAGE_CUT;
+                return;
+            }
             self.destroy_node(node);
         }
     }
+
+    #[inline]
+    fn leaves_fit_together(&self, left: NodeIndex, right: NodeIndex) -> bool {
+        MAX_WEIGHT == u32::MAX
+            || u64::from(unsafe { self.get_node_unchecked(left) }.weight())
+                + u64::from(unsafe { self.get_node_unchecked(right) }.weight())
+                <= u64::from(MAX_WEIGHT)
+    }
 }
 
-impl<S: TextSegment> Bst<S> {
+impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// Repack the entire tree into a complete, left-filled shape.
     ///
     /// Boundary handles, coordinates, and leaf contents survive the rebuild.
@@ -1896,7 +2025,7 @@ impl<S: TextSegment> Bst<S> {
     }
 }
 
-impl<S: TextSegment> Bst<S> {
+impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// Remove a subdivision while preserving all text and surviving boundary identities.
     ///
     /// Merge its adjacent fringe leaves, promote a replacement cut when needed, and
@@ -2010,7 +2139,7 @@ impl<S: TextSegment> Bst<S> {
     }
 }
 
-impl<S: TextSegment> Bst<S> {
+impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// Create or retain a subdivision at an absolute position in U, returning one owned reference.
     #[inline]
     pub fn create_boundary_at_absolute_position<U: TextUnit>(&mut self, pos: u32) -> BoundaryHandle
@@ -2045,10 +2174,12 @@ impl<S: TextSegment> Bst<S> {
     ) -> Result<BoundaryHandle, EditError>
     where
         S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
     {
         let entry = unsafe { self.get_node_unchecked(node) };
         if let Some(handle) = entry.get_boundary() {
-            self.try_retain_boundary(handle)?;
+            let handle = self.visible_cut_at_node::<U>(node).unwrap_or(handle);
+            self.acquire_cut_refs(handle, 1)?;
             return Ok(handle);
         }
         if node.get() > u32::MAX / 2 {
@@ -2077,26 +2208,16 @@ impl<S: TextSegment> Bst<S> {
         if pos > self.size_in::<U>() {
             return Err(EditError::OutOfBounds);
         }
-        let (node, local) = self.query_relative::<U>(pos, NodeIndex::ROOT);
-        let entry = unsafe { self.get_node_unchecked(node) };
+        let mut bytes = 0;
+        let (_, local, entry) =
+            self.query_relative_with::<U>(pos, NodeIndex::ROOT, |left| bytes += left.size());
         if entry.is_internal() {
-            return Ok(self.prefix_bytes(node.right()));
+            return Ok(bytes);
         }
         let byte = unsafe { entry.leaf_unchecked() }
             .try_byte_position(local)
             .ok_or(EditError::InvalidSplit)?;
-        Ok(self.prefix_bytes(node) + byte)
-    }
-
-    fn prefix_bytes(&self, mut node: NodeIndex) -> u32 {
-        let mut bytes = 0;
-        while let Some(contributor) = node.resolve_contributor() {
-            bytes += unsafe { self.get_node_unchecked(contributor) }
-                .local_summary
-                .size();
-            node = contributor;
-        }
-        bytes
+        Ok(bytes + byte)
     }
 
     /// Creates or retains one boundary per position, writing handles in input order.
@@ -2165,8 +2286,11 @@ impl<S: TextSegment> Bst<S> {
             let cut = prefix + self.subtree_size::<U>(root.left());
             let first = positions.partition_point(|&p| p < cut);
             let last = first + positions[first..].partition_point(|&p| p == cut);
-            if self.boundary_ref_count(handle) + last - first > usize::from(u8::MAX) {
-                return Err(EditError::ReferenceOverflow);
+            if first != last {
+                let handle = self.visible_cut_at_node::<U>(root).unwrap_or(handle);
+                if self.boundary_ref_count(handle) + last - first > usize::from(MAX_BOUNDARY_REFS) {
+                    return Err(EditError::ReferenceOverflow);
+                }
             }
             self.check_boundary_batch::<U>(root.left(), prefix, &positions[..first])?;
             self.check_boundary_batch::<U>(root.right(), cut, &positions[last..])
@@ -2174,7 +2298,7 @@ impl<S: TextSegment> Bst<S> {
             let text = unsafe { node.leaf_unchecked() };
             let mut cuts = 0;
             for group in positions.chunk_by(|a, b| a == b) {
-                u8::try_from(group.len()).map_err(|_| EditError::ReferenceOverflow)?;
+                checked_boundary_count(group.len())?;
                 cuts += 1;
             }
             Self::sorted_subtree_highest_slot(root, cuts)?;
@@ -2229,6 +2353,7 @@ impl<S: TextSegment> Bst<S> {
         let node = self
             .boundaries
             .get(boundary.as_usize())
+            .filter(|entry| entry.is_live())
             .ok_or(EditError::InvalidHandle)?
             .node;
         self.try_create_boundary_at_node_offset::<U>(node, offset)
@@ -2290,10 +2415,10 @@ impl<S: TextSegment> Bst<S> {
             return self.create_boundary_at_absolute_position::<U>(position);
         }
         let (node, local_pos) = self.query_offset::<U>(origin, offset);
-        if unsafe { self.get_node_unchecked(node) }.is_internal() {
-            let boundary = unsafe { self.get_node_unchecked(node).get_boundary_unchecked() };
-            // SAFETY: The located internal node owns this cut.
-            unsafe { self.retain_live_boundary(boundary) };
+        if let Some(boundary) = unsafe { self.get_node_unchecked(node) }.get_boundary() {
+            let boundary = self.visible_cut_at_node::<U>(node).unwrap_or(boundary);
+            self.acquire_cut_refs(boundary, 1)
+                .expect("boundary reference count overflow");
             boundary
         } else {
             let boundary = self.make_boundary::<U>(node, local_pos);
@@ -2303,7 +2428,7 @@ impl<S: TextSegment> Bst<S> {
     }
 }
 
-impl<S: TextSegment> Bst<S> {
+impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// Partition the requests at existing cuts and directly build each affected leaf.
     fn create_boundaries_under_at_sorted_positions<U: TextUnit>(
         &mut self,
@@ -2343,15 +2468,16 @@ impl<S: TextSegment> Bst<S> {
             let first = positions.partition_point(|&pos| pos < position);
             let last = first + positions[first..].partition_point(|&pos| pos == position);
             let count = last - first;
-            if count != 0 {
-                let additional = u8::try_from(count).expect("boundary reference count overflow");
-                // The occupied internal node owns this cut.
-                let entry = unsafe { self.boundaries.live_slot_mut(boundary.as_usize()) };
-                entry.ref_count = entry
-                    .ref_count
-                    .checked_add(additional)
+            let boundary = if count != 0 {
+                let boundary = self.visible_cut_at_node::<U>(root).unwrap_or(boundary);
+                let additional =
+                    checked_boundary_count(count).expect("boundary reference count overflow");
+                self.acquire_cut_refs(boundary, additional)
                     .expect("boundary reference count overflow");
-            }
+                boundary
+            } else {
+                boundary
+            };
             let (left, rest) = out.split_at_mut(first);
             let (mut equal, right) = rest.split_at_mut(count);
             for slot in 0..count {
@@ -2384,7 +2510,8 @@ impl<S: TextSegment> Bst<S> {
     {
         // One distinct cut needs neither a split plan nor a leaf buffer.
         if positions[0] == positions[positions.len() - 1] {
-            let count = u8::try_from(positions.len()).expect("boundary reference count overflow");
+            let count =
+                checked_boundary_count(positions.len()).expect("boundary reference count overflow");
             let handle = self.make_boundary::<U>(root, positions[0] - prefix);
             // This operation just acquired the handle and hasn't released it.
             unsafe { self.boundaries.get_unchecked_mut(handle.as_usize()) }.ref_count = count;
@@ -2395,9 +2522,11 @@ impl<S: TextSegment> Bst<S> {
         }
 
         let groups = positions.chunk_by(|a, b| a == b);
-        let counts: Vec<u8> = groups
+        let counts: Vec<u16> = groups
             .clone()
-            .map(|group| u8::try_from(group.len()).expect("boundary reference count overflow"))
+            .map(|group| {
+                checked_boundary_count(group.len()).expect("boundary reference count overflow")
+            })
             .collect();
         let highest = Self::sorted_subtree_highest_slot(root, counts.len())
             .unwrap_or_else(|error| panic!("{error}"));
@@ -2429,31 +2558,46 @@ impl<S: TextSegment> Bst<S> {
     fn build_sorted_subdivision(
         &mut self,
         root: NodeIndex,
-        counts: &[u8],
+        counts: &[u16],
         pieces: &mut impl Iterator<Item = S>,
         out: &mut OutputBuffer<'_, BoundaryHandle>,
         written: &mut usize,
     ) -> Node<S> {
-        if counts.is_empty() {
+        self.build_subdivision(
+            root,
+            0..counts.len(),
+            pieces,
+            |index| counts[index],
+            &mut |handle, count| {
+                for _ in 0..count {
+                    out.write(*written, handle);
+                    *written += 1;
+                }
+            },
+        )
+    }
+
+    fn build_subdivision(
+        &mut self,
+        root: NodeIndex,
+        cuts: Range<usize>,
+        pieces: &mut impl Iterator<Item = S>,
+        count_at: impl Fn(usize) -> u16 + Copy,
+        visit: &mut impl FnMut(BoundaryHandle, u16),
+    ) -> Node<S> {
+        if cuts.is_empty() {
             return Node::new_leaf(pieces.next().expect("missing leaf segment"));
         }
-        let left_cuts = (Self::complete_left_len(2 * counts.len() + 1) - 1) / 2;
-        let (left, rest) = counts.split_at(left_cuts);
-        let (&count, right) = rest.split_first().expect("missing cut");
-        let id = self.boundaries.acquire(BoundaryEntry {
-            ref_count: count,
-            node: root,
-        });
-        let boundary = BoundaryHandle::new(u32::try_from(id).expect("boundary ID overflow"));
+        let middle = cuts.start + (Self::complete_left_len(2 * cuts.len() + 1) - 1) / 2;
+        let count = count_at(middle);
+        let boundary = self.allocate_cut(root, count);
 
         let left_index = root.left();
         let right_index = root.right();
-        let left = self.build_sorted_subdivision(left_index, left, pieces, out, written);
-        for _ in 0..count {
-            out.write(*written, boundary);
-            *written += 1;
-        }
-        let right = self.build_sorted_subdivision(right_index, right, pieces, out, written);
+        let left = self.build_subdivision(left_index, cuts.start..middle, pieces, count_at, visit);
+        visit(boundary, count);
+        let right =
+            self.build_subdivision(right_index, middle + 1..cuts.end, pieces, count_at, visit);
 
         let summary = left.local_summary.combine(&right.local_summary);
         let height = 1 + left.height.max(right.height);
@@ -2463,6 +2607,135 @@ impl<S: TextSegment> Bst<S> {
         Node::new_internal(summary, height, boundary)
     }
 
+    fn allocate_cut(&mut self, node: NodeIndex, ref_count: u16) -> BoundaryHandle {
+        let id = self.boundaries.acquire(BoundaryEntry { ref_count, node });
+        BoundaryHandle::new(u32::try_from(id).expect("boundary ID overflow"))
+    }
+
+    #[inline]
+    fn track_leaf_weight(&mut self, index: NodeIndex, leaf: &Node<S>) {
+        if MAX_WEIGHT != u32::MAX && leaf.weight() > MAX_WEIGHT {
+            self.oversized.push(index);
+        }
+    }
+
+    /// Split oversized leaves after the caller has finished using its edit indices.
+    pub(crate) fn normalize_storage(&mut self) -> Result<(), EditError> {
+        if MAX_WEIGHT == u32::MAX || self.oversized.is_empty() {
+            return Ok(());
+        }
+        let mut pending = std::mem::take(&mut self.oversized);
+        let mut plans = Vec::new();
+        for &index in &pending {
+            self.plan_storage_under(index, &mut plans);
+        }
+        pending.clear();
+        self.oversized = pending;
+        if plans.is_empty() {
+            return Ok(());
+        }
+        plans.sort_unstable_by_key(|&(index, _)| index);
+        plans.dedup_by_key(|(index, _)| *index);
+
+        let added: usize = plans.iter().map(|(_, cuts)| cuts.len()).sum();
+        let cuts = self.boundaries.len() + added;
+        let compact = Self::sorted_subtree_highest_slot(NodeIndex::ROOT, cuts)?;
+        // In the implicit layout, deep hot leaves can otherwise allocate
+        // exponentially many vacant slots. Repack before allocating them.
+        let slot_budget = compact.saturating_mul(8).max(63);
+        let highest = plans.iter().try_fold(0, |highest, (index, cuts)| {
+            Self::sorted_subtree_highest_slot(*index, cuts.len()).map(|slot| highest.max(slot))
+        });
+        match highest {
+            Ok(highest) if highest <= slot_budget => {
+                self.reserve_node_slots(highest);
+                for (index, cuts) in plans {
+                    let segment = unsafe { self.take_node_unchecked(index) }.into_leaf_segment();
+                    let mut pieces = segment.split_at_sorted_bytes(&cuts).into_iter();
+                    let node = self.build_subdivision(
+                        index,
+                        0..cuts.len(),
+                        &mut pieces,
+                        |_| STORAGE_CUT,
+                        &mut |_, _| {},
+                    );
+                    debug_assert!(pieces.next().is_none());
+                    *unsafe { self.nodes.live_slot_mut(index.as_usize()) } = Some(node);
+                    self.refresh_ancestor_heights(index);
+                }
+            }
+            _ => self.repack_storage(plans, compact),
+        }
+        Ok(())
+    }
+
+    fn plan_storage_under(&self, index: NodeIndex, plans: &mut Vec<(NodeIndex, Vec<u32>)>) {
+        let node = unsafe { self.get_node_unchecked(index) };
+        if node.weight() <= MAX_WEIGHT {
+            return;
+        }
+        if node.is_internal() {
+            // An affinity split can subdivide a pending oversized leaf.
+            self.plan_storage_under(index.left(), plans);
+            self.plan_storage_under(index.right(), plans);
+            return;
+        }
+        let segment = unsafe { node.leaf_unchecked() };
+        let mut cuts = Vec::with_capacity(((node.weight() - 1) / MAX_WEIGHT) as usize);
+        let mut start = 0;
+        while node.weight() - start > MAX_WEIGHT {
+            let remaining = node.weight() - start;
+            let target = start + remaining.div_ceil(remaining.div_ceil(MAX_WEIGHT));
+            let mut cut = segment.split_before(target);
+            if cut <= start {
+                cut = segment.split_before(start + MAX_WEIGHT);
+            }
+            assert!(
+                (start + 1..=start + MAX_WEIGHT).contains(&cut),
+                "no legal storage split"
+            );
+            cuts.push(cut);
+            start = cut;
+        }
+        plans.push((index, cuts));
+    }
+
+    fn reserve_node_slots(&mut self, highest: usize) {
+        while self.nodes.len() < highest {
+            self.nodes.grow_with(|_| None);
+        }
+    }
+
+    fn repack_storage(&mut self, plans: Vec<(NodeIndex, Vec<u32>)>, capacity: usize) {
+        self.reserve_node_slots(capacity);
+        let mut old = Vec::with_capacity(self.boundaries.len() * 2 + 1);
+        self.take_subtree_in_order(NodeIndex::ROOT, &mut old);
+        let mut entries = Vec::with_capacity(capacity);
+        let mut plans = plans.into_iter();
+        for entry in old {
+            let node = entry.expect("repacking takes occupied slots");
+            if node.is_leaf() && node.weight() > MAX_WEIGHT {
+                let (_, cuts) = plans.next().expect("oversized leaf has a split plan");
+                let mut pieces = node
+                    .into_leaf_segment()
+                    .split_at_sorted_bytes(&cuts)
+                    .into_iter();
+                entries.push(Some(Node::new_leaf(
+                    pieces.next().expect("missing left leaf"),
+                )));
+                for piece in pieces {
+                    let cut = self.allocate_cut(NodeIndex::ROOT, STORAGE_CUT);
+                    entries.push(Some(Node::new_internal(S::Summary::ZERO, 1, cut)));
+                    entries.push(Some(Node::new_leaf(piece)));
+                }
+            } else {
+                entries.push(Some(node));
+            }
+        }
+        debug_assert!(plans.next().is_none());
+        self.install_complete_subtree(NodeIndex::ROOT, &mut entries);
+    }
+
     /// Locate an absolute coordinate, retaining a cut or splitting its containing leaf.
     fn create_boundary_at_position<U: TextUnit>(&mut self, pos: u32) -> BoundaryHandle
     where
@@ -2470,10 +2743,10 @@ impl<S: TextSegment> Bst<S> {
         S: BytePosition<U>,
     {
         let (idx, at) = self.query_relative::<U>(pos, NodeIndex::ROOT);
-        if unsafe { self.get_node_unchecked(idx) }.is_internal() {
-            let handle = unsafe { self.get_node_unchecked(idx).get_boundary_unchecked() };
-            // SAFETY: The occupied internal node owns this cut.
-            unsafe { self.boundaries.live_slot_mut(handle.as_usize()) }.inc_ref_count();
+        if let Some(handle) = unsafe { self.get_node_unchecked(idx) }.get_boundary() {
+            let handle = self.visible_cut_at_node::<U>(idx).unwrap_or(handle);
+            self.acquire_cut_refs(handle, 1)
+                .expect("boundary reference count overflow");
             handle
         } else {
             let boundary = self.make_boundary::<U>(idx, at);
@@ -2514,8 +2787,8 @@ impl<S: TextSegment> Bst<S> {
             match position.cmp(&cut) {
                 cmp::Ordering::Equal => {
                     let boundary = unsafe { node.get_boundary_unchecked() };
-                    // SAFETY: The occupied endpoint node owns this cut.
-                    unsafe { self.retain_live_boundary(boundary) };
+                    self.acquire_cut_refs(boundary, 1)
+                        .expect("boundary reference count overflow");
                     return boundary;
                 }
                 cmp::Ordering::Less => index = index.left(),
@@ -2555,7 +2828,7 @@ impl<S: TextSegment> Bst<S> {
     }
 }
 
-impl<S: TextSegment> Bst<S> {
+impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// Promote the chosen occupied child subtree into its parent's slot, removing overwritten cuts.
     #[inline]
     fn replace_with_child<B: Branch>(&mut self, idx: NodeIndex) -> () {
@@ -2615,7 +2888,7 @@ impl<S: TextSegment> Bst<S> {
     }
 }
 
-impl<S: TextSegment> Bst<S> {
+impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     // Returns an internal node with offset zero for an existing boundary, or a
     // leaf with a positive local offset. Targets outside the text, or at text
     // endpoints without an existing boundary, panic until endpoints are modeled.
@@ -2665,11 +2938,21 @@ impl<S: TextSegment> Bst<S> {
     }
 
     /// Locate a cut or leaf carrying the target relative to the current subtree.
-    fn query_relative<U: TextUnit>(
+    fn query_relative<U: TextUnit>(&self, position: u32, current: NodeIndex) -> (NodeIndex, u32)
+    where
+        S::Summary: SizeIn<U>,
+    {
+        let (index, local, _) = self.query_relative_with::<U>(position, current, |_| {});
+        (index, local)
+    }
+
+    /// Report the preceding subtrees encountered as the search proceeds.
+    fn query_relative_with<U: TextUnit>(
         &self,
         mut position: u32,
         mut current: NodeIndex,
-    ) -> (NodeIndex, u32)
+        mut preceding: impl FnMut(&S::Summary),
+    ) -> (NodeIndex, u32, &Node<S>)
     where
         S::Summary: SizeIn<U>,
     {
@@ -2684,18 +2967,22 @@ impl<S: TextSegment> Bst<S> {
                     node = left_node;
                 }
                 cmp::Ordering::Greater => {
+                    preceding(&left_node.local_summary);
                     position -= cut;
                     current = current.right();
                     node = unsafe { self.get_node_unchecked(current) };
                 }
-                cmp::Ordering::Equal => return (current, 0),
+                cmp::Ordering::Equal => {
+                    preceding(&left_node.local_summary);
+                    return (current, 0, node);
+                }
             }
         }
-        (current, position)
+        (current, position, node)
     }
 }
 
-impl<S: TextSegment> Bst<S> {
+impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// Borrow the pool entry for a live boundary owned by this tree.
     #[inline]
     fn get_boundary(&self, handle: BoundaryHandle) -> &BoundaryEntry {
@@ -2972,33 +3259,57 @@ impl<S: TextSegment> NodeData<S> {
 
 /// Reference count and current topology location for one allocated boundary.
 ///
-/// A zero count is transient during deferred deletion repair; normal final release
-/// removes the subdivision and frees the pool entry.
+/// Zero marks deferred repair. The maximum value marks a storage-only cut.
 #[derive(Debug)]
 struct BoundaryEntry {
-    /// Number of retained owners; zero is permitted only during deferred repair.
-    ref_count: u8,
+    ref_count: u16,
     /// Current internal-node slot representing this stable boundary.
     node: NodeIndex,
 }
 
+const STORAGE_CUT: u16 = u16::MAX;
+pub(crate) const MAX_BOUNDARY_REFS: u16 = STORAGE_CUT - 1;
+
+fn checked_boundary_count(count: usize) -> Result<u16, EditError> {
+    if count > usize::from(MAX_BOUNDARY_REFS) {
+        return Err(EditError::ReferenceOverflow);
+    }
+    Ok(count as u16)
+}
+
 impl BoundaryEntry {
+    fn is_live(&self) -> bool {
+        self.ref_count != 0 && self.ref_count != STORAGE_CUT
+    }
+
+    fn add_refs(&mut self, count: u16) -> Result<(), EditError> {
+        if self.ref_count == 0 {
+            return Err(EditError::InvalidHandle);
+        }
+        let existing = if self.ref_count == STORAGE_CUT {
+            0
+        } else {
+            self.ref_count
+        };
+        self.ref_count = existing
+            .checked_add(count)
+            .filter(|&total| total <= MAX_BOUNDARY_REFS)
+            .ok_or(EditError::ReferenceOverflow)?;
+        Ok(())
+    }
+
     /// Increment the number of logical owners without overflowing the count.
     #[inline]
     fn inc_ref_count(&mut self) {
-        self.ref_count = self
-            .ref_count
-            .checked_add(1)
-            .expect("boundary reference count overflow");
+        assert!(self.is_live(), "boundary has no references");
+        self.add_refs(1).expect("boundary reference count overflow");
     }
 
     /// Release one logical owner and report whether the count reached zero; the old count must be positive.
     #[inline]
     fn dec_ref_count(&mut self) -> bool {
-        self.ref_count = self
-            .ref_count
-            .checked_sub(1)
-            .expect("boundary has no references");
+        assert!(self.is_live(), "boundary has no references");
+        self.ref_count -= 1;
         self.ref_count == 0
     }
 }
@@ -3331,6 +3642,9 @@ impl NodeIndex {
 /// Splits use byte offsets in canonical storage. Splitting and merging must preserve
 /// text order and agree with summary composition; empty segments are permitted.
 pub trait TextSegment: Sized {
+    /// Smallest supported bounded leaf size, in bytes.
+    const MIN_LEAF_WEIGHT: u32 = 1;
+
     /// Composable metadata representing this segment's content.
     type Summary: TextSummary;
     /// The segment-specific mutation payload; its offsets and replacement data are defined by the implementation.
@@ -3344,6 +3658,14 @@ pub trait TextSegment: Sized {
     fn split(self, at: u32) -> (Self, Self);
     /// Consume adjacent left and right segments and concatenate them in that order.
     fn merge(left: Self, right: Self) -> Self;
+
+    /// Return the greatest legal split at or before an in-bounds byte offset.
+    ///
+    /// Segments whose valid splits are restricted must override this method
+    /// before they can be used with a bounded BST.
+    fn split_before(&self, at: u32) -> u32 {
+        at
+    }
 
     /// Split at strictly increasing byte boundaries, returning pieces in text order.
     ///
@@ -3595,12 +3917,73 @@ impl Branch for Left {
 #[cfg(test)]
 mod tests {
     use super::{BoundaryHandle, Bst, Left, NodeIndex, Right, TextSegment, TextSummary};
-    use crate::{anchor::bst::structural::StructuralSegment1D, model::unit::ByteUnit};
+    use crate::{
+        anchor::bst::structural::StructuralSegment1D, model::unit::ByteUnit, rope::RopeSegment1D,
+    };
     use std::{
         collections::{HashMap, HashSet},
         mem::MaybeUninit,
     };
     use unyk::{mem::OutputBuffer, num::AdditiveIdentity};
+
+    #[test]
+    fn storage_cuts_are_invisible_until_retained() {
+        let text = "x".repeat(256);
+        let mut tree = Bst::<RopeSegment1D, 64>::with_root(text.into());
+        let start = tree.create_boundary_at_absolute_position::<ByteUnit>(0);
+        let end = tree.create_boundary_at_absolute_position::<ByteUnit>(256);
+        let query = tree.query_position::<ByteUnit>(128);
+        assert_eq!(query.at, None);
+        assert_eq!(query.left.boundary, Some(start));
+        assert_eq!(query.right.boundary, Some(end));
+        assert_eq!(
+            tree.boundary_cursor::<ByteUnit>(start)
+                .nearest_at_offset(128),
+            0
+        );
+
+        let middle = tree
+            .try_create_boundary_at_offset::<ByteUnit>(start, 128)
+            .unwrap();
+        assert_eq!(tree.boundary_at_position::<ByteUnit>(128), Some(middle));
+        let mut found = Vec::new();
+        tree.visit_boundaries_in_span::<ByteUnit>(0, 256, |cut| found.push(cut));
+        assert_eq!(found, [start, middle]);
+        let slots = tree.nodes.len();
+        tree.release_boundary(middle);
+        assert_eq!(tree.boundaries.len(), 5);
+        assert_eq!(
+            tree.try_retain_boundary(middle),
+            Err(super::EditError::InvalidHandle)
+        );
+        assert_eq!(tree.boundary_at_position::<ByteUnit>(128), None);
+        assert_eq!(
+            tree.create_boundary_at_absolute_position::<ByteUnit>(128),
+            middle
+        );
+        assert_eq!(tree.nodes.len(), slots);
+    }
+
+    #[test]
+    fn bulk_insert_and_repeated_appends_keep_leaves_bounded() {
+        let mut tree = Bst::<RopeSegment1D, 100>::with_root("hello".into());
+        let start = tree.create_boundary_at_absolute_position::<ByteUnit>(0);
+        let input = "🙂é界".repeat(100);
+        tree.insert_segment_at_position::<ByteUnit>(5, input.as_str().into());
+        let mut expected = format!("hello{input}");
+        for _ in 0..1_000 {
+            tree.insert_segment_at_position::<ByteUnit>(expected.len() as u32, "🙂".into());
+            expected.push('🙂');
+        }
+        assert_eq!(tree.resolve_boundary::<ByteUnit>(start), 0);
+        let mut actual = String::new();
+        tree.visit_segments_in_span::<ByteUnit>(0, expected.len() as u32, |segment, range| {
+            assert!(segment.as_str().len() <= 100);
+            actual.push_str(&segment.as_str()[range.start as usize..range.end as usize]);
+        });
+        assert_eq!(actual, expected);
+        assert!(tree.nodes.len() <= 16 * (2 * tree.boundaries.len() + 1));
+    }
 
     /// Check topology, all stored summaries, heights, handle locations, and references.
     fn assert_tree(
@@ -3716,7 +4099,7 @@ mod tests {
             const SIBLING_OFFSET: u32 = 7;
         }
 
-        let mut tree = Bst::with_root(StructuralSegment1D::new(8));
+        let mut tree = Bst::<_>::with_root(StructuralSegment1D::new(8));
         let cut = tree.create_boundary_at_absolute_position::<ByteUnit>(4);
         assert!(
             catch_unwind(AssertUnwindSafe(|| {
@@ -3735,14 +4118,14 @@ mod tests {
     fn boundary_reference_counts_and_vacant_handles_are_checked() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
-        let mut tree = Bst::with_root(StructuralSegment1D::new(8));
+        let mut tree = Bst::<_>::with_root(StructuralSegment1D::new(8));
         let boundary = tree.create_boundary_at_absolute_position::<ByteUnit>(4);
-        for _ in 1..u8::MAX {
+        for _ in 1..super::MAX_BOUNDARY_REFS {
             tree.retain_boundary(boundary);
         }
         assert!(catch_unwind(AssertUnwindSafe(|| tree.retain_boundary(boundary))).is_err());
         assert_eq!(tree.resolve_boundary::<ByteUnit>(boundary), 4);
-        for _ in 0..u8::MAX {
+        for _ in 0..super::MAX_BOUNDARY_REFS {
             tree.release_boundary(boundary);
         }
         assert!(catch_unwind(|| tree.resolve_boundary::<ByteUnit>(boundary)).is_err());
@@ -3752,7 +4135,7 @@ mod tests {
 
     #[test]
     fn repacking_the_tree_keeps_its_cuts_and_reuses_existing_slots() {
-        let mut tree = Bst::with_root(StructuralSegment1D::new(96));
+        let mut tree = Bst::<_>::with_root(StructuralSegment1D::new(96));
         assert!(!tree.rebalance_tree());
         let old_root = tree.create_boundary_at_absolute_position::<ByteUnit>(50);
         let focus = tree.create_boundary_at_absolute_position::<ByteUnit>(10);
@@ -3784,7 +4167,7 @@ mod tests {
 
     #[test]
     fn nearest_boundary_cursor_handles_reversals_ties_and_document_edges() {
-        let mut tree = Bst::with_root(StructuralSegment1D::new(24));
+        let mut tree = Bst::<_>::with_root(StructuralSegment1D::new(24));
         let focus = tree.create_boundary_at_absolute_position::<ByteUnit>(10);
         for position in [4, 7, 14, 18, 21] {
             tree.create_boundary_at_absolute_position::<ByteUnit>(position);
@@ -3816,7 +4199,7 @@ mod tests {
         }
         for insertion in [[6, 2, 10, 4, 8], [2, 4, 6, 8, 10], [10, 8, 6, 4, 2]] {
             permutations(&mut [0, 1, 2, 3, 4], 0, &mut |order| {
-                let mut tree = Bst::with_root(StructuralSegment1D::new(12));
+                let mut tree = Bst::<_>::with_root(StructuralSegment1D::new(12));
                 let mut expected = HashMap::new();
                 let handles: Vec<_> = insertion
                     .iter()
@@ -3843,7 +4226,7 @@ mod tests {
     /// Duplicate and edge cuts retain references and relative queries agree with absolute queries.
     #[test]
     fn sorted_creation_and_relative_queries_cover_document_edges() {
-        let mut tree = Bst::with_root(StructuralSegment1D::new(16));
+        let mut tree = Bst::<_>::with_root(StructuralSegment1D::new(16));
         let positions = [0, 0, 2, 4, 4, 8, 12, 16, 16];
         let mut output = vec![MaybeUninit::uninit(); positions.len()];
         tree.create_boundary_at_sorted_positions::<ByteUnit>(
@@ -3876,7 +4259,7 @@ mod tests {
     /// A cut remains live while creating nearby cuts and inserting on either side.
     #[test]
     fn boundary_edits_keep_focus_and_release_explicit_references() {
-        let mut tree = Bst::with_root(StructuralSegment1D::new(10));
+        let mut tree = Bst::<_>::with_root(StructuralSegment1D::new(10));
         let focus = tree.create_boundary_at_absolute_position::<ByteUnit>(5);
         assert_eq!(tree.resolve_boundary::<ByteUnit>(focus), 5);
         let left = tree.create_boundary_at_offset::<ByteUnit>(focus, -3);
@@ -3919,7 +4302,7 @@ mod tests {
             })
             .collect();
         let mut slots = [MaybeUninit::uninit(); 7];
-        let mut tree = Bst::with_root(RopeSegment2D::from(text));
+        let mut tree = Bst::<_>::with_root(RopeSegment2D::from(text));
         tree.create_boundary_at_sorted_positions::<ByteUnit>(
             &positions,
             OutputBuffer::new(&mut slots),
@@ -3929,6 +4312,7 @@ mod tests {
 
         let check = |tree: &Bst<_>, inserted: &str| {
             let cut = inserted.to_owned() + &parts[..7].concat();
+            let full = cut.clone() + parts[7];
             assert_eq!(tree.resolve_boundary::<ByteUnit>(focus), cut.len() as u32);
             assert_eq!(
                 tree.resolve_boundary::<CharUnit>(focus),
@@ -3937,6 +4321,28 @@ mod tests {
             assert_eq!(
                 tree.resolve_boundary::<Utf16Unit>(focus),
                 cut.encode_utf16().count() as u32
+            );
+            let mut utf16 = 0;
+            for (scalar, (byte, ch)) in full.char_indices().enumerate() {
+                assert_eq!(
+                    tree.checked_byte_position::<CharUnit>(scalar as u32),
+                    Ok(byte as u32)
+                );
+                assert_eq!(
+                    tree.checked_byte_position::<Utf16Unit>(utf16),
+                    Ok(byte as u32)
+                );
+                if ch.len_utf16() == 2 {
+                    assert_eq!(
+                        tree.checked_byte_position::<Utf16Unit>(utf16 + 1),
+                        Err(super::EditError::InvalidSplit)
+                    );
+                }
+                utf16 += ch.len_utf16() as u32;
+            }
+            assert_eq!(
+                tree.checked_byte_position::<Utf16Unit>(utf16),
+                Ok(full.len() as u32)
             );
         };
         check(&tree, "");

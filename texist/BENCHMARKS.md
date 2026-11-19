@@ -42,10 +42,24 @@ measurement time per case. It also writes samples and reports to
 named case and `TEXIST_VIEWPORT_LINES` configures the viewport (default 60).
 Use the same viewport in runs you want to compare.
 
+### Focused edit benchmarks
+
+Run these commands sequentially from the repository root. The structural
+sessions exercise BST range deletion. The filtered coding session measures
+local chunked APL edits.
+
+```bash
+env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope -- 'editor-session-rope/structural_medium/'
+env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-anchor -- 'editor-session-anchor/structural_medium/'
+env TEXIST_SESSION_CASE=coding_medium_persistent cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-anchor -- texist_chunked_apl
+```
+
+### Validation and profiling
+
 ```bash
 cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope --bench editor-session-anchor -- --validate
 
-TEXIST_SESSION_CASE=navigation_large \
+env TEXIST_SESSION_CASE=navigation_large \
   cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope -- \
   --profile-session > benchmarks/editor-session-rope-navigation-profile.txt
 ```

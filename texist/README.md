@@ -14,7 +14,7 @@ Add Texist to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-texist = "0.3.0"
+texist = "0.4.0"
 ```
 
 ## Example

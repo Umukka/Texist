@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.0
+
+- Added a const-generic `MAX_WEIGHT` byte limit to `Bst`, `AnchorBst`, and
+  `BstBoundaryCursor`. Both rope aliases cap leaves at 1,024 bytes. The
+  structural anchor aliases keep the default of `u32::MAX`.
+- The BST plans valid split offsets before splitting oversized leaves and owns
+  the resulting storage cuts. Anchor queries skip these cuts. The final anchor
+  release leaves a storage cut in place when merging its neighbors would exceed
+  the cap.
+- Widened boundary reference counts to support up to 65,534 live references per
+  cut. The remaining counts represent storage cuts and deferred deletion.
+- Where the const parameter cannot be inferred, use constructors such as
+  `Bst::<_>::with_root(segment)` to select the default cap.
+
+## 0.3.1
+
+- Skipped position resolution for released direct-anchor cuts already known to
+  lie strictly inside a BST deletion.
+- Accumulated the byte prefix during checked BST coordinate lookup.
+- Skipped the second Fenwick search for chunked replacements that end inside
+  their starting chunk.
+
 ## 0.3.0
 
 - Removed the public `BstSession` and `BstSessionMut` types and their constructors.

@@ -303,6 +303,8 @@ macro_rules! rope_segment {
         }
 
         impl TextSegment for $segment {
+            const MIN_LEAF_WEIGHT: u32 = 4;
+
             /// Composable metadata representing this segment's content.
             type Summary = $summary;
             /// A segment-local byte range and its replacement text. Endpoints
@@ -323,6 +325,14 @@ macro_rules! rope_segment {
             fn split(mut self, at: u32) -> (Self, Self) {
                 let right = self.text.split_off(at as usize);
                 (self, Self { text: right })
+            }
+
+            fn split_before(&self, at: u32) -> u32 {
+                let mut at = at as usize;
+                while !self.text.is_char_boundary(at) {
+                    at -= 1;
+                }
+                at as u32
             }
 
             /// Consume adjacent left and right segments and concatenate them in that order.
@@ -528,18 +538,18 @@ line_lookup!(ByteUnit, |text: &str| text.len());
 line_lookup!(CharUnit, |text: &str| text.chars().count());
 line_lookup!(Utf16Unit, |text: &str| text.encode_utf16().count());
 
-/// An anchor-aware BST rope with byte, scalar, and UTF-16 length summaries.
-pub type RopeBst1D = AnchorBst<RopeSegment1D>;
-/// An anchor-aware BST rope additionally supporting LF row/column lookup.
-pub type RopeBst2D = AnchorBst<RopeSegment2D>;
+/// An anchor-aware BST rope with byte, scalar, and UTF-16 summaries and 1,024-byte leaves.
+pub type RopeBst1D = AnchorBst<RopeSegment1D, 1024>;
+/// An anchor-aware BST rope with LF row/column lookup and 1,024-byte leaves.
+pub type RopeBst2D = AnchorBst<RopeSegment2D, 1024>;
 
 // Text supplies all unit and line metadata. Each adapter resolves its inputs
 // and delegates ownership, affinity, and topology changes to the shared edits.
 /// Generate text-edit adapters for the 1D and 2D rope aliases.
 macro_rules! rope_edits {
-    ($rope:ty, $segment:ty) => {
-        impl $rope {
-            /// Construct an anchor-empty rope owning the supplied UTF-8 text in one root leaf.
+    ($segment:ty) => {
+        impl<const MAX_WEIGHT: u32> AnchorBst<$segment, MAX_WEIGHT> {
+            /// Construct an anchor-empty rope owning the supplied UTF-8 text.
             pub fn from_text(text: impl Into<String>) -> Self {
                 Self::with_root(<$segment>::from(text.into()))
             }
@@ -758,8 +768,8 @@ macro_rules! rope_edits {
     };
 }
 
-rope_edits!(RopeBst1D, RopeSegment1D);
-rope_edits!(RopeBst2D, RopeSegment2D);
+rope_edits!(RopeSegment1D);
+rope_edits!(RopeSegment2D);
 
 // Select traversal coordinates only for UTF-8 span reads. This does not
 // impose a unit requirement on anchor or pair creation.
@@ -825,7 +835,7 @@ impl SpanUnit for Pair {
 /// Generate UTF-8 span and native-unit reads for each concrete rope segment type.
 macro_rules! rope_reads {
     ($segment:ty) => {
-        impl<T: SpanUnit> ReadTextSpan<T> for AnchorBst<$segment>
+        impl<T: SpanUnit, const MAX_WEIGHT: u32> ReadTextSpan<T> for AnchorBst<$segment, MAX_WEIGHT>
         where
             Self: SpanResolution<T, T::Unit>,
             <$segment as TextSegment>::Summary: SizeIn<T::Unit>,
@@ -858,7 +868,8 @@ macro_rules! rope_reads {
             }
         }
 
-        impl<P: TextPosition, U: TextUnit> ReadTextPosition<P, U> for AnchorBst<$segment>
+        impl<P: TextPosition, U: TextUnit, const MAX_WEIGHT: u32> ReadTextPosition<P, U>
+            for AnchorBst<$segment, MAX_WEIGHT>
         where
             Self: PositionResolution<P, U>,
             <$segment as TextSegment>::Summary: SizeIn<U>,

@@ -398,12 +398,13 @@ impl<M: ChunkModel> Chunked<M> {
             return;
         }
         let (first, first_base) = self.offsets.locate(start, false);
-        let (last, base) = if deleting {
-            self.offsets.locate(end, true)
+        let first_end = first_base + self.chunks[first - 1].size();
+        let (last, mut chunk_end) = if deleting && end >= first_end {
+            let (last, base) = self.offsets.locate(end, true);
+            (last, base + self.chunks[last - 1].size())
         } else {
-            (first, first_base)
+            (first, first_end)
         };
-        let mut chunk_end = base + self.chunks[last - 1].size();
         // Work right to left so all tail reductions precede growth in the
         // first chunk, including when the document is near u32::MAX.
         for index in (first..=last).rev() {

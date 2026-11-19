@@ -139,9 +139,9 @@ fn interrupted_split_panics_when_traversal_encounters_a_missing_node() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     let drops = Rc::new(Cell::new(0));
-    let mut model = AnchorBst::with_root(PanicOnSplit(UnitlessSegment(vec![Token(Rc::clone(
-        &drops,
-    ))])));
+    let mut model = AnchorBst::<_>::with_root(PanicOnSplit(UnitlessSegment(vec![Token(
+        Rc::clone(&drops),
+    )])));
     assert!(
         catch_unwind(AssertUnwindSafe(|| {
             model.create_anchor(Anchor::START_SENTINEL, AnchorAffinity::Before);

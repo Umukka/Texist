@@ -44,9 +44,9 @@ use unyk::{
 /// Anchor affinity and ownership live here, independently of segment storage.
 /// Queries can enumerate coincident groups without allocating one result per
 /// anchor. Contained-pair queries can find candidates through those groups.
-pub struct AnchorBst<S: TextSegment> {
+pub struct AnchorBst<S: TextSegment, const MAX_WEIGHT: u32 = { u32::MAX }> {
     /// Structural storage, kept independent of anchor ownership and stickiness.
-    bst: Bst<S>,
+    bst: Bst<S, MAX_WEIGHT>,
     /// Pool of live anchor ownership records.
     anchors: SlabPool<AnchorEntry>,
     /// Pool of records owning both endpoints of each live pair.
@@ -174,22 +174,24 @@ struct PairEntry {
 ///
 /// The optional boundary and signed displacement avoid a root search when possible.
 /// A missing boundary makes the displacement an absolute document coordinate.
-trait QueryOrigin<S: TextSegment, U: TextUnit>: TextPosition {
+trait QueryOrigin<S: TextSegment, U: TextUnit, const MAX_WEIGHT: u32>: TextPosition {
     /// Return an optional retained-boundary origin and a signed displacement in U.
     ///
     /// A missing origin denotes an absolute coordinate. Extents retain their base
     /// origin and add their displacement instead of restarting navigation.
-    fn query_origin(self, model: &AnchorBst<S>) -> (Option<BoundaryHandle>, i64)
+    fn query_origin(self, model: &AnchorBst<S, MAX_WEIGHT>) -> (Option<BoundaryHandle>, i64)
     where
         S::Summary: SizeIn<U>;
 }
 
-impl<S: TextSegment, P: TextPosition + Into<Anchor>, U: TextUnit> QueryOrigin<S, U> for P {
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition + Into<Anchor>, U: TextUnit>
+    QueryOrigin<S, U, MAX_WEIGHT> for P
+{
     /// Return an optional retained-boundary origin and a signed displacement in U.
     ///
     /// A missing origin denotes an absolute coordinate. Extents retain their base
     /// origin and add their displacement instead of restarting navigation.
-    fn query_origin(self, model: &AnchorBst<S>) -> (Option<BoundaryHandle>, i64)
+    fn query_origin(self, model: &AnchorBst<S, MAX_WEIGHT>) -> (Option<BoundaryHandle>, i64)
     where
         S::Summary: SizeIn<U>,
     {
@@ -201,12 +203,14 @@ impl<S: TextSegment, P: TextPosition + Into<Anchor>, U: TextUnit> QueryOrigin<S,
     }
 }
 
-impl<S: TextSegment, U: TextUnit> QueryOrigin<S, U> for AbsolutePosition<U> {
+impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> QueryOrigin<S, U, MAX_WEIGHT>
+    for AbsolutePosition<U>
+{
     /// Return an optional retained-boundary origin and a signed displacement in U.
     ///
     /// A missing origin denotes an absolute coordinate. Extents retain their base
     /// origin and add their displacement instead of restarting navigation.
-    fn query_origin(self, _: &AnchorBst<S>) -> (Option<BoundaryHandle>, i64)
+    fn query_origin(self, _: &AnchorBst<S, MAX_WEIGHT>) -> (Option<BoundaryHandle>, i64)
     where
         S::Summary: SizeIn<U>,
     {
@@ -214,12 +218,14 @@ impl<S: TextSegment, U: TextUnit> QueryOrigin<S, U> for AbsolutePosition<U> {
     }
 }
 
-impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> QueryOrigin<S, U> for Extent<P, U> {
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: QueryOrigin<S, U, MAX_WEIGHT>, U: TextUnit>
+    QueryOrigin<S, U, MAX_WEIGHT> for Extent<P, U>
+{
     /// Return an optional retained-boundary origin and a signed displacement in U.
     ///
     /// A missing origin denotes an absolute coordinate. Extents retain their base
     /// origin and add their displacement instead of restarting navigation.
-    fn query_origin(self, model: &AnchorBst<S>) -> (Option<BoundaryHandle>, i64)
+    fn query_origin(self, model: &AnchorBst<S, MAX_WEIGHT>) -> (Option<BoundaryHandle>, i64)
     where
         S::Summary: SizeIn<U>,
     {
@@ -237,16 +243,18 @@ impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> QueryOrigin<S, U> for Ex
 ///
 /// OffsetSpan and Extent evaluate their common base once. Normalization and final
 /// document-bound checks are performed by the query entry point.
-trait QuerySpanBounds<S: TextSegment, U: TextUnit>: TextSpan {
+trait QuerySpanBounds<S: TextSegment, U: TextUnit, const MAX_WEIGHT: u32>: TextSpan {
     /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
-    fn query_bounds(self, model: &AnchorBst<S>) -> (u32, u32)
+    fn query_bounds(self, model: &AnchorBst<S, MAX_WEIGHT>) -> (u32, u32)
     where
         S::Summary: SizeIn<U>;
 }
 
-impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> QuerySpanBounds<S, U> for BoundsSpan<P> {
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: QueryOrigin<S, U, MAX_WEIGHT>, U: TextUnit>
+    QuerySpanBounds<S, U, MAX_WEIGHT> for BoundsSpan<P>
+{
     /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
-    fn query_bounds(self, model: &AnchorBst<S>) -> (u32, u32)
+    fn query_bounds(self, model: &AnchorBst<S, MAX_WEIGHT>) -> (u32, u32)
     where
         S::Summary: SizeIn<U>,
     {
@@ -268,9 +276,11 @@ impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> QuerySpanBounds<S, U> fo
     }
 }
 
-impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> QuerySpanBounds<S, U> for OffsetSpan<P, U> {
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: QueryOrigin<S, U, MAX_WEIGHT>, U: TextUnit>
+    QuerySpanBounds<S, U, MAX_WEIGHT> for OffsetSpan<P, U>
+{
     /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
-    fn query_bounds(self, model: &AnchorBst<S>) -> (u32, u32)
+    fn query_bounds(self, model: &AnchorBst<S, MAX_WEIGHT>) -> (u32, u32)
     where
         S::Summary: SizeIn<U>,
     {
@@ -284,9 +294,11 @@ impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> QuerySpanBounds<S, U> fo
     }
 }
 
-impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> QuerySpanBounds<S, U> for Extent<P, U> {
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: QueryOrigin<S, U, MAX_WEIGHT>, U: TextUnit>
+    QuerySpanBounds<S, U, MAX_WEIGHT> for Extent<P, U>
+{
     /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
-    fn query_bounds(self, model: &AnchorBst<S>) -> (u32, u32)
+    fn query_bounds(self, model: &AnchorBst<S, MAX_WEIGHT>) -> (u32, u32)
     where
         S::Summary: SizeIn<U>,
     {
@@ -294,17 +306,22 @@ impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> QuerySpanBounds<S, U> fo
     }
 }
 
-impl<S: TextSegment, U: TextUnit> QuerySpanBounds<S, U> for Pair {
+impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> QuerySpanBounds<S, U, MAX_WEIGHT>
+    for Pair
+{
     /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
-    fn query_bounds(self, model: &AnchorBst<S>) -> (u32, u32)
+    fn query_bounds(self, model: &AnchorBst<S, MAX_WEIGHT>) -> (u32, u32)
     where
         S::Summary: SizeIn<U>,
     {
-        <BoundsSpan<Anchor> as QuerySpanBounds<S, U>>::query_bounds(model.pair_anchors(self), model)
+        <BoundsSpan<Anchor> as QuerySpanBounds<S, U, MAX_WEIGHT>>::query_bounds(
+            model.pair_anchors(self),
+            model,
+        )
     }
 }
 
-impl<S: TextSegment> AnchorModel for AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorModel for AnchorBst<S, MAX_WEIGHT> {
     /// A model-local anchor identity, with reserved document-edge sentinels.
     ///
     /// Derived Ord compares handle IDs. Use PositionOperations to compare text
@@ -319,7 +336,7 @@ impl<S: TextSegment> AnchorModel for AnchorBst<S> {
     type CoincidentAnchors = CoincidentAnchors;
 }
 
-impl<S: TextSegment> CoincidentAnchorAccess for AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> CoincidentAnchorAccess for AnchorBst<S, MAX_WEIGHT> {
     /// Return the current reverse-group identity for a live stored anchor.
     fn coincident_anchors_of(&self, anchor: Anchor) -> CoincidentAnchors {
         CoincidentAnchors(self.boundary_of(anchor))
@@ -428,7 +445,7 @@ impl TextSpan for Pair {
     type Batch = SpanArrayBatch<Self>;
 }
 
-impl<S: TextSegment> AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     /// Resolve an origin/displacement pair to a representable u32 coordinate.
     ///
     /// This checks arithmetic representability; the query or edit entry point checks
@@ -447,7 +464,10 @@ impl<S: TextSegment> AnchorBst<S> {
     }
 
     /// Resolve a span, normalize endpoint order, and reject endpoints past the document end.
-    fn normalized_query_bounds<T: QuerySpanBounds<S, U>, U: TextUnit>(&self, span: T) -> (u32, u32)
+    fn normalized_query_bounds<T: QuerySpanBounds<S, U, MAX_WEIGHT>, U: TextUnit>(
+        &self,
+        span: T,
+    ) -> (u32, u32)
     where
         S::Summary: SizeIn<U>,
     {
@@ -473,7 +493,10 @@ impl<S: TextSegment> AnchorBst<S> {
     ///
     /// The focus must be a retained, nonsentinel anchor. The cursor borrows the
     /// model for a read pass, keeping its cached positions valid.
-    pub fn boundary_cursor<U: TextUnit>(&self, focus: Anchor) -> BstBoundaryCursor<'_, S, U>
+    pub fn boundary_cursor<U: TextUnit>(
+        &self,
+        focus: Anchor,
+    ) -> BstBoundaryCursor<'_, S, U, MAX_WEIGHT>
     where
         S::Summary: SizeIn<U>,
     {
@@ -489,7 +512,7 @@ impl<S: TextSegment> AnchorBst<S> {
 
     /// Borrow structural storage for crate-level rope traversal without exposing
     /// mutable tree access or anchor ownership records.
-    pub(crate) fn bst(&self) -> &Bst<S> {
+    pub(crate) fn bst(&self) -> &Bst<S, MAX_WEIGHT> {
         &self.bst
     }
 
@@ -508,7 +531,7 @@ impl<S: TextSegment> AnchorBst<S> {
         Self::from_bst(Bst::with_delta_root(segment))
     }
 
-    fn from_bst(bst: Bst<S>) -> Self {
+    fn from_bst(bst: Bst<S, MAX_WEIGHT>) -> Self {
         Self {
             bst,
             anchors: SlabPool::new(),
@@ -518,8 +541,8 @@ impl<S: TextSegment> AnchorBst<S> {
     }
 }
 
-impl<U: TextUnit, S: TextSegment> BatchCreateAnchors<SortedAbsolutePositionBatch<U>>
-    for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, U: TextUnit, S: TextSegment>
+    BatchCreateAnchors<SortedAbsolutePositionBatch<U>> for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U>,
     S: BytePosition<U>,
@@ -557,7 +580,7 @@ where
     }
 }
 
-impl<S: TextSegment> DestroyAnchor for AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> DestroyAnchor for AnchorBst<S, MAX_WEIGHT> {
     /// Release an independently owned anchor; pair endpoints must instead be destroyed through their pair.
     fn destroy_anchor(&mut self, anchor: Self::Anchor) -> () {
         assert_eq!(
@@ -569,7 +592,7 @@ impl<S: TextSegment> DestroyAnchor for AnchorBst<S> {
     }
 }
 
-impl<S: TextSegment> DestroyPair for AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> DestroyPair for AnchorBst<S, MAX_WEIGHT> {
     /// Remove a live pair and release both owned endpoint anchors.
     #[inline]
     fn destroy_pair(&mut self, pair: Self::Pair) -> () {
@@ -579,7 +602,7 @@ impl<S: TextSegment> DestroyPair for AnchorBst<S> {
     }
 }
 
-impl<S: TextSegment> PairAnchors for AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> PairAnchors for AnchorBst<S, MAX_WEIGHT> {
     /// Return the endpoint identities owned by a live pair without transferring ownership.
     #[inline]
     fn pair_anchors(&self, pair: Self::Pair) -> BoundsSpan<Self::Anchor> {
@@ -588,7 +611,7 @@ impl<S: TextSegment> PairAnchors for AnchorBst<S> {
     }
 }
 
-impl<S: TextSegment> AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     /// Use boundary-relative navigation when its displacement fits i32, otherwise query an absolute coordinate.
     fn query_from_origin<U: TextUnit>(
         &self,
@@ -1011,14 +1034,14 @@ impl<S: TextSegment> AnchorBst<S> {
         }
     }
 
-    /// Remove an anchor and defer zero-reference boundary repair to the caller's deletion batch.
-    fn release_anchor_deferred(&mut self, anchor: Anchor, released: &mut Vec<BoundaryHandle>) {
+    /// Remove an anchor and return its cut if its final reference was released.
+    fn release_anchor_deferred(&mut self, anchor: Anchor) -> Option<BoundaryHandle> {
         let boundary = self.detach_anchor_group(anchor);
         // SAFETY: Detaching checked the anchor without freeing its entry.
         unsafe { self.anchors.release_live_slot(anchor.as_usize()) };
-        if self.bst.release_boundary_deferred(boundary) {
-            released.push(boundary);
-        }
+        self.bst
+            .release_boundary_deferred(boundary)
+            .then_some(boundary)
     }
 
     /// Detach and free an anchor, immediately releasing its boundary reference.
@@ -1043,7 +1066,8 @@ impl<S: TextSegment> AnchorBst<S> {
     }
 }
 
-impl<S: TextSegment, P: QueryOrigin<S, U>, U: TextUnit> PositionQuery<P, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: QueryOrigin<S, U, MAX_WEIGHT>, U: TextUnit>
+    PositionQuery<P, U> for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U>,
 {
@@ -1083,7 +1107,8 @@ where
     }
 }
 
-impl<S: TextSegment, T: QuerySpanBounds<S, U>, U: TextUnit> SpanQuery<T, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, T: QuerySpanBounds<S, U, MAX_WEIGHT>, U: TextUnit>
+    SpanQuery<T, U> for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U>,
 {
@@ -1209,8 +1234,8 @@ where
     }
 }
 
-impl<S: TextSegment, T: TextPosition + Into<Anchor>, U: TextUnit> PositionResolution<T, U>
-    for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, T: TextPosition + Into<Anchor>, U: TextUnit>
+    PositionResolution<T, U> for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U>,
 {
@@ -1231,7 +1256,8 @@ where
     }
 }
 
-impl<S: TextSegment, U: TextUnit> PositionResolution<AbsolutePosition<U>, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> PositionResolution<AbsolutePosition<U>, U>
+    for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U>,
 {
@@ -1245,7 +1271,8 @@ where
     }
 }
 
-impl<S: LineLookup<U>, U: TextUnit> PositionResolution<LineStart, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: LineLookup<U>, U: TextUnit> PositionResolution<LineStart, U>
+    for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U> + LineSummary,
 {
@@ -1255,7 +1282,8 @@ where
     }
 }
 
-impl<S: LineLookup<U>, U: TextUnit> PositionResolution<LineEnd, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: LineLookup<U>, U: TextUnit> PositionResolution<LineEnd, U>
+    for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U> + LineSummary,
 {
@@ -1265,7 +1293,7 @@ where
     }
 }
 
-impl<S: TextSegment> AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     /// Visit a half-open range of row starts in order, including the trailing empty
     /// row when requested. Adjacent rows share descent and leaf-local scanning.
     pub fn visit_row_starts<U: TextUnit>(
@@ -1291,7 +1319,8 @@ impl<S: TextSegment> AnchorBst<S> {
     }
 }
 
-impl<S: LineLookup<U>, U: TextUnit> PositionResolution<Point<U>, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: LineLookup<U>, U: TextUnit> PositionResolution<Point<U>, U>
+    for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U> + LineSummary,
 {
@@ -1316,7 +1345,8 @@ where
     }
 }
 
-impl<S: LineLookup<U>, U: TextUnit> SpanResolution<Row, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: LineLookup<U>, U: TextUnit> SpanResolution<Row, U>
+    for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U> + LineSummary,
 {
@@ -1330,7 +1360,8 @@ where
     }
 }
 
-impl<S: LineLookup<U>, U: TextUnit> SpanResolution<Point<U>, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: LineLookup<U>, U: TextUnit> SpanResolution<Point<U>, U>
+    for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U> + LineSummary,
 {
@@ -1352,8 +1383,8 @@ where
     }
 }
 
-impl<S: TextSegment, P: TextPosition, U: TextUnit> PositionResolution<Extent<P, U>, U>
-    for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
+    PositionResolution<Extent<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
 {
@@ -1379,7 +1410,8 @@ where
     }
 }
 
-impl<S: TextSegment, P: TextPosition, U: TextUnit> SpanResolution<BoundsSpan<P>, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
+    SpanResolution<BoundsSpan<P>, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
 {
@@ -1392,7 +1424,8 @@ where
     }
 }
 
-impl<S: TextSegment, U: TextUnit> SpanResolution<Pair, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> SpanResolution<Pair, U>
+    for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U>,
 {
@@ -1405,7 +1438,8 @@ where
     }
 }
 
-impl<S: TextSegment, P: TextPosition, U: TextUnit> SpanResolution<Extent<P, U>, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
+    SpanResolution<Extent<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
 {
@@ -1430,8 +1464,8 @@ where
     }
 }
 
-impl<S: TextSegment, P: TextPosition, U: TextUnit> SpanResolution<OffsetSpan<P, U>, U>
-    for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
+    SpanResolution<OffsetSpan<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
 {
@@ -1461,7 +1495,9 @@ where
     }
 }
 
-impl<S: TextSegment> PositionOperations<Anchor> for AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> PositionOperations<Anchor>
+    for AnchorBst<S, MAX_WEIGHT>
+{
     /// Compare document coordinates; handle identities must not be used as positional ordering.
     fn compare_pos(&mut self, p1: Anchor, p2: Anchor) -> cmp::Ordering {
         if p1 == p2 {
@@ -1484,14 +1520,17 @@ impl<S: TextSegment> PositionOperations<Anchor> for AnchorBst<S> {
     }
 }
 
-impl<S: TextSegment, U: TextUnit> PositionOperations<AbsolutePosition<U>> for AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> PositionOperations<AbsolutePosition<U>>
+    for AnchorBst<S, MAX_WEIGHT>
+{
     /// Compare document coordinates; handle identities must not be used as positional ordering.
     fn compare_pos(&mut self, p1: AbsolutePosition<U>, p2: AbsolutePosition<U>) -> cmp::Ordering {
         p1.raw.cmp(&p2.raw)
     }
 }
 
-impl<S: TextSegment, P: TextPosition, U: TextUnit> PositionOperations<Extent<P, U>> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
+    PositionOperations<Extent<P, U>> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
 {
@@ -1506,7 +1545,8 @@ where
     }
 }
 
-impl<S: TextSegment, U: TextUnit> SpanOperations<BoundsSpan<Anchor>, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> SpanOperations<BoundsSpan<Anchor>, U>
+    for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U>,
 {
@@ -1554,7 +1594,8 @@ where
     }
 }
 
-impl<S: TextSegment, U: TextUnit> SpanOperations<<Self as AnchorModel>::Pair, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit>
+    SpanOperations<<Self as AnchorModel>::Pair, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: SpanOperations<BoundsSpan<Self::Anchor>, U> + PairAnchors,
 {
@@ -1598,8 +1639,8 @@ where
     }
 }
 
-impl<S: TextSegment, U: TextUnit> SpanOperations<BoundsSpan<AbsolutePosition<U>>, U>
-    for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit>
+    SpanOperations<BoundsSpan<AbsolutePosition<U>>, U> for AnchorBst<S, MAX_WEIGHT>
 {
     /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
     fn resolve_intersection(
@@ -1632,8 +1673,8 @@ impl<S: TextSegment, U: TextUnit> SpanOperations<BoundsSpan<AbsolutePosition<U>>
     }
 }
 
-impl<S: TextSegment, P: TextPosition, U: TextUnit> SpanOperations<OffsetSpan<P, U>, U>
-    for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
+    SpanOperations<OffsetSpan<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
 {
@@ -1723,7 +1764,8 @@ where
     }
 }
 
-impl<S: TextSegment, P: TextPosition, U: TextUnit> SpanOperations<Extent<P, U>, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
+    SpanOperations<Extent<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
 {
@@ -1771,7 +1813,7 @@ where
     }
 }
 
-impl<S: TextSegment> AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     /// Create or retain a cut directly from the origin when the relative offset fits in i32.
     fn create_boundary_from_origin<U: TextUnit>(
         &mut self,
@@ -1792,7 +1834,7 @@ impl<S: TextSegment> AnchorBst<S> {
     }
 }
 
-impl<S: TextSegment> CreateAnchor<Anchor> for AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> CreateAnchor<Anchor> for AnchorBst<S, MAX_WEIGHT> {
     /// Create an independently owned anchor sharing the supplied anchor's boundary.
     ///
     /// A sentinel materializes a document-edge boundary instead. Neither case requires
@@ -1813,7 +1855,8 @@ impl<S: TextSegment> CreateAnchor<Anchor> for AnchorBst<S> {
     }
 }
 
-impl<S: BytePosition<U>, U: TextUnit> CreateAnchor<AbsolutePosition<U>> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: BytePosition<U>, U: TextUnit> CreateAnchor<AbsolutePosition<U>>
+    for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U>,
 {
@@ -1827,8 +1870,8 @@ where
     }
 }
 
-impl<S: BytePosition<U>, P: QueryOrigin<S, U>, U: TextUnit> CreateAnchor<Extent<P, U>>
-    for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: BytePosition<U>, P: QueryOrigin<S, U, MAX_WEIGHT>, U: TextUnit>
+    CreateAnchor<Extent<P, U>> for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U>,
 {
@@ -1847,7 +1890,7 @@ where
 /// Create anchors from resolved positions, using typed units only where coordinates require them.
 macro_rules! resolved_anchor_creation {
     ($position:ty, $unit:ty $(, $generic:ident : $bound:path)*) => {
-        impl<S: BytePosition<$unit>, $($generic: $bound),*> CreateAnchor<$position> for AnchorBst<S>
+        impl<const MAX_WEIGHT: u32, S: BytePosition<$unit>, $($generic: $bound),*> CreateAnchor<$position> for AnchorBst<S, MAX_WEIGHT>
         where
             Self: PositionResolution<$position, $unit> + AnchorModel<Anchor = Anchor>,
             S::Summary: SizeIn<$unit>,
@@ -1865,19 +1908,22 @@ resolved_anchor_creation!(LineStart, ByteUnit);
 resolved_anchor_creation!(LineEnd, ByteUnit);
 resolved_anchor_creation!(Point<U>, U, U: TextUnit);
 
-impl<S: TextSegment, P: TextPosition> BatchCreateAnchors<PositionArrayBatch<P>> for AnchorBst<S> where
-    Self: CreateAnchor<P>
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition>
+    BatchCreateAnchors<PositionArrayBatch<P>> for AnchorBst<S, MAX_WEIGHT>
+where
+    Self: CreateAnchor<P>,
 {
 }
 
-impl<S: TextSegment, P: TextPosition, U: TextUnit> BatchCreateAnchors<ExtentBatch<P, U>>
-    for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
+    BatchCreateAnchors<ExtentBatch<P, U>> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: CreateAnchor<Extent<P, U>>,
 {
 }
 
-impl<S: TextSegment, P: TextPosition> CreatePair<BoundsSpan<P>> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition> CreatePair<BoundsSpan<P>>
+    for AnchorBst<S, MAX_WEIGHT>
 where
     Self: CreateAnchor<P> + AnchorModel<Anchor = Anchor, Pair = Pair>,
 {
@@ -1900,7 +1946,7 @@ where
 /// Resolve a span once, then create its two owned endpoint anchors.
 macro_rules! resolved_pair_creation {
     ($span:ty, $unit:ty $(, $generic:ident : $bound:path)*) => {
-        impl<S: BytePosition<$unit>, $($generic: $bound),*> CreatePair<$span> for AnchorBst<S>
+        impl<const MAX_WEIGHT: u32, S: BytePosition<$unit>, $($generic: $bound),*> CreatePair<$span> for AnchorBst<S, MAX_WEIGHT>
         where
             Self: SpanResolution<$span, $unit> + AnchorModel<Anchor = Anchor, Pair = Pair>,
             S::Summary: SizeIn<$unit>,
@@ -1923,7 +1969,7 @@ resolved_pair_creation!(Extent<P, U>, U, P: TextPosition, U: TextUnit);
 resolved_pair_creation!(Point<U>, U, U: TextUnit);
 resolved_pair_creation!(Row, ByteUnit);
 
-impl<S: TextSegment> CreatePair<Pair> for AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> CreatePair<Pair> for AnchorBst<S, MAX_WEIGHT> {
     /// Create an independent pair sharing the original pair's boundary locations.
     ///
     /// The new pair owns new anchors with the supplied affinity; no unit-specific
@@ -1933,15 +1979,17 @@ impl<S: TextSegment> CreatePair<Pair> for AnchorBst<S> {
     }
 }
 
-impl<S: TextSegment, B: TextSpanBatch> BatchCreatePairs<B> for AnchorBst<S> where
-    Self: CreatePair<B::Member>
+impl<const MAX_WEIGHT: u32, S: TextSegment, B: TextSpanBatch> BatchCreatePairs<B>
+    for AnchorBst<S, MAX_WEIGHT>
+where
+    Self: CreatePair<B::Member>,
 {
 }
 
 // Resolve model inputs before editing; the core operations below use absolute
 // coordinates. Model-specific APIs supply replacement and empty segments.
 // Anchor ownership, affinity, and batch snapshot handling live only here.
-impl<S: TextSegment> AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     /// Resolve the complete span before any mutation and replace its normalized bounds with one segment.
     pub(crate) fn replace_span_with_segment<T: TextSpan, U: TextUnit>(
         &mut self,
@@ -2085,7 +2133,8 @@ impl<S: TextSegment> AnchorBst<S> {
         let (node, boundary) = match site {
             InsertionSite::Cut(node, boundary) => (node, boundary),
             InsertionSite::Leaf(node, local) => {
-                return self.bst.try_insert_at_leaf::<U>(node, local, inserted);
+                self.bst.try_insert_at_leaf::<U>(node, local, inserted)?;
+                return self.bst.normalize_storage();
             }
         };
         // The cut found by the descent owns a reverse group in a completed tree.
@@ -2131,7 +2180,7 @@ impl<S: TextSegment> AnchorBst<S> {
             }
             self.bst.release_boundary(after_boundary);
         }
-        Ok(())
+        self.bst.normalize_storage()
     }
 
     pub(crate) fn try_replace_segment_range<U: TextUnit>(
@@ -2174,7 +2223,7 @@ impl<S: TextSegment> AnchorBst<S> {
         if let Some(edit) = edit {
             self.bst
                 .replace_leaf_bytes(edit, (inserted_size != 0).then_some(replacement));
-            return Ok(());
+            return self.bst.normalize_storage();
         }
         self.try_delete_segment_range::<U>(start, end, empty)?;
         self.try_insert_segment_at::<U>(start, replacement)
@@ -2265,6 +2314,9 @@ impl<S: TextSegment> AnchorBst<S> {
                 .unwrap_or_else(|error| panic!("{error}"));
             self.bst
                 .replace_leaf_bytes(edit, (inserted_size != 0).then_some(replacement));
+            self.bst
+                .normalize_storage()
+                .unwrap_or_else(|error| panic!("{error}"));
             return;
         }
         self.delete_segment_range::<U>(start, end, empty);
@@ -2406,21 +2458,23 @@ impl<S: TextSegment> AnchorBst<S> {
             DeletionSite::Leaf(_) => (None, None),
             DeletionSite::Cuts(left, right) => (left, right),
         };
-        let mut direct = Vec::new();
+        let mut interior = Vec::new();
+        let mut edges = SmallVec::<Anchor, 4>::new();
         let mut pairs = HashSet::new();
-        let mut select = |anchor, owner| match owner {
-            AnchorUser::Direct => direct.push(anchor),
+        let mut select = |anchor, owner, edge| match owner {
+            AnchorUser::Direct if edge => edges.push(anchor),
+            AnchorUser::Direct => interior.push(anchor),
             AnchorUser::Pair(pair) => {
                 pairs.insert(pair);
             }
         };
         self.bst
-            .visit_boundaries_in_span::<U>(start, end, |boundary| {
+            .visit_cut_positions::<U>(start, end, |boundary, position| {
                 for &anchor in self.coincident_anchors.get_strict(boundary.as_usize()) {
                     // SAFETY: The cut's reverse group contains only live anchors.
                     let entry = unsafe { self.anchors.live_slot(anchor.as_usize()) };
                     if Some(boundary) != left || entry.affinity == AnchorAffinity::After {
-                        select(anchor, entry.user);
+                        select(anchor, entry.user, position == start);
                     }
                 }
             });
@@ -2429,14 +2483,14 @@ impl<S: TextSegment> AnchorBst<S> {
                 // SAFETY: The cut's reverse group contains only live anchors.
                 let entry = unsafe { self.anchors.live_slot(anchor.as_usize()) };
                 if entry.affinity == AnchorAffinity::Before {
-                    select(anchor, entry.user);
+                    select(anchor, entry.user, true);
                 }
             }
         }
 
         if let (Some(left), Some(right)) = (left, right) {
             if self.bst.boundary_ref_count(left) + self.bst.boundary_ref_count(right)
-                > usize::from(u8::MAX)
+                > usize::from(crate::bst::MAX_BOUNDARY_REFS)
             {
                 let survivors = [
                     (left, AnchorAffinity::Before),
@@ -2458,7 +2512,7 @@ impl<S: TextSegment> AnchorBst<S> {
                         .count()
                 })
                 .sum::<usize>();
-                if survivors > usize::from(u8::MAX) {
+                if survivors > usize::from(crate::bst::MAX_BOUNDARY_REFS) {
                     return Err(EditError::ReferenceOverflow);
                 }
             }
@@ -2467,11 +2521,15 @@ impl<S: TextSegment> AnchorBst<S> {
         let mut released = Vec::new();
         for pair in pairs {
             let entry = self.take_pair_entry(pair);
-            self.release_anchor_deferred(entry.start, &mut released);
-            self.release_anchor_deferred(entry.end, &mut released);
+            released.extend(self.release_anchor_deferred(entry.start));
+            released.extend(self.release_anchor_deferred(entry.end));
         }
-        for anchor in direct {
-            self.release_anchor_deferred(anchor, &mut released);
+        for anchor in edges {
+            released.extend(self.release_anchor_deferred(anchor));
+        }
+        // The range reduction visits every strictly interior cut.
+        for anchor in interior {
+            let _ = self.release_anchor_deferred(anchor);
         }
 
         let left = left.filter(|boundary| {
@@ -2504,15 +2562,16 @@ impl<S: TextSegment> AnchorBst<S> {
 /// Adapt line and point positions to absolute query origins through existing resolution.
 macro_rules! resolved_query_origin {
     ($position:ty) => {
-        impl<S: TextSegment, U: TextUnit> QueryOrigin<S, U> for $position
+        impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> QueryOrigin<S, U, MAX_WEIGHT>
+            for $position
         where
-            AnchorBst<S>: PositionResolution<$position, U>,
+            AnchorBst<S, MAX_WEIGHT>: PositionResolution<$position, U>,
         {
             /// Return an optional retained-boundary origin and a signed displacement in U.
             ///
             /// A missing origin denotes an absolute coordinate. Extents retain their base
             /// origin and add their displacement instead of restarting navigation.
-            fn query_origin(self, model: &AnchorBst<S>) -> (Option<BoundaryHandle>, i64)
+            fn query_origin(self, model: &AnchorBst<S, MAX_WEIGHT>) -> (Option<BoundaryHandle>, i64)
             where
                 S::Summary: SizeIn<U>,
             {
@@ -2529,12 +2588,13 @@ resolved_query_origin!(Point<U>);
 /// Adapt row and point spans to endpoint query coordinates through existing resolution.
 macro_rules! resolved_query_span {
     ($span:ty) => {
-        impl<S: TextSegment, U: TextUnit> QuerySpanBounds<S, U> for $span
+        impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> QuerySpanBounds<S, U, MAX_WEIGHT>
+            for $span
         where
-            AnchorBst<S>: SpanResolution<$span, U>,
+            AnchorBst<S, MAX_WEIGHT>: SpanResolution<$span, U>,
         {
             /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
-            fn query_bounds(self, model: &AnchorBst<S>) -> (u32, u32)
+            fn query_bounds(self, model: &AnchorBst<S, MAX_WEIGHT>) -> (u32, u32)
             where
                 S::Summary: SizeIn<U>,
             {
@@ -2548,21 +2608,27 @@ macro_rules! resolved_query_span {
 resolved_query_span!(Row);
 resolved_query_span!(Point<U>);
 
-impl<S: TextSegment> PositionOperations<LineStart> for AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> PositionOperations<LineStart>
+    for AnchorBst<S, MAX_WEIGHT>
+{
     /// Compare document coordinates; handle identities must not be used as positional ordering.
     fn compare_pos(&mut self, first: LineStart, second: LineStart) -> cmp::Ordering {
         first.row().cmp(&second.row())
     }
 }
 
-impl<S: TextSegment> PositionOperations<LineEnd> for AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> PositionOperations<LineEnd>
+    for AnchorBst<S, MAX_WEIGHT>
+{
     /// Compare document coordinates; handle identities must not be used as positional ordering.
     fn compare_pos(&mut self, first: LineEnd, second: LineEnd) -> cmp::Ordering {
         first.row().cmp(&second.row())
     }
 }
 
-impl<S: TextSegment, U: TextUnit> PositionOperations<Point<U>> for AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> PositionOperations<Point<U>>
+    for AnchorBst<S, MAX_WEIGHT>
+{
     /// Compare document coordinates; handle identities must not be used as positional ordering.
     fn compare_pos(&mut self, first: Point<U>, second: Point<U>) -> cmp::Ordering {
         first
@@ -2578,8 +2644,8 @@ impl<S: TextSegment, U: TextUnit> PositionOperations<Point<U>> for AnchorBst<S> 
 /// Resolve non-anchor bounds and reuse the numeric interval-operation semantics.
 macro_rules! resolved_span_operations {
     ($span:ty $(, $generic:ident : $bound:path)*) => {
-        impl<S: TextSegment, U: TextUnit, $($generic: $bound),*> SpanOperations<$span, U>
-            for AnchorBst<S>
+        impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit, $($generic: $bound),*> SpanOperations<$span, U>
+            for AnchorBst<S, MAX_WEIGHT>
         where
             Self: SpanResolution<$span, U>,
         {
@@ -2629,7 +2695,7 @@ impl BoundsOperation {
     }
 }
 
-impl<S: TextSegment> AnchorBst<S> {
+impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     fn absolute_bounds_operation<P: TextPosition, U: TextUnit>(
         &self,
         first: BoundsSpan<P>,
@@ -2713,7 +2779,8 @@ impl<S: TextSegment> AnchorBst<S> {
     }
 }
 
-impl<S: TextSegment, U: TextUnit> SpanOperations<BoundsSpan<Point<U>>, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> SpanOperations<BoundsSpan<Point<U>>, U>
+    for AnchorBst<S, MAX_WEIGHT>
 where
     Self: SpanResolution<BoundsSpan<Point<U>>, U>,
 {
@@ -2734,8 +2801,8 @@ where
     }
 }
 
-impl<S: TextSegment, P: TextPosition, U: TextUnit> SpanOperations<BoundsSpan<Extent<P, U>>, U>
-    for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
+    SpanOperations<BoundsSpan<Extent<P, U>>, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: SpanResolution<BoundsSpan<Extent<P, U>>, U>,
 {
@@ -2756,7 +2823,8 @@ where
     }
 }
 
-impl<S: TextSegment, U: TextUnit> SpanOperations<Point<U>, U> for AnchorBst<S>
+impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> SpanOperations<Point<U>, U>
+    for AnchorBst<S, MAX_WEIGHT>
 where
     Self: SpanResolution<Point<U>, U>,
 {
