@@ -1,36 +1,31 @@
-use unyk::collections::SlabArray;
-
-/// One-based Fenwick tree. The logical length excludes any unused slab slots.
+/// Fixed-size Fenwick tree with one-based indices. Cell zero is unused.
 pub(super) struct Fenwick {
-    cells: SlabArray<u32>,
-    len: usize,
+    cells: Box<[u32]>,
 }
 
 impl Fenwick {
-    pub(super) fn new(len: usize, mut weight: impl FnMut(usize) -> u32) -> Self {
-        let mut cells = SlabArray::with_first(0);
-        while cells.len() < len {
-            cells.grow_with_default();
-        }
-        for i in 1..=len {
-            *cells.get_mut_strict(i) = weight(i);
-        }
+    pub(super) fn new(len: usize, weight: impl FnMut(usize) -> u32) -> Self {
+        let mut cells = Vec::with_capacity(len + 1);
+        cells.push(0);
+        cells.extend((1..=len).map(weight));
         for i in 1..=len {
             let parent = i + lowbit(i);
             if parent <= len {
-                *cells.get_mut_strict(parent) += *cells.get_strict(i);
+                cells[parent] += cells[i];
             }
         }
-        Self { cells, len }
+        Self {
+            cells: cells.into_boxed_slice(),
+        }
     }
 
     /// Total weight of chunks 1 through i.
     #[inline]
     pub(super) fn prefix(&self, mut i: usize) -> u32 {
-        debug_assert!(i <= self.len);
+        debug_assert!(i < self.cells.len());
         let mut sum = 0;
         while i != 0 {
-            // SAFETY: Each step starts at a nonzero index and clears a bit.
+            // SAFETY: The input index is in bounds and each step decreases it.
             sum += unsafe { *self.cells.get_unchecked(i) };
             i -= lowbit(i);
         }
@@ -41,10 +36,9 @@ impl Fenwick {
         if old == new {
             return;
         }
-        debug_assert!((1..=self.len).contains(&i));
-        while i <= self.len {
-            // SAFETY: i starts in the logical tree and each step increases it.
-            let cell = unsafe { self.cells.get_mut_unchecked(i) };
+        debug_assert!((1..self.cells.len()).contains(&i));
+        while i < self.cells.len() {
+            let cell = &mut self.cells[i];
             *cell = *cell - old + new;
             i += lowbit(i);
         }
@@ -56,12 +50,12 @@ impl Fenwick {
     pub(super) fn locate(&self, at: u32, strict: bool) -> (usize, u32) {
         let mut i = 0;
         let mut base = 0;
-        let mut bit = 1 << self.len.ilog2();
+        let len = self.cells.len() - 1;
+        let mut bit = 1 << len.ilog2();
         while bit != 0 {
             let next = i + bit;
-            if next <= self.len {
-                // SAFETY: bit is nonzero, and next is bounded by the logical length.
-                let end = base + unsafe { *self.cells.get_unchecked(next) };
+            if next < self.cells.len() {
+                let end = base + self.cells[next];
                 if end < at || (strict && end == at) {
                     i = next;
                     base = end;
@@ -69,7 +63,7 @@ impl Fenwick {
             }
             bit >>= 1;
         }
-        if i == self.len {
+        if i == len {
             (i, self.prefix(i - 1))
         } else {
             (i + 1, base)

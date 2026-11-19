@@ -228,12 +228,12 @@ impl TextUnit for CharUnit {
 
     #[inline]
     fn try_byte_position_in(s: &str, pos: u32) -> Option<u32> {
-        let mut chars = s.char_indices();
-        match chars.nth(pos as usize) {
-            Some((byte, _)) => u32::try_from(byte).ok(),
-            None if pos as usize == s.chars().count() => u32::try_from(s.len()).ok(),
-            None => None,
+        if pos == 0 {
+            return Some(0);
         }
+        let mut chars = s.char_indices();
+        chars.nth((pos - 1) as usize)?;
+        u32::try_from(s.len() - chars.as_str().len()).ok()
     }
 
     /// Read one unit at a byte position.

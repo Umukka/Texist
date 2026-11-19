@@ -1,6 +1,6 @@
 # Boundary Subdivision Tree
 
-*Design and implementation specification for Texist 0.2.0*
+*Design and implementation specification for Texist 0.3.0*
 
 ## Abstract
 
@@ -162,10 +162,9 @@ the boundary node's right child. For index i, the contributor is
 `(i >> i.trailing_zeros()) - 1`. A zero result denotes an empty prefix.
 Otherwise the contributor is the left sibling of the closest node on the
 path reached by taking a right branch. Its entire subtree immediately precedes
-the target. Follow contributors back to the empty prefix and compose their
-local summaries in text order. For a scalar coordinate, the sizes alone can
-be added in either order. For example, index 7 resolves through contributors
-6 and 2, composing 2 before 6.
+the target. Follow contributors back to the empty prefix and add their sizes
+in the requested coordinate unit. For example, index 7 resolves through
+contributors 6 and 2.
 
 A handle is valid only in its originating tree and only while its reference
 is live. Copying the Rust value does not retain it. The pool can reuse a
@@ -223,7 +222,7 @@ and whole-document containment use the pair pool's built-in iterator.
 Enclosing queries can find pairs whose endpoints both lie outside the
 window, so those queries still scan the live pair entries.
 
-### 5.1 Relative navigation and sessions
+### 5.1 Relative navigation and boundary cursors
 
 Relative operations take a live cut and a signed displacement in U. The
 public path checks the target coordinate. A zero displacement uses the focus
@@ -247,19 +246,11 @@ offset of zero at a leaf does not identify an interior split in this relative
 search. The open-interval test lets the search distinguish that case from a
 target genuinely inside the leaf.
 
-A `BstSession` or `BstSessionMut` caches the focus index rather than looking it
-up for every operation. Requesting the full prefix summary computes it once per
-session, with mutation clearing that cache. The mutable session exposes
-operations that preserve
-the focused slot, such as insertion beside the focus and relative subdivision.
-It remains focused on the original boundary when a different cut is created.
-Releasing the focus consumes the session because the final release can remove
-or relocate nodes. Creating a session does not acquire a boundary reference.
-
-A moving boundary cursor keeps the cuts bracketing the last query. It walks
-neighboring cuts when the target leaves that interval and returns the nearest
-position, using document edges as fallbacks. Each step derives the next
-coordinate from the current coordinate and the intervening leaf's local size.
+`Bst::boundary_cursor` starts at a live cut and keeps the cuts bracketing the
+last query. It walks neighboring cuts when the target leaves that interval and
+returns the nearest position, using document edges as fallbacks. Each step
+derives the next coordinate from the current coordinate and the intervening
+leaf's local size.
 An immutable tree borrow keeps the cursor's cached positions valid.
 
 Callers can also resolve anchor endpoints into a caller-owned buffer for a
@@ -522,7 +513,7 @@ summary clone and composition, and callbacks when they are material.
 | Compare two live cuts | A fixed number of pool lookups and topology key operations. |
 | Absolute descent or line-break selection | O(h + 1) node visits, plus leaf-specific work where applicable. |
 | Neighbor query | A search plus neighbor walks. Runs of coincident cuts can add work beyond the initial descent. |
-| Relative search | O(V) for the search itself. A session saves the focus lookup. Numeric distance alone does not bound the number of visited nodes. |
+| Relative search | One focus lookup and O(V) for the search. Numeric distance alone does not bound the number of visited nodes. |
 | Single subdivision | A search, at most one split, up to O(h + 1) height work, and any storage growth G. |
 | Sorted subdivision | Shared traversal through existing cuts, one new internal node per distinct new cut, one output per request, and growth G. |
 | Final release | Fringe walks and ancestor repair, one segment merge, and relocation and cleanup work. |
@@ -562,7 +553,7 @@ them. Builds with `panic = "abort"` can use the internal unchecked paths.
 ## 10. Validation and empirical scope
 
 The BST tests in [`src/bst/mod.rs`](../src/bst/mod.rs) include a recursive
-invariant checker for heights, subtree and prefix summaries, boundary
+invariant checker for heights, subtree summaries, prefix sizes, boundary
 locations, and in-order cut coordinates. The integration tests under
 [`tests/`](../tests/) exercise the model and rope behavior, including
 ownership and segment lifetime. These checks exercise implementation
@@ -580,4 +571,4 @@ The dense navigation results show how the BST's edit cost compares with
 models that update stored offsets, while the uncached measurements expose the
 cost of reading BST contributor summaries. The anchor-density sweep keeps
 the document and navigation schedule fixed as the number of retained anchors
-changes. [Local results](../README.md#benchmarks)
+changes. [Benchmark results](https://codeberg.org/umukka/Texist/src/branch/main/README.md#benchmarks)

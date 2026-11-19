@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.0
+
+- Removed the public `BstSession` and `BstSessionMut` types and their constructors.
+  Pass the boundary handle to `Bst` methods for resolution, relative queries,
+  subdivision, insertion, and reference management.
+- Added `Bst::boundary_cursor(boundary)` for repeated nearby queries.
+  `AnchorBst::boundary_cursor(anchor)` delegates to it.
+- Renamed the public rope type aliases `RopeBST1D` and `RopeBST2D` to
+  `RopeBst1D` and `RopeBst2D`.
+- Reused the located leaf and byte range in checked rope replacements. BST
+  rope and structural anchor edits reuse node locations during mixed-affinity
+  insertion and leaf-local runs in mixed replacement batches.
+- Reused the loaded left child during BST descent and read sibling nodes from
+  one slab when refreshing summaries or heights.
+- Stored the fixed-size chunked anchor Fenwick index in a contiguous
+  `Box<[u32]>` with one-based indexing.
+- Stored singleton anchor groups inline in the rope and structural BST models.
+- Computed 2D rope leaf summaries in one pass over UTF-8 text, including line
+  breaks and trailing-row lengths.
+- Propagated additive summary deltas through the 1D structural BST for
+  leaf-local edits and batches. Its delta type is now `i64` to cover the full
+  `u32` document range, and `mutate_with_delta` reports the applied change
+  after saturation. `Bst::with_delta_root` and `AnchorBst::with_delta_root`
+  use the existing `DeltaSegment` and `DeltaSummary` bounds.
+- Applied same-leaf rope batches into one pre-sized string and computed the
+  final length directly for same-leaf 1D structural batches.
+- Resolved scalar positions at the end of a rope leaf in one traversal.
+
 ## 0.2.0
 
 - Replaced per-node absolute prefixes with local subtree summaries. Leaf edits
@@ -36,7 +64,7 @@
   frame-to-edit ratios, and anchor density sweeps. The anchor target measures
   anchor maintenance and queries without text storage or line indexing and
   includes chunked APL. Published results include replay, setup, and uncached
-  feature resolution measurements. [Benchmark results](README.md#benchmarks)
+  feature resolution measurements. [Benchmark results](https://codeberg.org/umukka/Texist/src/branch/main/README.md#benchmarks)
 
 ## 0.1.0
 

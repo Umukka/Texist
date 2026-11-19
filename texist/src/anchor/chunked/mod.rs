@@ -99,7 +99,8 @@ pub trait ChunkModel: Sized {
 
 /// Document-wide anchor model with one independent `M` per initial chunk.
 ///
-/// Chunks retain their identities and can grow, shrink, or become empty.
+/// The chunk count is fixed at construction. Each chunk retains its identity
+/// and can grow, shrink, or become empty.
 /// A Fenwick tree tracks their sizes. Edits visit only intersecting chunks,
 /// while anchor resolution reads the owning child and its prefix offset.
 /// At a seam, Before anchors are stored on the left and After anchors on

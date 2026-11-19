@@ -609,7 +609,7 @@ mod tests {
             },
             unit::{ByteUnit, CharUnit, Utf16Unit},
         },
-        rope::RopeBST2D,
+        rope::RopeBst2D,
     };
 
     /// Sorted batches exercise the packed-coordinate view and transparent output-buffer adapter together.
@@ -652,7 +652,7 @@ mod tests {
         macro_rules! exercise {
             ($unit:ty, $values:expr) => {{
                 let values = $values;
-                let mut model = RopeBST2D::from_text("aé🙂\nx");
+                let mut model = RopeBst2D::from_text("aé🙂\nx");
                 let batch = SortedAbsolutePositionBatch::<$unit>::from_sorted(
                     values.map(AbsolutePosition::new).into(),
                 );

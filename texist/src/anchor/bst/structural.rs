@@ -12,7 +12,7 @@ use super::AnchorBst;
 use crate::{
     bst::{
         BytePosition, DeltaSegment, DeltaSummary, LineLookup, LineSummary, SizeIn, TextSegment,
-        TextSummary,
+        TextSummary, replacement_byte_len,
     },
     model::{
         TextOffset, TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
@@ -339,16 +339,20 @@ impl TextSummary for StructuralSegmentSummary1D {
 
 impl DeltaSummary for StructuralSegmentSummary1D {
     /// An additive summary change that can be accumulated before application.
-    type Delta = i32;
+    type Delta = i64;
 
     /// Return this summary's additive difference from other.
+    #[inline]
     fn delta(&self, other: &Self) -> Self::Delta {
-        self.size as i32 - other.size as i32
+        i64::from(self.size) - i64::from(other.size)
     }
 
     /// Apply an additive summary change; the 1D structural implementation saturates its byte length.
+    #[inline]
     fn apply_delta(&mut self, delta: &Self::Delta) -> () {
-        self.size = self.size.saturating_add_signed(*delta);
+        self.size = i64::from(self.size)
+            .saturating_add(*delta)
+            .clamp(0, i64::from(u32::MAX)) as u32;
     }
 }
 
@@ -369,7 +373,7 @@ impl TextSegment for StructuralSegment1D {
     /// Apply the segment-specific mutation and keep its summary consistent with its new content.
     #[inline]
     fn mutate(&mut self, mutation: Self::Mutation) -> () {
-        self.summary.size = self.summary.size.saturating_add_signed(mutation);
+        self.mutate_with_delta(mutation);
     }
 
     /// Consume a segment and split it at a valid byte boundary, preserving order and allowing empty halves.
@@ -394,10 +398,24 @@ impl TextSegment for StructuralSegment1D {
             "mutation is out of bounds"
         );
         let inserted = replacement.map_or(0, |segment| segment.summary.size);
-        self.summary.size = (size - (range.end - range.start))
+        let new_size = (size - (range.end - range.start))
             .checked_add(inserted)
             .expect("text size overflow");
+        if let Ok(mutation) = i32::try_from(i64::from(new_size) - i64::from(size)) {
+            self.mutate_with_delta(mutation);
+        } else {
+            self.summary.size = new_size;
+        }
         self
+    }
+
+    fn replace_byte_ranges(
+        self,
+        ranges: impl DoubleEndedIterator<Item = Range<u32>> + ExactSizeIterator + Clone,
+        replacement: Option<&Self>,
+    ) -> Self {
+        let inserted = replacement.map_or(0, |segment| segment.summary.size);
+        Self::new(replacement_byte_len(self.summary.size, ranges, inserted))
     }
 
     fn split_at_sorted_bytes(self, bytes: &[u32]) -> Vec<Self> {
@@ -433,8 +451,9 @@ impl DeltaSegment for StructuralSegment1D {
         &mut self,
         mutation: Self::Mutation,
     ) -> <Self::Summary as DeltaSummary>::Delta {
-        self.summary.size = self.summary.size.saturating_add_signed(mutation);
-        mutation
+        let previous = self.summary.size;
+        self.summary.size = previous.saturating_add_signed(mutation);
+        i64::from(self.summary.size) - i64::from(previous)
     }
 }
 
@@ -550,7 +569,7 @@ impl StructuralAnchorBst1D {
     /// Construct an empty-anchor model containing the supplied structural byte length.
     #[inline]
     pub fn with_size(size: u32) -> Self {
-        Self::with_root(StructuralSegment1D::new(size))
+        Self::with_delta_root(StructuralSegment1D::new(size))
     }
 
     /// Return canonical byte length.

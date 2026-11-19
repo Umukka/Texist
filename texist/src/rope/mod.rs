@@ -3,6 +3,6 @@
 pub mod bst;
 
 pub use bst::{
-    RopeBST1D, RopeBST2D, RopeSegment1D, RopeSegment2D, RopeSegmentSummary1D, RopeSegmentSummary2D,
+    RopeBst1D, RopeBst2D, RopeSegment1D, RopeSegment2D, RopeSegmentSummary1D, RopeSegmentSummary2D,
     TextMetadata,
 };

@@ -1,7 +1,7 @@
 # Texist benchmarks
 
 The `editor-session-rope` target replays deterministic editing sessions
-over mutable Unicode source files. Texist uses `RopeBST2D` and editor-core
+over mutable Unicode source files. Texist uses `RopeBst2D` and editor-core
 0.4.1 uses its rope-backed `LineIndex` and `TextAnchor` values. The two
 adapters produce the same text, selections, fold ranges, diagnostics and
 viewport positions. The workload measures positional state and viewport
@@ -130,16 +130,6 @@ cache bypassed.
 
 ## Reading the results
 
-The anchor run used for the release summary also measured an experimental
-flat APL lane. The published table reports the three backends in the current
-anchor target. Compare lanes within the same suite because the rope suite
-also maintains text and line indexing. Criterion's percentage changes compare
-a lane with its previous baseline. Compare the reported replay times to
-compare backends.
-
-Chunked APL had the lowest anchor-only replay point estimate in 10 of the 14
-configurations, including all five frame-to-edit ratios. The two lowest-density
-navigation cases had overlapping intervals for their fastest two lanes. The
-rope BST had the lower replay point estimate in 13 of the 14 configurations.
-The release summary also reports the costs of setup and uncached reads.
-[Local results](README.md#benchmarks)
+Compare replay times within each suite. The rope suite also maintains text
+and line indexing. Criterion's percentage changes compare each backend with
+its own previous baseline. [Benchmark results](https://codeberg.org/umukka/Texist/src/branch/main/README.md#benchmarks)

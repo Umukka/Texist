@@ -17,7 +17,7 @@ use texist::{
         },
         unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
     },
-    rope::{RopeBST1D, RopeBST2D, RopeSegment1D, RopeSegment2D, TextMetadata},
+    rope::{RopeBst1D, RopeBst2D, RopeSegment1D, RopeSegment2D, TextMetadata},
 };
 
 /// Construct a byte position at a known String boundary.
@@ -39,7 +39,7 @@ fn boundaries(text: &str) -> Vec<usize> {
 }
 
 /// Read all text through unitless sentinel bounds rather than rebuilding it from test metadata.
-fn text(rope: &RopeBST2D) -> String {
+fn text(rope: &RopeBst2D) -> String {
     rope.read_span(BoundsSpan::new(
         Anchor::START_SENTINEL,
         Anchor::END_SENTINEL,
@@ -47,7 +47,7 @@ fn text(rope: &RopeBST2D) -> String {
 }
 
 /// Validate full reads, every row, and three independently counted size/line coordinate systems.
-fn assert_text(rope: &RopeBST2D, expected: &str) {
+fn assert_text(rope: &RopeBst2D, expected: &str) {
     assert_eq!(text(rope), expected);
     assert_eq!(rope.size_in::<ByteUnit>(), expected.len() as u32);
     assert_eq!(rope.size_in::<CharUnit>(), expected.chars().count() as u32);
@@ -83,6 +83,16 @@ fn assert_text(rope: &RopeBST2D, expected: &str) {
 #[test]
 fn rope_segments_split_merge_mutate_and_convert_units() {
     let original = "aé🙂\n界\r\nx\n";
+    for text in ["", "\n", "aé界🙂\r", "aé🙂\n界\r\n🙂é", original] {
+        let summary = RopeSegment2D::from(text).summary();
+        assert_eq!(summary.size, TextMetadata::from_text(text));
+        assert_eq!(
+            summary.row,
+            text.bytes().filter(|&b| b == b'\n').count() as u32
+        );
+        let trailing = text.rsplit_once('\n').map_or(text, |(_, tail)| tail);
+        assert_eq!(summary.trailing, TextMetadata::from_text(trailing));
+    }
     for at in boundaries(original) {
         let (left, right) = RopeSegment2D::from(original).split(at as u32);
         assert_eq!(left.as_str(), &original[..at]);
@@ -153,7 +163,7 @@ fn structural_segments_match_string_line_metadata() {
 #[test]
 fn reads_cross_leaf_boundaries_and_handle_all_native_units() {
     let original = "aé🙂\n界x\n";
-    let mut rope = RopeBST2D::from_text(original);
+    let mut rope = RopeBst2D::from_text(original);
     let mut anchors = Vec::new();
     for at in boundaries(original) {
         anchors.push(rope.create_anchor(pos(at), AnchorAffinity::Before));
@@ -204,7 +214,7 @@ fn reads_cross_leaf_boundaries_and_handle_all_native_units() {
 /// String reads require scalar boundaries, while native UTF-16 unit reads accept low surrogates.
 #[test]
 fn invalid_string_boundaries_and_eof_unit_reads_are_rejected() {
-    let rope = RopeBST2D::from_text("é🙂");
+    let rope = RopeBst2D::from_text("é🙂");
     assert!(catch_unwind(AssertUnwindSafe(|| rope.read_span(span(1, 2)))).is_err());
     let invalid = BoundsSpan::new(
         AbsolutePosition::<Utf16Unit>::new(1),
@@ -266,8 +276,8 @@ fn rope_edit_adapters_use_snapshot_coordinates_and_native_units() {
             );
         }};
     }
-    exercise!(RopeBST1D);
-    exercise!(RopeBST2D);
+    exercise!(RopeBst1D);
+    exercise!(RopeBst2D);
 }
 
 /// A batch spanning several leaves updates line summaries and retained cuts once
@@ -276,7 +286,7 @@ fn rope_edit_adapters_use_snapshot_coordinates_and_native_units() {
 fn batch_edits_inside_leaves_match_snapshot_string_replacements() {
     let original = "abé🙂cd\nwxyz\nαβγδ\nqrs";
     let bytes = boundaries(original);
-    let mut rope = RopeBST2D::from_text(original);
+    let mut rope = RopeBst2D::from_text(original);
     let marks: Vec<_> = [7, 12, 17]
         .into_iter()
         .map(|at| rope.create_anchor(pos(bytes[at]), AnchorAffinity::After))
@@ -323,7 +333,7 @@ fn batch_edits_inside_leaves_match_snapshot_string_replacements() {
 
 #[test]
 fn batch_plans_unicode_boundaries_before_mutation() {
-    let mut rope = RopeBST2D::from_text("a🙂bcd");
+    let mut rope = RopeBst2D::from_text("a🙂bcd");
     // Position 2 falls between the two UTF-16 code units of the emoji.
     let at = AbsolutePosition::<Utf16Unit>::new;
     let spans =
@@ -384,7 +394,7 @@ fn deterministic_edit_sequences_match_string_and_anchor_reference_models() {
     for seed in [1, 17, 0x1234_5678, 0xdead_beef] {
         let mut rng = Generator(seed);
         let mut expected = "aé\n🙂z\n".to_owned();
-        let mut rope = RopeBST2D::from_text(expected.clone());
+        let mut rope = RopeBst2D::from_text(expected.clone());
         let mut anchors: Vec<ExpectedAnchor> = Vec::new();
         for step in 0..400 {
             let points = boundaries(&expected);
@@ -522,7 +532,7 @@ fn deterministic_edit_sequences_match_string_and_anchor_reference_models() {
 /// New 2D representations work as query, comparison, creation, and span-operation inputs.
 #[test]
 fn line_point_and_nested_extent_coverage() {
-    let mut rope = RopeBST2D::from_text("ab\n界🙂x\nz");
+    let mut rope = RopeBst2D::from_text("ab\n界🙂x\nz");
     let row = Row::new(1);
     let anchor = rope.create_anchor(Point::<CharUnit>::new(row, 1), AnchorAffinity::After);
     let relative = Extent {
@@ -567,7 +577,7 @@ fn line_point_and_nested_extent_coverage() {
         2
     );
     let row_query =
-        <RopeBST2D as SpanQuery<Row, CharUnit>>::query_span_contains_anchors(&mut rope, row);
+        <RopeBst2D as SpanQuery<Row, CharUnit>>::query_span_contains_anchors(&mut rope, row);
     assert!(row_query.0.contains(&anchor));
     let resolved: BoundsSpan<AbsolutePosition<CharUnit>> =
         rope.resolve_span(BoundsSpan::new(relative.clone(), relative));
@@ -576,7 +586,7 @@ fn line_point_and_nested_extent_coverage() {
 
 #[test]
 fn point_bounds_preserve_direction_and_validate_columns_across_rope_leaves() {
-    let mut rope = RopeBST2D::from_text("ab\n界🙂xyz\n\nq");
+    let mut rope = RopeBst2D::from_text("ab\n界🙂xyz\n\nq");
     for byte in [2, 6, 10, 13] {
         rope.create_anchor(pos(byte), AnchorAffinity::Before);
     }
@@ -623,7 +633,7 @@ fn point_bounds_preserve_direction_and_validate_columns_across_rope_leaves() {
 
 #[test]
 fn extent_bounds_share_a_base_without_changing_span_algebra() {
-    let mut rope = RopeBST2D::from_text("0123456789abcdefghij");
+    let mut rope = RopeBst2D::from_text("0123456789abcdefghij");
     let anchor = rope.create_anchor(pos(8), AnchorAffinity::After);
     let other = rope.create_anchor(pos(11), AnchorAffinity::Before);
     let at = |base, offset| Extent {
@@ -664,7 +674,7 @@ fn extent_bounds_share_a_base_without_changing_span_algebra() {
 fn mixed_batch_handles_pair_destruction_between_leaf_runs() {
     let original = "0123456789012345678901234567890123456789";
     let setup = || {
-        let mut rope = RopeBST2D::from_text(original);
+        let mut rope = RopeBst2D::from_text(original);
         rope.create_pair(span(10, 27), PairAffinity::Outer);
         let before = rope.create_anchor(pos(18), AnchorAffinity::Before);
         let after = rope.create_anchor(pos(18), AnchorAffinity::After);
@@ -675,33 +685,38 @@ fn mixed_batch_handles_pair_destruction_between_leaf_runs() {
         (5, 6),
         (9, 11),
         (18, 18),
+        (18, 18),
         (26, 29),
         (32, 34),
         (36, 37),
     ];
     let replacement = "🧪\n";
-    let (mut batch, batch_marks) = setup();
     let (mut singles, single_marks) = setup();
-    batch.batch_replace(
-        &SpanArrayBatch(edits.map(|(a, b)| span(a, b)).into()),
-        replacement,
-    );
     for (start, end) in edits.into_iter().rev() {
         singles.replace(span(start, end), replacement);
     }
     let expected = text(&singles);
-    assert_text(&batch, &expected);
-    for (a, b) in batch_marks.into_iter().zip(single_marks) {
-        let actual: AbsolutePosition<ByteUnit> = batch.resolve_position(a);
-        assert_eq!(actual, singles.resolve_position(b));
+    let spans = SpanArrayBatch(edits.map(|(a, b)| span(a, b)).into());
+    for checked in [false, true] {
+        let (mut batch, batch_marks) = setup();
+        if checked {
+            batch.try_batch_replace(&spans, replacement).unwrap();
+        } else {
+            batch.batch_replace(&spans, replacement);
+        }
+        assert_text(&batch, &expected);
+        for (a, b) in batch_marks.into_iter().zip(single_marks) {
+            let actual: AbsolutePosition<ByteUnit> = batch.resolve_position(a);
+            assert_eq!(actual, singles.resolve_position(b));
+        }
+        let remaining = batch.query_span_contains_pairs(span(0, expected.len()));
+        assert!(remaining.0.is_empty());
     }
-    let remaining = batch.query_span_contains_pairs(span(0, expected.len()));
-    assert!(remaining.0.is_empty());
 }
 
 #[test]
 fn viewport_rows_and_manual_anchor_snapshot_preserve_caller_order() {
-    let mut rope = RopeBST2D::from_text("ab\n界🙂\n\n猫x\nz\n");
+    let mut rope = RopeBst2D::from_text("ab\n界🙂\n\n猫x\nz\n");
     let first = rope.create_anchor(pos(3), AnchorAffinity::After);
     let second = rope.create_anchor(pos(10), AnchorAffinity::After);
     rope.create_anchor(pos(12), AnchorAffinity::Before);
@@ -720,7 +735,7 @@ fn viewport_rows_and_manual_anchor_snapshot_preserve_caller_order() {
 #[test]
 fn leaf_replacements_keep_before_cut_pairs_and_refresh_changed_metadata() {
     let original = "abcdefgh\nijklm\nno";
-    let mut rope = RopeBST2D::from_text(original);
+    let mut rope = RopeBst2D::from_text(original);
     let caret = rope.create_anchor(pos(2), AnchorAffinity::Before);
     let later = rope.create_anchor(pos(14), AnchorAffinity::After);
     let pair = rope.create_pair(BoundsSpan::new(caret, later), PairAffinity::Outer);
@@ -743,7 +758,7 @@ fn leaf_replacements_keep_before_cut_pairs_and_refresh_changed_metadata() {
 fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
     use texist::{bst::EditError, model::anchor::PairAnchors};
 
-    let mut rope = RopeBST2D::from_text("abcdef");
+    let mut rope = RopeBst2D::from_text("abcdefg");
     let mut left = Vec::new();
     let mut right = Vec::new();
     for _ in 0..128 {
@@ -771,15 +786,21 @@ fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
         rope.try_delete(span(1, 5)),
         Err(EditError::ReferenceOverflow)
     );
-    assert_eq!(text(&rope), "abcdef");
+    assert_eq!(text(&rope), "abcdefg");
     assert_eq!(rope.resolve_position(interior), pos(3));
     assert_eq!(rope.resolve_span(pair), span(2, 6));
     assert!(left.iter().all(|&a| rope.resolve_position(a) == pos(1)));
     assert!(right.iter().all(|&a| rope.resolve_position(a) == pos(5)));
 
+    let tail = SpanArrayBatch([span(1, 5), span(7, 7)].into());
+    assert_eq!(
+        rope.try_batch_replace(&tail, "x"),
+        Err(EditError::ReferenceOverflow)
+    );
+    assert_eq!(text(&rope), "abcdefgx");
     rope.try_destroy_anchor(left.pop().unwrap()).unwrap();
     rope.try_delete(span(1, 5)).unwrap();
-    assert_eq!(text(&rope), "af");
+    assert_eq!(text(&rope), "afgx");
     assert!(
         left.into_iter()
             .chain(right)
@@ -796,10 +817,14 @@ fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
 fn checked_creation_and_edits_report_unicode_and_batch_errors() {
     use texist::{bst::EditError, model::SortedAbsolutePositionBatch};
 
-    let mut rope = RopeBST2D::from_text("a🙂bc");
+    let mut rope = RopeBst2D::from_text("a🙂bc");
     let utf16 = AbsolutePosition::<Utf16Unit>::new;
     let midpoint = utf16(2);
     assert_eq!(rope.try_insert(midpoint, "x"), Err(EditError::InvalidSplit));
+    assert_eq!(
+        rope.try_replace(BoundsSpan::new(utf16(0), midpoint), "x"),
+        Err(EditError::InvalidSplit)
+    );
     assert_eq!(
         rope.try_delete(BoundsSpan::new(utf16(0), midpoint)),
         Err(EditError::InvalidSplit)
@@ -838,6 +863,10 @@ fn checked_creation_and_edits_report_unicode_and_batch_errors() {
         1
     );
     assert_eq!(text(&rope), "a🙂bc");
+    rope.try_replace(BoundsSpan::new(utf16(1), utf16(3)), "é")
+        .unwrap();
+    assert_eq!(text(&rope), "aébc");
+    assert_eq!(rope.resolve_position(original), pos(1));
 }
 
 #[test]
@@ -848,7 +877,7 @@ fn bulk_subdivision_preserves_unicode_lines_duplicates_and_existing_cuts() {
 
     let original = "α\n🙂br\n\nTail";
     let byte_cuts = [0, 2, 3, 3, 7, 8, 10, original.len()];
-    let mut rope = RopeBST2D::from_text(original);
+    let mut rope = RopeBst2D::from_text(original);
     let mut structural = StructuralAnchorBst2D::with_root(StructuralSegment2D::from(original));
     let existing_rope = rope.create_anchor(pos(8), AnchorAffinity::After);
     let existing_structural = structural.create_anchor(pos(8), AnchorAffinity::After);

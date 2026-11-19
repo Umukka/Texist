@@ -7,8 +7,11 @@ use std::{
 use texist::{
     anchor::bst::{
         Anchor, Pair,
-        structural::{StructuralAnchorBst1D, StructuralAnchorBst2D, StructuralSegment2D},
+        structural::{
+            StructuralAnchorBst1D, StructuralAnchorBst2D, StructuralSegment1D, StructuralSegment2D,
+        },
     },
+    bst::DeltaSegment,
     model::{
         AbsolutePosition, BoundsSpan, Extent, OffsetSpan, Point, PositionArrayBatch, Row,
         SpanArrayBatch, TextOffset, TextSize,
@@ -16,7 +19,7 @@ use texist::{
             AnchorAffinity, AnchorHandle, CoincidentAnchorAccess, CreateAnchor, CreatePair,
             DestroyAnchor, DestroyPair, PairAffinity, PairAnchors, PositionOperations,
             PositionQuery, PositionQueryResult, PositionResolution, SpanOperations, SpanQuery,
-            SpanResolution, StructuralEdit,
+            SpanResolution, StructuralEdit, StructuralSpanEdit,
         },
         unit::ByteUnit,
     },
@@ -373,6 +376,50 @@ fn batch_edits_use_original_positions() {
     );
     assert_eq!(model.size(), 10);
     assert!(live_anchors(&mut model).is_empty());
+}
+
+#[test]
+fn structural_edits_propagate_wide_and_opposing_deltas() {
+    type Span = BoundsSpan<AbsolutePosition<ByteUnit>>;
+
+    let mut segment = StructuralSegment1D::new(u32::MAX - 1);
+    assert_eq!(segment.mutate_with_delta(10), 1);
+
+    let mut model = StructuralAnchorBst1D::with_size(20);
+    let left = model.create_anchor(pos(10), AnchorAffinity::Before);
+    let right = model.create_anchor(pos(16), AnchorAffinity::After);
+
+    model.insert(pos(2), TextSize::new(u32::MAX - 20));
+    assert_eq!(model.size(), u32::MAX);
+    assert_eq!(resolve(&model, left), u32::MAX - 10);
+    assert_eq!(resolve(&model, right), u32::MAX - 4);
+
+    model.delete(span(1, u32::MAX - 11));
+    assert_eq!(model.size(), 12);
+    assert_eq!(resolve(&model, left), 2);
+    assert_eq!(resolve(&model, right), 8);
+
+    // The two leaf updates cancel at the document root, but move the right cut.
+    let opposing = SpanArrayBatch([span(3, 7), span(9, 11)].into());
+    StructuralSpanEdit::<Span, ByteUnit>::batch_collapse_spans(
+        &mut model,
+        &opposing,
+        TextSize::new(3),
+    );
+    assert_eq!(model.size(), 12);
+    assert_eq!(resolve(&model, left), 2);
+    assert_eq!(resolve(&model, right), 7);
+
+    let insertion = (1 << 30) + 1;
+    let wide = SpanArrayBatch([span(0, 0), span(0, 0), span(10, 10)].into());
+    StructuralSpanEdit::<Span, ByteUnit>::batch_collapse_spans(
+        &mut model,
+        &wide,
+        TextSize::new(insertion),
+    );
+    assert_eq!(model.size(), 12 + 3 * insertion);
+    assert_eq!(resolve(&model, left), 2 + 2 * insertion);
+    assert_eq!(resolve(&model, right), 7 + 2 * insertion);
 }
 
 /// Row, point, and line forms support creation, spans, and normalized batch replacement.

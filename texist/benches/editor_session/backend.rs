@@ -16,7 +16,7 @@ use texist::{
         },
         unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
     },
-    rope::RopeBST2D,
+    rope::RopeBst2D,
 };
 
 use super::trace::{Edit, Trace};
@@ -241,7 +241,7 @@ impl Backend for ChunkedApl {
 }
 
 pub struct Texist {
-    rope: RopeBST2D,
+    rope: RopeBst2D,
     anchors: Vec<Anchor>,
     line_count: usize,
 }
@@ -249,7 +249,7 @@ pub struct Texist {
 impl Texist {
     fn at<U: texist::model::unit::TextUnit>(&self, anchor: Anchor) -> usize
     where
-        RopeBST2D: PositionResolution<Anchor, U>,
+        RopeBst2D: PositionResolution<Anchor, U>,
     {
         let at: AbsolutePosition<U> = self.rope.resolve_position(anchor);
         at.raw as usize
@@ -261,7 +261,7 @@ impl Backend for Texist {
     const HANDLE_LOOKUP: bool = true;
     const STORES_TEXT: bool = true;
     fn new(trace: &Trace) -> Self {
-        let mut rope = RopeBST2D::from_text(trace.text.as_str());
+        let mut rope = RopeBst2D::from_text(trace.text.as_str());
         let anchors = create_anchors::<CharUnit, _>(&mut rope, trace);
         Self {
             rope,

@@ -12,9 +12,10 @@ pub mod structural;
 
 use crate::{
     bst::{
-        BoundaryHandle, BoundaryQueryResult, Bst, BstBoundaryCursor, BytePosition, EditError,
-        InsertionSite, Left, LineLookup, LineSummary, LiveSlots, NodeIndex, ReleaseLiveSlot, Right,
-        SizeIn, TextSegment, TextSummary,
+        BoundaryHandle, BoundaryQueryResult, Bst, BstBoundaryCursor, BytePosition, DeletionSite,
+        DeltaSegment, DeltaSummary, EditError, InsertionSite, LeafEdit, Left, LineLookup,
+        LineSummary, LiveSlots, NodeIndex, ReleaseLiveSlot, Right, SizeIn, TextSegment,
+        TextSummary,
     },
     model::{
         AbsolutePosition, BoundsSpan, Extent, ExtentBatch, LineEnd, LineStart, OffsetSpan, Point,
@@ -34,7 +35,7 @@ use crate::{
 };
 use std::{cmp, collections::HashSet, mem::MaybeUninit, num::NonZeroU32, ops::Range, slice};
 use unyk::{
-    collections::{SlabArray, SlabPool},
+    collections::{SlabArray, SlabPool, SmallVec},
     mem::OutputBuffer,
 };
 
@@ -51,8 +52,8 @@ pub struct AnchorBst<S: TextSegment> {
     /// Pool of records owning both endpoints of each live pair.
     pairs: SlabPool<PairEntry>,
     // Boundary IDs index this table; group membership is owned by AnchorBst.
-    /// Reverse lists indexed by boundary ID, containing all anchors sharing each cut.
-    coincident_anchors: SlabArray<Vec<Anchor>>,
+    /// Reverse lists indexed by boundary ID, with the first anchor stored inline.
+    coincident_anchors: SlabArray<SmallVec<Anchor, 1>>,
 }
 
 /// One live anchor's boundary reference, reverse-list slot, affinity, and owner.
@@ -144,7 +145,7 @@ enum AnchorUser {
 // participate in a leaf replacement without changing anchor ownership.
 fn preserves_start_cut<'a>(
     anchors: &'a SlabPool<AnchorEntry>,
-    groups: &'a SlabArray<Vec<Anchor>>,
+    groups: &'a SlabArray<SmallVec<Anchor, 1>>,
 ) -> impl Fn(BoundaryHandle) -> bool + Copy + 'a {
     move |boundary| {
         // An installed cut has a reverse group after a completed mutation.
@@ -476,7 +477,7 @@ impl<S: TextSegment> AnchorBst<S> {
     where
         S::Summary: SizeIn<U>,
     {
-        self.bst.session(self.boundary_of(focus)).boundary_cursor()
+        self.bst.boundary_cursor(self.boundary_of(focus))
     }
 
     /// Repack the entire document tree into compact heap slots.
@@ -495,8 +496,21 @@ impl<S: TextSegment> AnchorBst<S> {
     /// Construct a tree with one owned leaf, an empty prefix, and no allocated boundaries.
     #[inline]
     pub fn with_root(segment: S) -> Self {
+        Self::from_bst(Bst::with_root(segment))
+    }
+
+    /// Construct an empty anchor model that propagates leaf-local edits as additive deltas.
+    pub fn with_delta_root(segment: S) -> Self
+    where
+        S: DeltaSegment,
+        S::Summary: DeltaSummary,
+    {
+        Self::from_bst(Bst::with_delta_root(segment))
+    }
+
+    fn from_bst(bst: Bst<S>) -> Self {
         Self {
-            bst: Bst::with_root(segment),
+            bst,
             anchors: SlabPool::new(),
             pairs: SlabPool::new(),
             coincident_anchors: SlabArray::new(),
@@ -952,9 +966,9 @@ impl<S: TextSegment> AnchorBst<S> {
             // SAFETY: The swapped value is another live member of this group.
             unsafe { self.anchors.live_slot_mut(moved.as_usize()) }.group_slot = slot;
         }
-        if group.is_empty() {
+        if group.is_empty() && group.is_spilled() {
             // Drop the allocation before the boundary ID can be reused.
-            *group = Vec::new();
+            *group = SmallVec::new();
         }
         boundary
     }
@@ -1758,7 +1772,7 @@ where
 }
 
 impl<S: TextSegment> AnchorBst<S> {
-    /// Create or retain a cut using a cached boundary session for representable relative offsets.
+    /// Create or retain a cut directly from the origin when the relative offset fits in i32.
     fn create_boundary_from_origin<U: TextUnit>(
         &mut self,
         origin: (Option<BoundaryHandle>, i64),
@@ -1768,10 +1782,7 @@ impl<S: TextSegment> AnchorBst<S> {
         S::Summary: SizeIn<U>,
     {
         if let (Some(boundary), Ok(offset)) = (origin.0, i32::try_from(origin.1)) {
-            return self
-                .bst
-                .session_mut(boundary)
-                .create_boundary_at_offset::<U>(offset);
+            return self.bst.create_boundary_at_offset::<U>(boundary, offset);
         }
         let position = self.query_origin_position::<U>(origin);
         let size = self.bst.size_in::<U>();
@@ -2092,13 +2103,15 @@ impl<S: TextSegment> AnchorBst<S> {
         } else if after_count == group.len() {
             self.bst.insert_at_known_cut::<Left>(node, inserted);
         } else {
-            self.bst
+            let leaf = self
+                .bst
                 .check_insertion_split::<U>(node, position, after_count)?;
             // Before anchors stay at the old cut. After anchors move to the
             // cut at the end of the inserted segment.
-            self.bst.insert_at_known_cut::<Right>(node, inserted);
+            self.bst
+                .replace_leaf_bytes(LeafEdit { leaf, bytes: 0..0 }, Some(inserted));
             let after_boundary = if let Ok(offset) = i32::try_from(inserted_size) {
-                self.bst.create_boundary_at_offset::<U>(boundary, offset)
+                self.bst.create_boundary_at_node_offset::<U>(node, offset)
             } else {
                 self.bst
                     .create_boundary_at_absolute_position::<U>(position + inserted_size)
@@ -2121,36 +2134,6 @@ impl<S: TextSegment> AnchorBst<S> {
         Ok(())
     }
 
-    fn check_replacement<U: TextUnit>(
-        &self,
-        start: u32,
-        end: u32,
-        replacement: &S,
-    ) -> Result<(), EditError>
-    where
-        S: BytePosition<U>,
-        S::Summary: SizeIn<U>,
-    {
-        let size = self.bst.size_in::<U>();
-        if start > end || end > size {
-            return Err(EditError::OutOfBounds);
-        }
-        let first = self.bst.checked_byte_position::<U>(start)?;
-        let last = if start == end {
-            first
-        } else {
-            self.bst.checked_byte_position::<U>(end)?
-        };
-        let summary = replacement.summary();
-        (size - (end - start))
-            .checked_add(summary.size_in())
-            .ok_or(EditError::SizeOverflow)?;
-        (self.bst.byte_len() - (last - first))
-            .checked_add(summary.size())
-            .ok_or(EditError::SizeOverflow)?;
-        Ok(())
-    }
-
     pub(crate) fn try_replace_segment_range<U: TextUnit>(
         &mut self,
         start: u32,
@@ -2165,11 +2148,32 @@ impl<S: TextSegment> AnchorBst<S> {
         if start == end {
             return self.try_insert_segment_at::<U>(start, replacement);
         }
-        self.check_replacement::<U>(start, end, &replacement)?;
+        let size = self.bst.size_in::<U>();
+        if start > end || end > size {
+            return Err(EditError::OutOfBounds);
+        }
         let keep_start = preserves_start_cut(&self.anchors, &self.coincident_anchors);
-        if let Some((leaf, prefix)) = self.bst.leaf_for_replacement::<U>(start, end, &keep_start) {
+        let edit = self
+            .bst
+            .leaf_for_replacement::<U>(start, end, &keep_start)
+            .map(|(leaf, prefix)| self.bst.checked_leaf_edit::<U>(leaf, prefix, start, end))
+            .transpose()?;
+        let removed_bytes = match &edit {
+            Some(edit) => edit.bytes.end - edit.bytes.start,
+            None => {
+                let first = self.bst.checked_byte_position::<U>(start)?;
+                self.bst.checked_byte_position::<U>(end)? - first
+            }
+        };
+        let summary = replacement.summary();
+        let inserted_size = summary.size_in();
+        (size - (end - start))
+            .checked_add(inserted_size)
+            .ok_or(EditError::SizeOverflow)?;
+        self.check_replacement_bytes(removed_bytes, summary.size())?;
+        if let Some(edit) = edit {
             self.bst
-                .replace_in_leaf::<U>(leaf, prefix, start, end, replacement);
+                .replace_leaf_bytes(edit, (inserted_size != 0).then_some(replacement));
             return Ok(());
         }
         self.try_delete_segment_range::<U>(start, end, empty)?;
@@ -2213,22 +2217,14 @@ impl<S: TextSegment> AnchorBst<S> {
                 .checked_add(summary.size())
                 .ok_or(EditError::SizeOverflow)?;
         }
-        let keep_start = preserves_start_cut(&self.anchors, &self.coincident_anchors);
-        let replacement =
-            match self
-                .bst
-                .try_replace_leaf_ranges::<U>(&ranges, replacement, &keep_start)
-            {
-                Ok(()) => return Ok(()),
-                Err(replacement) => replacement,
-            };
-        let mut ranges = ranges.into_iter().rev().peekable();
-        while let Some((start, end)) = ranges.next() {
-            if ranges.peek().is_none() {
-                return self.try_replace_segment_range::<U>(start, end, replacement, &empty);
-            }
-            self.try_replace_segment_range::<U>(start, end, replacement.clone(), &empty)?;
-        }
+        let insert = summary.size_in() != 0;
+        self.apply_segment_ranges::<U>(&ranges, replacement, insert, summary.size(), empty)
+    }
+
+    fn check_replacement_bytes(&self, removed: u32, inserted: u32) -> Result<(), EditError> {
+        (self.bst.byte_len() - removed)
+            .checked_add(inserted)
+            .ok_or(EditError::SizeOverflow)?;
         Ok(())
     }
 
@@ -2245,7 +2241,8 @@ impl<S: TextSegment> AnchorBst<S> {
     {
         let size = self.bst.size_in::<U>();
         assert!(start <= end && end <= size, "replacement is out of bounds");
-        let inserted_size = replacement.summary().size_in();
+        let summary = replacement.summary();
+        let inserted_size = summary.size_in();
         (size - (end - start))
             .checked_add(inserted_size)
             .expect("text size overflow");
@@ -2255,8 +2252,19 @@ impl<S: TextSegment> AnchorBst<S> {
         }
         let keep_start = preserves_start_cut(&self.anchors, &self.coincident_anchors);
         if let Some((leaf, prefix)) = self.bst.leaf_for_replacement::<U>(start, end, &keep_start) {
+            let edit = self
+                .bst
+                .checked_leaf_edit::<U>(leaf, prefix, start, end)
+                .unwrap_or_else(|error| panic!("{error}"));
+            let inserted_bytes = if inserted_size == 0 {
+                0
+            } else {
+                summary.size()
+            };
+            self.check_replacement_bytes(edit.bytes.end - edit.bytes.start, inserted_bytes)
+                .unwrap_or_else(|error| panic!("{error}"));
             self.bst
-                .replace_in_leaf::<U>(leaf, prefix, start, end, replacement);
+                .replace_leaf_bytes(edit, (inserted_size != 0).then_some(replacement));
             return;
         }
         self.delete_segment_range::<U>(start, end, empty);
@@ -2286,7 +2294,8 @@ impl<S: TextSegment> AnchorBst<S> {
             assert!(start >= previous_end, "batch selections overlap");
             previous_end = end;
         }
-        let replacement_size = replacement.summary().size_in();
+        let summary = replacement.summary();
+        let replacement_size = summary.size_in();
         let mut size = original_size;
         for &(start, end) in ranges.iter().rev() {
             size = (size - (end - start))
@@ -2296,62 +2305,64 @@ impl<S: TextSegment> AnchorBst<S> {
         if replacement_size == 0 {
             ranges.retain(|&(start, end)| start != end);
         }
-        let replacement = if ranges.len() > 1 {
-            let keep_start = preserves_start_cut(&self.anchors, &self.coincident_anchors);
-            match self
-                .bst
-                .try_replace_leaf_ranges::<U>(&ranges, replacement, &keep_start)
-            {
-                Ok(()) => return,
-                Err(replacement) => replacement,
-            }
-        } else {
-            replacement
-        };
+        self.apply_segment_ranges::<U>(
+            &ranges,
+            replacement,
+            replacement_size != 0,
+            summary.size(),
+            empty,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    }
 
-        // A cut-changing edit can relocate other cuts or release a pair's distant
-        // endpoint. Discover each safe run against the current tree, right to left.
-        let mut end = ranges.len();
+    fn apply_segment_ranges<U: TextUnit>(
+        &mut self,
+        mut ranges: &[(u32, u32)],
+        replacement: S,
+        insert: bool,
+        inserted_bytes: u32,
+        empty: impl Fn() -> S,
+    ) -> Result<(), EditError>
+    where
+        S: BytePosition<U> + Clone,
+        S::Summary: SizeIn<U>,
+    {
+        let mut edits = Vec::with_capacity(ranges.len());
         let mut replacement = Some(replacement);
-        while end > 0 {
-            let (start, finish) = ranges[end - 1];
-            let mut first = end - 1;
+        while !ranges.is_empty() {
             let keep_start = preserves_start_cut(&self.anchors, &self.coincident_anchors);
-            if self
-                .bst
-                .leaf_for_replacement::<U>(start, finish, &keep_start)
-                .is_some()
-            {
-                while first > 0 {
-                    let (start, finish) = ranges[first - 1];
-                    if self
-                        .bst
-                        .leaf_for_replacement::<U>(start, finish, &keep_start)
-                        .is_none()
-                    {
-                        break;
-                    }
-                    first -= 1;
-                }
+            self.bst
+                .plan_leaf_edits::<U>(ranges, &mut edits, &keep_start);
+            ranges = &ranges[..ranges.len() - edits.len()];
+            if !edits.is_empty() {
+                let inserted = if !insert {
+                    None
+                } else if ranges.is_empty() {
+                    replacement.take()
+                } else {
+                    replacement.clone()
+                };
+                self.bst.replace_leaf_edits(
+                    &edits,
+                    inserted,
+                    if insert { inserted_bytes } else { 0 },
+                )?;
             }
 
-            let inserted = if first == 0 {
-                replacement.take().unwrap()
-            } else {
-                replacement.as_ref().unwrap().clone()
-            };
-            if end - first == 1 {
-                self.replace_segment_range::<U>(start, finish, inserted, &empty);
-            } else {
-                let result = self.bst.try_replace_leaf_ranges::<U>(
-                    &ranges[first..end],
-                    inserted,
-                    &keep_start,
-                );
-                assert!(result.is_ok(), "run was checked against the current tree");
+            // The next edit touches a cut. Its repair can move other cuts or
+            // release a pair's distant endpoint, so plan again after applying it.
+            if let Some((&(start, end), remaining)) = ranges.split_last() {
+                let inserted = if remaining.is_empty() {
+                    replacement.take().unwrap()
+                } else {
+                    replacement.as_ref().unwrap().clone()
+                };
+                self.try_delete_segment_range::<U>(start, end, &empty)?;
+                self.try_insert_segment_at::<U>(start, inserted)?;
+                ranges = remaining;
             }
-            end = first;
         }
+        Ok(())
     }
 
     /// Destroy selected anchors and owning pairs, coalesce surviving endpoints,
@@ -2380,13 +2391,21 @@ impl<S: TextSegment> AnchorBst<S> {
         S: BytePosition<U>,
         S::Summary: SizeIn<U>,
     {
-        if start > end || end > self.bst.size_in::<U>() {
+        let size = self.bst.size_in::<U>();
+        if start > end || end > size {
             return Err(EditError::OutOfBounds);
         }
         if start == end {
             return Ok(());
         }
-        let (left, right) = self.bst.checked_span_end_cuts::<U>(start, end)?;
+        let (left, right) = match self.bst.locate_deletion::<U>(start, end)? {
+            DeletionSite::Leaf(edit) if end - start < size => {
+                self.bst.replace_leaf_bytes(edit, None);
+                return Ok(());
+            }
+            DeletionSite::Leaf(_) => (None, None),
+            DeletionSite::Cuts(left, right) => (left, right),
+        };
         let mut direct = Vec::new();
         let mut pairs = HashSet::new();
         let mut select = |anchor, owner| match owner {

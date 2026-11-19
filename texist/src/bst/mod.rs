@@ -18,7 +18,6 @@ use std::{
     num::NonZeroU32,
     ops::{AddAssign, Range, RangeInclusive},
     ptr,
-    sync::OnceLock,
 };
 use unyk::{
     collections::{SlabArray, SlabPool},
@@ -168,66 +167,12 @@ pub struct Bst<S: TextSegment> {
     nodes: SlabArray<Option<Node<S>>>,
     /// Stable boundary identities, reference counts, and current node locations.
     boundaries: SlabPool<BoundaryEntry>,
+    delta_edits: Option<DeltaEdits<S>>,
 }
 
-/// A borrowed view of a boundary's cached node location. Creating or dropping
-/// a session does not change the boundary's reference count.
-pub struct BstSession<'s, S: TextSegment> {
-    /// Immutably borrowed tree; outside mutation is excluded for this borrow.
-    bst: &'s Bst<S>,
-    /// Cached internal-node index of the focused live boundary.
-    node: NodeIndex,
-    prefix: OnceLock<S::Summary>,
-}
-
-/// An exclusive session focused on one boundary. Session operations preserve
-/// its node location; releasing the focused boundary consumes the session.
-pub struct BstSessionMut<'s, S: TextSegment> {
-    /// Exclusively borrowed tree; mutations are restricted to session operations.
-    bst: &'s mut Bst<S>,
-    /// Cached focus index, preserved by the currently exposed mutations.
-    node: NodeIndex,
-    prefix: OnceLock<S::Summary>,
-}
-
-impl<S: TextSegment> Bst<S> {
-    /// Borrow a boundary and cache its current node index without retaining a reference.
-    #[inline]
-    pub fn session<'s>(&'s self, boundary: BoundaryHandle) -> BstSession<'s, S> {
-        BstSession {
-            bst: self,
-            node: self.get_boundary(boundary).node,
-            prefix: OnceLock::new(),
-        }
-    }
-
-    /// Obtain a mutable session if the handle's slot is live.
-    pub fn try_session_mut(
-        &mut self,
-        boundary: BoundaryHandle,
-    ) -> Result<BstSessionMut<'_, S>, EditError> {
-        let node = self
-            .boundaries
-            .get(boundary.as_usize())
-            .ok_or(EditError::InvalidHandle)?
-            .node;
-        Ok(BstSessionMut {
-            bst: self,
-            node,
-            prefix: OnceLock::new(),
-        })
-    }
-
-    /// Exclusively borrow a boundary and cache its node index without retaining a reference.
-    #[inline]
-    pub fn session_mut<'s>(&'s mut self, boundary: BoundaryHandle) -> BstSessionMut<'s, S> {
-        let node = self.get_boundary(boundary).node;
-        BstSessionMut {
-            bst: self,
-            node,
-            prefix: OnceLock::new(),
-        }
-    }
+struct DeltaEdits<S: TextSegment> {
+    update_ancestors: fn(&mut Bst<S>, NodeIndex, &S::Summary, &S::Summary),
+    apply_batch: fn(&mut Bst<S>, &[LeafEdit], &mut dyn FnMut(S, &[LeafEdit]) -> S),
 }
 
 /// Walk neighboring cuts during a sequence of nearby queries in one coordinate unit.
@@ -291,22 +236,26 @@ where
     }
 }
 
-impl<'s, S: TextSegment> BstSession<'s, S> {
-    /// Start a moving nearest-boundary cursor at the retained focus.
-    pub fn boundary_cursor<U: TextUnit>(&self) -> BstBoundaryCursor<'s, S, U>
+impl<S: TextSegment> Bst<S> {
+    /// Start a moving nearest-boundary cursor at a live cut.
+    pub fn boundary_cursor<U: TextUnit>(
+        &self,
+        boundary: BoundaryHandle,
+    ) -> BstBoundaryCursor<'_, S, U>
     where
         S::Summary: SizeIn<U>,
     {
-        let origin = self.resolve_boundary::<U>();
+        let node = self.boundary_node(boundary);
+        let origin = self.resolve_boundary_node::<U>(node);
         let mut cursor = BstBoundaryCursor {
-            bst: self.bst,
+            bst: self,
             origin,
-            size: self.bst.size_in::<U>(),
-            left: Some((self.node, origin)),
+            size: self.size_in::<U>(),
+            left: Some((node, origin)),
             right: None,
             unit: PhantomData,
         };
-        cursor.right = cursor.adjacent::<Right>(self.node, origin);
+        cursor.right = cursor.adjacent::<Right>(node, origin);
         cursor
     }
 }
@@ -343,9 +292,15 @@ pub(crate) enum InsertionSite {
 }
 
 /// One snapshot replacement expressed as bytes inside an unchanged leaf.
-struct LeafEdit {
-    leaf: NodeIndex,
-    bytes: Range<u32>,
+#[derive(Clone)]
+pub(crate) struct LeafEdit {
+    pub(crate) leaf: NodeIndex,
+    pub(crate) bytes: Range<u32>,
+}
+
+pub(crate) enum DeletionSite {
+    Leaf(LeafEdit),
+    Cuts(Option<BoundaryHandle>, Option<BoundaryHandle>),
 }
 
 impl<S: TextSegment> Bst<S> {
@@ -802,7 +757,7 @@ impl<S: TextSegment> Bst<S> {
         node: NodeIndex,
         position: u32,
         moved: usize,
-    ) -> Result<(), EditError>
+    ) -> Result<NodeIndex, EditError>
     where
         S::Summary: SizeIn<U>,
     {
@@ -822,26 +777,30 @@ impl<S: TextSegment> Bst<S> {
                 next = self.adjacent_boundary::<Right>(index);
             }
             if existing {
-                return Ok(());
+                return Ok(fringe);
             }
         }
         if fringe.get() > u32::MAX / 2 {
             return Err(EditError::NodeIndexOverflow);
         }
-        Ok(())
+        Ok(fringe)
     }
 
     /// Insert beside a known cut after checking the document size.
     /// The caller selects Left or Right and the cut remains in its slot.
     pub(crate) fn insert_at_known_cut<B: Branch>(&mut self, cut: NodeIndex, inserted: S) {
         let (node, _) = self.fringe_leaf::<B>(cut);
-        self.update_leaf_segment(node, |segment| {
-            if B::SIBLING_OFFSET == Left::SIBLING_OFFSET {
-                S::merge(segment, inserted)
-            } else {
-                segment.replace_byte_range(0..0, Some(inserted))
-            }
-        });
+        if B::SIBLING_OFFSET == Left::SIBLING_OFFSET {
+            self.update_leaf_segment(node, |segment| S::merge(segment, inserted));
+        } else {
+            self.replace_leaf_bytes(
+                LeafEdit {
+                    leaf: node,
+                    bytes: 0..0,
+                },
+                Some(inserted),
+            );
+        }
     }
 
     /// Locate a replacement that stays inside one leaf. A permitted start cut
@@ -878,84 +837,105 @@ impl<S: TextSegment> Bst<S> {
         }
     }
 
-    /// Replace a range already known to lie inside the leaf.
-    pub(crate) fn replace_in_leaf<U: TextUnit>(
-        &mut self,
+    /// Validate both edit endpoints using the same leaf lookup.
+    pub(crate) fn checked_leaf_edit<U: TextUnit>(
+        &self,
         leaf: NodeIndex,
         prefix: u32,
         start: u32,
         end: u32,
-        replacement: S,
+    ) -> Result<LeafEdit, EditError>
+    where
+        S: BytePosition<U>,
+    {
+        let segment = unsafe { self.get_node_unchecked(leaf).leaf_unchecked() };
+        let first = segment
+            .try_byte_position(start - prefix)
+            .ok_or(EditError::InvalidSplit)?;
+        let last = segment
+            .try_byte_position(end - prefix)
+            .ok_or(EditError::InvalidSplit)?;
+        Ok(LeafEdit {
+            leaf,
+            bytes: first..last,
+        })
+    }
+
+    /// Apply a validated leaf-local edit after checking the resulting size.
+    pub(crate) fn replace_leaf_bytes(&mut self, edit: LeafEdit, replacement: Option<S>) {
+        self.update_leaf_segment(edit.leaf, |segment| {
+            segment.replace_byte_range(edit.bytes, replacement)
+        });
+    }
+
+    /// Plan the rightmost run of sorted edits that can leave cuts in place.
+    /// Store the plan in execution order, from right to left.
+    pub(crate) fn plan_leaf_edits<U: TextUnit>(
+        &self,
+        ranges: &[(u32, u32)],
+        edits: &mut Vec<LeafEdit>,
+        keep_start: &impl Fn(BoundaryHandle) -> bool,
     ) where
         S: BytePosition<U>,
         S::Summary: SizeIn<U>,
     {
-        let entry = unsafe { self.get_node_unchecked(leaf) };
-        let segment = unsafe { entry.leaf_unchecked() };
-        let first = segment.byte_position(start - prefix);
-        let last = segment.byte_position(end - prefix);
-        let summary = replacement.summary();
-        let insert = summary.size_in() != 0;
-        let inserted_bytes = if insert { summary.size() } else { 0 };
-        (unsafe { self.get_node_unchecked(NodeIndex::ROOT) }
-            .local_summary
-            .size()
-            - (last - first))
-            .checked_add(inserted_bytes)
-            .expect("text size overflow");
-        self.update_leaf_segment(leaf, |segment| {
-            segment.replace_byte_range(first..last, insert.then_some(replacement))
-        });
+        edits.clear();
+        self.collect_leaf_edits::<U>(NodeIndex::ROOT, 0, ranges, edits, keep_start);
     }
 
-    /// Apply sorted, disjoint snapshot edits whose ranges stay within leaves.
-    ///
-    /// Return the replacement untouched when any edit needs anchor repair.
-    pub(crate) fn try_replace_leaf_ranges<U: TextUnit>(
+    /// Check canonical size in snapshot order, then apply the planned edits.
+    pub(crate) fn replace_leaf_edits(
         &mut self,
-        ranges: &[(u32, u32)],
-        replacement: S,
-        keep_start: &impl Fn(BoundaryHandle) -> bool,
-    ) -> Result<(), S>
+        edits: &[LeafEdit],
+        mut replacement: Option<S>,
+        replacement_bytes: u32,
+    ) -> Result<(), EditError>
     where
-        S: BytePosition<U> + Clone,
-        S::Summary: SizeIn<U>,
+        S: Clone,
     {
-        let mut edits = Vec::with_capacity(ranges.len());
-        if !self.collect_leaf_edits::<U>(NodeIndex::ROOT, 0, ranges, &mut edits, keep_start) {
-            return Err(replacement);
-        }
-
-        // The caller checked size in U. Native-unit rope edits must also
-        // fit the canonical byte coordinate space at each snapshot step.
-        let summary = replacement.summary();
-        let insert = summary.size_in() != 0;
-        let replacement_bytes = if insert { summary.size() } else { 0 };
-        let mut size = unsafe { self.get_node_unchecked(NodeIndex::ROOT) }
-            .local_summary
-            .size();
-        for edit in edits.iter().rev() {
+        let mut size = self.byte_len();
+        for edit in edits {
             size = (size - (edit.bytes.end - edit.bytes.start))
                 .checked_add(replacement_bytes)
-                .expect("text size overflow");
+                .ok_or(EditError::SizeOverflow)?;
+        }
+        if let [edit] = edits {
+            self.replace_leaf_bytes(edit.clone(), replacement);
+            return Ok(());
         }
 
         let mut remaining = edits.len();
-        let mut replacement = insert.then_some(replacement);
-        {
-            self.apply_leaf_edits(NodeIndex::ROOT, &edits, &mut || {
-                remaining -= 1;
-                if remaining == 0 {
+        let mut update_leaf = |segment: S, leaf_edits: &[LeafEdit]| {
+            remaining -= leaf_edits.len();
+            if let [edit] = leaf_edits {
+                let inserted = if remaining == 0 {
                     replacement.take()
                 } else {
-                    replacement.as_ref().cloned()
-                }
-            });
+                    replacement.clone()
+                };
+                segment.replace_byte_range(edit.bytes.clone(), inserted)
+            } else {
+                segment.replace_byte_ranges(
+                    leaf_edits.iter().map(|edit| edit.bytes.clone()),
+                    replacement.as_ref(),
+                )
+            }
+        };
+        if let Some(deltas) = &self.delta_edits {
+            (deltas.apply_batch)(self, edits, &mut update_leaf);
+        } else {
+            self.apply_leaf_edits(
+                NodeIndex::ROOT,
+                edits,
+                &mut update_leaf,
+                None::<fn(&S::Summary, &S::Summary) -> i64>,
+                |_, _| {},
+            );
         }
         Ok(())
     }
 
-    /// Share descent for sorted ranges and convert endpoints against the original leaves.
+    /// Share descent, collecting edits right to left until a cut needs repair.
     fn collect_leaf_edits<U: TextUnit>(
         &self,
         node: NodeIndex,
@@ -974,71 +954,86 @@ impl<S: TextSegment> Bst<S> {
         let entry = unsafe { self.get_node_unchecked(node) };
         if entry.is_leaf() {
             let segment = unsafe { entry.leaf_unchecked() };
-            edits.extend(ranges.iter().map(|&(start, end)| LeafEdit {
-                leaf: node,
-                bytes: segment.byte_position(start - prefix)..segment.byte_position(end - prefix),
+            edits.extend(ranges.iter().rev().map(|&(start, end)| {
+                let first = segment.byte_position(start - prefix);
+                let last = if start == end {
+                    first
+                } else {
+                    segment.byte_position(end - prefix)
+                };
+                LeafEdit {
+                    leaf: node,
+                    bytes: first..last,
+                }
             }));
             return true;
         }
 
         let cut = prefix + self.subtree_size::<U>(node.left());
         let (left, right) = ranges.split_at(ranges.partition_point(|&(start, _)| start < cut));
-        if left.last().is_some_and(|&(_, end)| end >= cut)
-            || right.first().is_some_and(|&(start, _)| {
-                start == cut && !keep_start(entry.get_boundary().unwrap())
-            })
+        let blocked_start = right
+            .first()
+            .is_some_and(|&(start, _)| start == cut && !keep_start(entry.get_boundary().unwrap()));
+        // A blocked cut can have repeated empty insertions followed by a
+        // nonempty range with the same start.
+        let skip = if blocked_start {
+            right.partition_point(|&(start, _)| start == cut)
+        } else {
+            0
+        };
+        if !self.collect_leaf_edits::<U>(node.right(), cut, &right[skip..], edits, keep_start)
+            || blocked_start
+            || left.last().is_some_and(|&(_, end)| end >= cut)
         {
             return false;
         }
         self.collect_leaf_edits::<U>(node.left(), prefix, left, edits, keep_start)
-            && self.collect_leaf_edits::<U>(node.right(), cut, right, edits, keep_start)
     }
 
     /// Apply edited leaves in document order and refresh their shared ancestors.
-    fn apply_leaf_edits(
+    fn apply_leaf_edits<D: AddAssign>(
         &mut self,
         node: NodeIndex,
         edits: &[LeafEdit],
-        replacement: &mut impl FnMut() -> Option<S>,
-    ) {
+        update_leaf: &mut (impl FnMut(S, &[LeafEdit]) -> S + ?Sized),
+        between: Option<impl Fn(&S::Summary, &S::Summary) -> D + Copy>,
+        apply_delta: impl Fn(&mut S::Summary, &D) + Copy,
+    ) -> Option<D> {
         if edits.is_empty() {
-            return;
+            return None;
         }
         if unsafe { self.get_node_unchecked(node) }.is_leaf() {
-            let segment = unsafe { self.take_node_unchecked(node) }.into_leaf_segment();
-            let updated = if let [edit] = edits {
-                segment.replace_byte_range(edit.bytes.clone(), replacement())
-            } else {
-                // Split back to front so each saved suffix contains only the
-                // unchanged text immediately after its edit.
-                let mut segment = segment;
-                let mut suffixes = Vec::with_capacity(edits.len() - 1);
-                for edit in edits[1..].iter().rev() {
-                    let (through_end, suffix) = segment.split(edit.bytes.end);
-                    (segment, _) = through_end.split(edit.bytes.start);
-                    suffixes.push(suffix);
-                }
-                let first = &edits[0].bytes;
-                let (through_end, suffix) = segment.split(first.end);
-                (segment, _) = through_end.split(first.start);
-                for suffix in std::iter::once(suffix).chain(suffixes.into_iter().rev()) {
-                    if let Some(inserted) = replacement() {
-                        segment = S::merge(segment, inserted);
-                    }
-                    segment = S::merge(segment, suffix);
-                }
-                segment
-            };
+            let mut entry = unsafe { self.take_node_unchecked(node) };
+            let previous =
+                between.map(|_| std::mem::replace(&mut entry.local_summary, S::Summary::ZERO));
+            let leaf = Node::new_leaf(update_leaf(entry.into_leaf_segment(), edits));
+            let delta = between
+                .zip(previous)
+                .map(|(between, previous)| between(&previous, &leaf.local_summary));
             // SAFETY: Taking the old leaf left this slot allocated.
-            *unsafe { self.nodes.get_mut_unchecked(node.as_usize()) } =
-                Some(Node::new_leaf(updated));
-            return;
+            *unsafe { self.nodes.get_mut_unchecked(node.as_usize()) } = Some(leaf);
+            return delta;
         }
 
-        let (left, right) = edits.split_at(edits.partition_point(|edit| edit.leaf < node));
-        self.apply_leaf_edits(node.left(), left, replacement);
-        self.apply_leaf_edits(node.right(), right, replacement);
-        self.refresh_node(node);
+        let (right, left) = edits.split_at(edits.partition_point(|edit| edit.leaf > node));
+        let left = self.apply_leaf_edits(node.left(), left, update_leaf, between, apply_delta);
+        let right = self.apply_leaf_edits(node.right(), right, update_leaf, between, apply_delta);
+        let delta = match (left, right) {
+            (Some(mut left), Some(right)) => {
+                left += right;
+                Some(left)
+            }
+            (left, right) => left.or(right),
+        };
+        if let Some(delta) = delta.as_ref() {
+            apply_delta(
+                &mut unsafe { self.get_node_mut_unchecked(node) }.local_summary,
+                delta,
+            );
+        } else {
+            self.refresh_node(node);
+        }
+        delta
     }
 
     /// Replace an occupied leaf and refresh only its ancestor path.
@@ -1046,16 +1041,53 @@ impl<S: TextSegment> Bst<S> {
         let mut entry = unsafe { self.take_node_unchecked(node) };
         let previous = std::mem::replace(&mut entry.local_summary, S::Summary::ZERO);
         let leaf = Node::new_leaf(update(entry.into_leaf_segment()));
-        let unchanged = previous.same_summary(&leaf.local_summary);
+        let mut refresh = !previous.same_summary(&leaf.local_summary);
+        if refresh && let Some(deltas) = &self.delta_edits {
+            (deltas.update_ancestors)(self, node, &previous, &leaf.local_summary);
+            refresh = false;
+        }
         // SAFETY: Taking the old leaf left this slot allocated.
         *unsafe { self.nodes.get_mut_unchecked(node.as_usize()) } = Some(leaf);
-        if !unchanged {
+        if refresh {
             let mut current = node;
             while let Some(parent) = current.parent() {
                 self.refresh_node(parent);
                 current = parent;
             }
         }
+    }
+
+    fn update_ancestors_by_delta(
+        &mut self,
+        mut node: NodeIndex,
+        before: &S::Summary,
+        after: &S::Summary,
+    ) where
+        S::Summary: DeltaSummary,
+    {
+        let delta = after.delta(before);
+        while let Some(parent) = node.parent() {
+            unsafe { self.get_node_mut_unchecked(parent) }
+                .local_summary
+                .apply_delta(&delta);
+            node = parent;
+        }
+    }
+
+    fn apply_batch_by_delta(
+        &mut self,
+        edits: &[LeafEdit],
+        update_leaf: &mut dyn FnMut(S, &[LeafEdit]) -> S,
+    ) where
+        S::Summary: DeltaSummary,
+    {
+        self.apply_leaf_edits(
+            NodeIndex::ROOT,
+            edits,
+            update_leaf,
+            Some(|before: &S::Summary, after: &S::Summary| after.delta(before)),
+            S::Summary::apply_delta,
+        );
     }
 
     /// Find an exact existing cut at an absolute position in U without retaining it.
@@ -1068,13 +1100,13 @@ impl<S: TextSegment> Bst<S> {
         unsafe { self.get_node_unchecked(node) }.get_boundary()
     }
 
-    /// Validate both split positions and locate any endpoint cuts in one shared descent.
+    /// Validate both split positions and locate the leaf or endpoint cuts in one descent.
     /// The caller supplies ordered endpoints within the document.
-    pub(crate) fn checked_span_end_cuts<U: TextUnit>(
+    pub(crate) fn locate_deletion<U: TextUnit>(
         &self,
         mut start: u32,
         mut end: u32,
-    ) -> Result<(Option<BoundaryHandle>, Option<BoundaryHandle>), EditError>
+    ) -> Result<DeletionSite, EditError>
     where
         S: BytePosition<U>,
         S::Summary: SizeIn<U>,
@@ -1084,10 +1116,14 @@ impl<S: TextSegment> Bst<S> {
             let entry = unsafe { self.get_node_unchecked(node) };
             let Some(boundary) = entry.get_boundary() else {
                 let leaf = unsafe { entry.leaf_unchecked() };
-                leaf.try_byte_position(start)
+                let first = leaf
+                    .try_byte_position(start)
                     .ok_or(EditError::InvalidSplit)?;
-                leaf.try_byte_position(end).ok_or(EditError::InvalidSplit)?;
-                return Ok((None, None));
+                let last = leaf.try_byte_position(end).ok_or(EditError::InvalidSplit)?;
+                return Ok(DeletionSite::Leaf(LeafEdit {
+                    leaf: node,
+                    bytes: first..last,
+                }));
             };
             let left = node.left();
             let cut = self.subtree_size::<U>(left);
@@ -1108,7 +1144,7 @@ impl<S: TextSegment> Bst<S> {
                 } else {
                     self.checked_endpoint_cut::<U>(node.right(), end - cut)?
                 };
-                return Ok((start_cut, end_cut));
+                return Ok(DeletionSite::Cuts(start_cut, end_cut));
             }
         }
     }
@@ -1651,15 +1687,6 @@ impl<S: TextSegment> Bst<S> {
         size
     }
 
-    fn prefix_summary(&self, index: NodeIndex) -> S::Summary {
-        match index.resolve_contributor() {
-            None => S::Summary::ZERO,
-            Some(contributor) => self
-                .prefix_summary(contributor)
-                .combine(&unsafe { self.get_node_unchecked(contributor) }.local_summary),
-        }
-    }
-
     /// Return the boundary's absolute position in U from the local summaries of its contributors.
     #[inline]
     pub fn resolve_boundary<U: TextUnit>(&self, boundary: BoundaryHandle) -> u32
@@ -1700,7 +1727,25 @@ impl<S: TextSegment> Bst<S> {
     pub fn with_root(segment: S) -> Self {
         let nodes = SlabArray::with_first(Some(Node::new_leaf(segment)));
         let boundaries = SlabPool::new();
-        Self { nodes, boundaries }
+        Self {
+            nodes,
+            boundaries,
+            delta_edits: None,
+        }
+    }
+
+    /// Construct a single-leaf tree that uses additive summary deltas for leaf-local edits.
+    pub fn with_delta_root(segment: S) -> Self
+    where
+        S: DeltaSegment,
+        S::Summary: DeltaSummary,
+    {
+        let mut tree = Self::with_root(segment);
+        tree.delta_edits = Some(DeltaEdits {
+            update_ancestors: Self::update_ancestors_by_delta,
+            apply_batch: Self::apply_batch_by_delta,
+        });
+        tree
     }
 
     /// Acquire one additional logical reference to a live boundary.
@@ -1933,8 +1978,7 @@ impl<S: TextSegment> Bst<S> {
 
     /// Recompute one internal node's local summary and height from its two occupied children.
     fn refresh_node(&mut self, idx: NodeIndex) {
-        let left = unsafe { self.get_node_unchecked(idx.left()) };
-        let right = unsafe { self.get_node_unchecked(idx.right()) };
+        let (left, right) = unsafe { self.get_children_unchecked(idx) };
         let summary = left.local_summary.combine(&right.local_summary);
         let height = 1 + left.height.max(right.height);
         let node = unsafe { self.get_node_mut_unchecked(idx) };
@@ -1944,8 +1988,7 @@ impl<S: TextSegment> Bst<S> {
 
     /// A subdivision preserves local text summaries, so only the height changes.
     fn refresh_height(&mut self, index: NodeIndex) -> bool {
-        let left = unsafe { self.get_node_unchecked(index.left()) };
-        let right = unsafe { self.get_node_unchecked(index.right()) };
+        let (left, right) = unsafe { self.get_children_unchecked(index) };
         let height = 1 + left.height.max(right.height);
         let parent = unsafe { self.get_node_mut_unchecked(index) };
         if parent.height == height {
@@ -2222,7 +2265,7 @@ impl<S: TextSegment> Bst<S> {
     ///
     /// Zero retains the focus; document endpoints use absolute creation. Interior
     /// targets use finger navigation and split a leaf only when no cut exists.
-    fn create_boundary_at_node_offset<U: TextUnit>(
+    pub(crate) fn create_boundary_at_node_offset<U: TextUnit>(
         &mut self,
         origin: NodeIndex,
         offset: i32,
@@ -2630,22 +2673,25 @@ impl<S: TextSegment> Bst<S> {
     where
         S::Summary: SizeIn<U>,
     {
-        loop {
-            let node = unsafe { self.get_node_unchecked(current) };
-            if node.is_leaf() {
-                return (current, position);
-            }
+        let mut node = unsafe { self.get_node_unchecked(current) };
+        while node.is_internal() {
             let left = current.left();
-            let cut = self.subtree_size::<U>(left);
+            let left_node = unsafe { self.get_node_unchecked(left) };
+            let cut = left_node.local_summary.size_in();
             match position.cmp(&cut) {
-                cmp::Ordering::Less => current = left,
+                cmp::Ordering::Less => {
+                    current = left;
+                    node = left_node;
+                }
                 cmp::Ordering::Greater => {
                     position -= cut;
                     current = current.right();
+                    node = unsafe { self.get_node_unchecked(current) };
                 }
                 cmp::Ordering::Equal => return (current, 0),
             }
         }
+        (current, position)
     }
 }
 
@@ -2682,6 +2728,31 @@ impl<S: TextSegment> Bst<S> {
         #[cfg(panic = "abort")]
         unsafe {
             node.unwrap_unchecked()
+        }
+    }
+
+    /// Borrow the two adjacent child slots with one slab lookup.
+    ///
+    /// # Safety
+    /// Both child indices must be representable, allocated and occupied.
+    #[inline]
+    unsafe fn get_children_unchecked(&self, parent: NodeIndex) -> (&Node<S>, &Node<S>) {
+        let (depth, left) = SlabArray::<Option<Node<S>>>::decode_index(parent.left().as_usize());
+        #[cfg(panic = "unwind")]
+        {
+            let slab = self.nodes.get_slab_strict(depth);
+            (
+                slab[left].as_ref().expect("missing BST node"),
+                slab[left + 1].as_ref().expect("missing BST node"),
+            )
+        }
+        #[cfg(panic = "abort")]
+        unsafe {
+            let slab = self.nodes.get_slab_unchecked(depth);
+            (
+                slab.get_unchecked(left).as_ref().unwrap_unchecked(),
+                slab.get_unchecked(left + 1).as_ref().unwrap_unchecked(),
+            )
         }
     }
 
@@ -3321,6 +3392,55 @@ pub trait TextSegment: Sized {
         };
         Self::merge(before, after)
     }
+
+    /// Replace disjoint byte ranges in the original segment with the same content.
+    ///
+    /// Ranges are supplied from right to left. Touching ranges and repeated empty
+    /// ranges are allowed. All endpoints must be legal byte split positions.
+    fn replace_byte_ranges(
+        mut self,
+        ranges: impl DoubleEndedIterator<Item = Range<u32>> + ExactSizeIterator + Clone,
+        replacement: Option<&Self>,
+    ) -> Self
+    where
+        Self: Clone,
+    {
+        let mut suffixes = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            assert!(range.start <= range.end, "replacement bounds are reversed");
+            let (through_end, suffix) = self.split(range.end);
+            (self, _) = through_end.split(range.start);
+            suffixes.push(suffix);
+        }
+        for suffix in suffixes.into_iter().rev() {
+            if let Some(inserted) = replacement {
+                self = Self::merge(self, inserted.clone());
+            }
+            self = Self::merge(self, suffix);
+        }
+        self
+    }
+}
+
+/// Calculate the final byte length of a right-to-left replacement plan.
+pub(crate) fn replacement_byte_len(
+    original: u32,
+    ranges: impl Iterator<Item = Range<u32>>,
+    inserted: u32,
+) -> u32 {
+    let mut size = i64::from(original);
+    let mut right = original;
+    for range in ranges {
+        assert!(
+            range.start <= range.end && range.end <= right,
+            "replacement ranges are out of bounds or overlap"
+        );
+        size = size
+            .checked_add(i64::from(inserted) - i64::from(range.end - range.start))
+            .expect("text size overflow");
+        right = range.start;
+    }
+    u32::try_from(size).expect("text size overflow")
 }
 
 /// A segment mutation capability that also reports the summary delta.
@@ -3414,7 +3534,11 @@ pub trait TextSummary: Clone + AdditiveIdentity {
     }
 }
 
-/// Summary metadata that can report and apply an additive change.
+/// Purely additive summary metadata that can propagate changes to ancestors.
+///
+/// Applying a leaf's delta to an ancestor must yield the same summary as
+/// recombining that ancestor's children. Adding deltas must produce the
+/// combined change from disjoint edits, including opposing changes in a batch.
 pub trait DeltaSummary: TextSummary {
     /// An additive summary change that can be accumulated before application.
     type Delta: AddAssign;
@@ -3468,146 +3592,6 @@ impl Branch for Left {
     const SIBLING_OFFSET: u32 = 0;
 }
 
-/// Implement shared cached-index queries for immutable and mutable boundary sessions.
-macro_rules! session_reads {
-    ($session:ident) => {
-        impl<S: TextSegment> $session<'_, S> {
-            /// Return the focused boundary identity directly from the cached internal node.
-            #[inline]
-            pub fn boundary(&self) -> BoundaryHandle {
-                unsafe {
-                    self.bst
-                        .get_node_unchecked(self.node)
-                        .get_boundary_unchecked()
-                }
-            }
-
-            /// Summary of the entire subtree rooted at the focused boundary.
-            #[inline]
-            pub fn summary(&self) -> &S::Summary {
-                &unsafe { self.bst.get_node_unchecked(self.node) }.local_summary
-            }
-
-            /// Absolute prefix before the focused subtree, rather than before
-            /// its boundary. Computed on first access and cached for the session.
-            /// Use resolve_boundary for the boundary position.
-            #[inline]
-            pub fn offset_summary(&self) -> &S::Summary {
-                self.prefix
-                    .get_or_init(|| self.bst.prefix_summary(self.node))
-            }
-
-            /// Return the focused subtree height; leaves have height zero.
-            #[inline]
-            pub fn height(&self) -> u8 {
-                unsafe { self.bst.get_node_unchecked(self.node) }.height
-            }
-
-            /// Return the boundary's absolute position in U from the local summaries of its contributors.
-            #[inline]
-            pub fn resolve_boundary<U: TextUnit>(&self) -> u32
-            where
-                S::Summary: SizeIn<U>,
-            {
-                self.bst.resolve_boundary_node::<U>(self.node)
-            }
-
-            /// Query exact and strict surrounding boundaries at the retained boundary.
-            pub fn query_boundary<U: TextUnit>(&self) -> BoundaryQueryResult
-            where
-                S::Summary: SizeIn<U>,
-            {
-                self.bst.query_boundary_node::<U>(self.node)
-            }
-
-            /// Query a displacement in U from the boundary using finger navigation where possible.
-            pub fn query_boundary_at_offset<U: TextUnit>(&self, offset: i32) -> BoundaryQueryResult
-            where
-                S::Summary: SizeIn<U>,
-            {
-                self.bst
-                    .query_boundary_node_at_offset::<U>(self.node, offset)
-            }
-
-            /// Only the other boundary needs a handle-to-node lookup.
-            #[inline]
-            pub fn compare_boundary(&self, other: BoundaryHandle) -> cmp::Ordering {
-                self.node.cmp(&self.bst.boundary_node(other))
-            }
-        }
-    };
-}
-
-session_reads!(BstSession);
-session_reads!(BstSessionMut);
-
-impl<S: TextSegment> BstSessionMut<'_, S> {
-    /// Reborrow the session without permitting mutation while the view is used.
-    #[inline]
-    pub fn as_session(&self) -> BstSession<'_, S> {
-        BstSession {
-            bst: self.bst,
-            node: self.node,
-            prefix: OnceLock::new(),
-        }
-    }
-
-    /// Insert on the selected side of the focused boundary. Left moves the
-    /// boundary after the inserted segment; Right leaves it before the segment.
-    pub fn insert_segment<B: Branch>(&mut self, inserted: S) {
-        self.prefix.take();
-        self.bst.insert_beside_cut::<B>(self.node, inserted);
-    }
-
-    /// Create or retain a boundary relative to the current position of the
-    /// focus. The session continues to refer to its original boundary.
-    pub fn create_boundary_at_offset<U: TextUnit>(&mut self, offset: i32) -> BoundaryHandle
-    where
-        S: BytePosition<U>,
-        S::Summary: SizeIn<U>,
-    {
-        self.prefix.take();
-        self.bst
-            .create_boundary_at_node_offset::<U>(self.node, offset)
-    }
-
-    /// Checked insertion beside the focus.
-    pub fn try_insert_segment<B: Branch>(&mut self, inserted: S) -> Result<(), EditError> {
-        self.prefix.take();
-        self.bst.try_insert_beside_cut::<B>(self.node, inserted)
-    }
-
-    /// Checked creation relative to the focus.
-    pub fn try_create_boundary_at_offset<U: TextUnit>(
-        &mut self,
-        offset: i32,
-    ) -> Result<BoundaryHandle, EditError>
-    where
-        S: BytePosition<U>,
-        S::Summary: SizeIn<U>,
-    {
-        self.prefix.take();
-        self.bst
-            .try_create_boundary_at_node_offset::<U>(self.node, offset)
-    }
-
-    /// Acquire one additional reference, owned by the returned handle.
-    pub fn retain_boundary(&mut self) -> BoundaryHandle {
-        let boundary = self.boundary();
-        // SAFETY: This session's occupied focus still owns the cut.
-        unsafe { self.bst.retain_live_boundary(boundary) };
-        boundary
-    }
-
-    /// Release one reference. This consumes the session even if other
-    /// references survive, since the final release can remove its node.
-    pub fn release_boundary(self) {
-        let boundary = self.boundary();
-        // SAFETY: This session's occupied focus still owns the cut.
-        unsafe { self.bst.release_live_boundary_at(boundary, self.node) };
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{BoundaryHandle, Bst, Left, NodeIndex, Right, TextSegment, TextSummary};
@@ -3634,8 +3618,8 @@ mod tests {
             assert!(seen.insert(index), "node visited twice: {index:?}");
             let node = tree.get_node(index).expect("missing child");
             assert_eq!(
-                tree.prefix_summary(index),
-                prefix,
+                tree.prefix_size::<ByteUnit>(index),
+                prefix.size(),
                 "wrong prefix at {index:?}"
             );
             if node.is_leaf() {
@@ -3740,12 +3724,9 @@ mod tests {
             }))
             .is_err()
         );
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| {
-                tree.session_mut(cut)
-                    .insert_segment::<InvalidBranch>(StructuralSegment1D::new(1));
-            }))
-            .is_err()
+        assert_eq!(
+            tree.try_insert_segment_at_boundary::<InvalidBranch>(cut, StructuralSegment1D::new(1)),
+            Err(super::EditError::InvalidBranch)
         );
         assert_tree(&tree, &HashMap::from([(cut, (4, 1))]));
     }
@@ -3808,7 +3789,7 @@ mod tests {
         for position in [4, 7, 14, 18, 21] {
             tree.create_boundary_at_absolute_position::<ByteUnit>(position);
         }
-        let mut cursor = tree.session(focus).boundary_cursor::<ByteUnit>();
+        let mut cursor = tree.boundary_cursor::<ByteUnit>(focus);
         for target in [10, 12, 13, 17, 15, 6, 2, 0, 1, 24, 22, 3, 7, 9] {
             let expected = [0_u32, 4, 7, 10, 14, 18, 21, 24]
                 .into_iter()
@@ -3892,26 +3873,21 @@ mod tests {
         }
     }
 
-    /// A mutable session keeps its original focus while creating cuts and inserting on either side.
+    /// A cut remains live while creating nearby cuts and inserting on either side.
     #[test]
-    fn sessions_reuse_focus_and_release_explicit_references() {
+    fn boundary_edits_keep_focus_and_release_explicit_references() {
         let mut tree = Bst::with_root(StructuralSegment1D::new(10));
         let focus = tree.create_boundary_at_absolute_position::<ByteUnit>(5);
-        let (left, right, end);
-        {
-            let mut session = tree.session_mut(focus);
-            assert_eq!(session.resolve_boundary::<ByteUnit>(), 5);
-            left = session.create_boundary_at_offset::<ByteUnit>(-3);
-            right = session.create_boundary_at_offset::<ByteUnit>(3);
-            session.insert_segment::<Left>(StructuralSegment1D::new(2));
-            assert_eq!(session.as_session().resolve_boundary::<ByteUnit>(), 7);
-            session.insert_segment::<Right>(StructuralSegment1D::new(3));
-            assert_eq!(session.boundary(), focus);
-            assert_eq!(session.resolve_boundary::<ByteUnit>(), 7);
-            end = session.create_boundary_at_offset::<ByteUnit>(8);
-            assert_eq!(session.retain_boundary(), focus);
-        }
-        tree.session_mut(focus).release_boundary();
+        assert_eq!(tree.resolve_boundary::<ByteUnit>(focus), 5);
+        let left = tree.create_boundary_at_offset::<ByteUnit>(focus, -3);
+        let right = tree.create_boundary_at_offset::<ByteUnit>(focus, 3);
+        tree.insert_segment_at_boundary::<Left>(focus, StructuralSegment1D::new(2));
+        assert_eq!(tree.resolve_boundary::<ByteUnit>(focus), 7);
+        tree.insert_segment_at_boundary::<Right>(focus, StructuralSegment1D::new(3));
+        assert_eq!(tree.resolve_boundary::<ByteUnit>(focus), 7);
+        let end = tree.create_boundary_at_offset::<ByteUnit>(focus, 8);
+        tree.retain_boundary(focus);
+        tree.release_boundary(focus);
         let expected = HashMap::from([
             (focus, (7, 1)),
             (left, (2, 1)),
@@ -3927,7 +3903,7 @@ mod tests {
     }
 
     #[test]
-    fn contributor_summary_preserves_text_order_after_an_earlier_edit() {
+    fn boundary_resolves_in_each_unit_after_an_earlier_edit() {
         use crate::{
             model::unit::{CharUnit, Utf16Unit},
             rope::RopeSegment2D,
@@ -3952,20 +3928,14 @@ mod tests {
         assert_eq!(tree.boundary_node(focus).get(), 7);
 
         let check = |tree: &Bst<_>, inserted: &str| {
-            let session = tree.session(focus);
-            let prefix = inserted.to_owned() + &parts[..6].concat();
-            let cut = prefix.clone() + parts[6];
+            let cut = inserted.to_owned() + &parts[..7].concat();
+            assert_eq!(tree.resolve_boundary::<ByteUnit>(focus), cut.len() as u32);
             assert_eq!(
-                session.offset_summary(),
-                &RopeSegment2D::from(prefix).summary()
-            );
-            assert_eq!(session.resolve_boundary::<ByteUnit>(), cut.len() as u32);
-            assert_eq!(
-                session.resolve_boundary::<CharUnit>(),
+                tree.resolve_boundary::<CharUnit>(focus),
                 cut.chars().count() as u32
             );
             assert_eq!(
-                session.resolve_boundary::<Utf16Unit>(),
+                tree.resolve_boundary::<Utf16Unit>(focus),
                 cut.encode_utf16().count() as u32
             );
         };

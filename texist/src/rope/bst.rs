@@ -10,7 +10,10 @@ use unyk::num::AdditiveIdentity;
 
 use crate::{
     anchor::bst::{Anchor, AnchorBst, Pair},
-    bst::{BytePosition, EditError, LineLookup, LineSummary, SizeIn, TextSegment, TextSummary},
+    bst::{
+        BytePosition, EditError, LineLookup, LineSummary, SizeIn, TextSegment, TextSummary,
+        replacement_byte_len,
+    },
     model::{
         AbsolutePosition, BoundsSpan, Extent, LineEnd, LineStart, OffsetSpan, Point,
         ReadTextPosition, ReadTextSpan, Row, TextOffset, TextPosition, TextPositionBatch, TextSpan,
@@ -354,6 +357,28 @@ macro_rules! rope_segment {
                 self.replace_text(range, replacement.as_ref().map_or("", Self::as_str));
                 self
             }
+
+            fn replace_byte_ranges(
+                self,
+                ranges: impl DoubleEndedIterator<Item = Range<u32>> + ExactSizeIterator + Clone,
+                replacement: Option<&Self>,
+            ) -> Self {
+                let inserted = replacement.map_or("", Self::as_str);
+                let len = replacement_byte_len(
+                    self.text.len() as u32,
+                    ranges.clone(),
+                    inserted.len() as u32,
+                );
+                let mut text = String::with_capacity(len as usize);
+                let mut start = 0;
+                for range in ranges.rev() {
+                    text.push_str(&self.text[start..range.start as usize]);
+                    text.push_str(inserted);
+                    start = range.end as usize;
+                }
+                text.push_str(&self.text[start..]);
+                Self { text }
+            }
         }
 
         impl<U: TextUnit> BytePosition<U> for $segment {
@@ -402,12 +427,38 @@ impl RopeSegmentSummary1D {
 impl RopeSegmentSummary2D {
     /// Scan UTF-8 text for total unit counts, LF count, and the trailing row's unit counts.
     fn from_text(text: &str) -> Self {
+        let byte_units = u32::try_from(text.len()).expect("text size overflow");
+        let mut char_units = 0;
+        let mut utf16_units = 0;
+        let mut row = 0;
+        let mut row_start = TextMetadata::default();
+        for (index, byte) in text.bytes().enumerate() {
+            // In valid UTF-8, every non-continuation byte starts one scalar,
+            // and a four-byte lead contributes one additional UTF-16 unit.
+            let scalar = u32::from(byte & 0xc0 != 0x80);
+            char_units += scalar;
+            utf16_units += scalar + u32::from(byte >= 0xf0);
+            if byte == b'\n' {
+                row += 1;
+                row_start = TextMetadata {
+                    byte_units: index as u32 + 1,
+                    char_units,
+                    utf16_units,
+                };
+            }
+        }
         Self {
-            size: TextMetadata::from_text(text),
-            row: text.bytes().filter(|&byte| byte == b'\n').count() as u32,
-            trailing: TextMetadata::from_text(
-                text.rsplit_once('\n').map_or(text, |(_, tail)| tail),
-            ),
+            size: TextMetadata {
+                byte_units,
+                char_units,
+                utf16_units,
+            },
+            row,
+            trailing: TextMetadata {
+                byte_units: byte_units - row_start.byte_units,
+                char_units: char_units - row_start.char_units,
+                utf16_units: utf16_units - row_start.utf16_units,
+            },
         }
     }
 }
@@ -478,9 +529,9 @@ line_lookup!(CharUnit, |text: &str| text.chars().count());
 line_lookup!(Utf16Unit, |text: &str| text.encode_utf16().count());
 
 /// An anchor-aware BST rope with byte, scalar, and UTF-16 length summaries.
-pub type RopeBST1D = AnchorBst<RopeSegment1D>;
+pub type RopeBst1D = AnchorBst<RopeSegment1D>;
 /// An anchor-aware BST rope additionally supporting LF row/column lookup.
-pub type RopeBST2D = AnchorBst<RopeSegment2D>;
+pub type RopeBst2D = AnchorBst<RopeSegment2D>;
 
 // Text supplies all unit and line metadata. Each adapter resolves its inputs
 // and delegates ownership, affinity, and topology changes to the shared edits.
@@ -707,8 +758,8 @@ macro_rules! rope_edits {
     };
 }
 
-rope_edits!(RopeBST1D, RopeSegment1D);
-rope_edits!(RopeBST2D, RopeSegment2D);
+rope_edits!(RopeBst1D, RopeSegment1D);
+rope_edits!(RopeBst2D, RopeSegment2D);
 
 // Select traversal coordinates only for UTF-8 span reads. This does not
 // impose a unit requirement on anchor or pair creation.
