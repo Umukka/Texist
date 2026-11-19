@@ -13,9 +13,8 @@ pub mod structural;
 use crate::{
     bst::{
         BoundaryHandle, BoundaryQueryResult, Bst, BstBoundaryCursor, BytePosition, DeletionSite,
-        DeltaSegment, DeltaSummary, EditError, InsertionSite, LeafEdit, Left, LineLookup,
-        LineSummary, LiveSlots, NodeIndex, ReleaseLiveSlot, Right, SizeIn, TextSegment,
-        TextSummary,
+        DeltaSegment, EditError, InsertionSite, LeafEdit, Left, LineLookup, LineSummary, LiveSlots,
+        NodeIndex, ReleaseLiveSlot, Right, SizeIn, TextSegment,
     },
     model::{
         AbsolutePosition, BoundsSpan, Extent, ExtentBatch, LineEnd, LineStart, OffsetSpan, Point,
@@ -32,6 +31,7 @@ use crate::{
         },
         unit::{ByteUnit, TextUnit},
     },
+    sumtree::{DeltaSummary, Summary},
 };
 use std::{cmp, collections::HashSet, mem::MaybeUninit, num::NonZeroU32, ops::Range, slice};
 use unyk::{
@@ -1290,6 +1290,26 @@ where
     /// Resolve the supplied position to an absolute coordinate in U.
     fn resolve_position(&self, pos: LineEnd) -> AbsolutePosition<U> {
         AbsolutePosition::new(self.bst.resolve_line_end::<U>(pos.row().get()))
+    }
+}
+
+impl<S: TextSegment, U: TextUnit, const MAX_WEIGHT: u32> crate::model::TextLength<U>
+    for AnchorBst<S, MAX_WEIGHT>
+where
+    S::Summary: SizeIn<U>,
+{
+    fn size_in(&self) -> u32 {
+        AnchorBst::size_in::<U>(self)
+    }
+}
+
+impl<S: TextSegment + LineLookup<U>, U: TextUnit, const MAX_WEIGHT: u32>
+    crate::model::VisitRowStarts<U> for AnchorBst<S, MAX_WEIGHT>
+where
+    S::Summary: SizeIn<U> + LineSummary,
+{
+    fn visit_row_starts(&self, rows: Range<u32>, visit: impl FnMut(AbsolutePosition<U>)) {
+        AnchorBst::visit_row_starts::<U>(self, rows, visit);
     }
 }
 

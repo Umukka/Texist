@@ -1,9 +1,9 @@
 [package]
 name = "texist"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Text anchors and ropes backed by a Boundary Subdivision Tree"
+description = "UTF-8 ropes and persistent text anchors for editors"
 license = "Apache-2.0"
 readme = "README.md"
 keywords = ["text", "rope", "anchors", "editor"]
@@ -11,11 +11,14 @@ categories = ["text-processing", "data-structures"]
 repository = "https://codeberg.org/umukka/Texist.git"
 
 [dependencies]
+memchr = "2"
+str_indices = "0.4"
 unyk = { version = "0.3.1", features = ["slab-array", "slab-pool", "small-vec", "rationals", "mem"]}
 
 [dev-dependencies]
 criterion = { version = "=0.5.1", features = ["html_reports"] }
 editor-core = "=0.4.1"
+ropey = "=1.6.1"
 
 [[bench]]
 name = "editor-session-rope"
@@ -23,4 +26,8 @@ harness = false
 
 [[bench]]
 name = "editor-session-anchor"
+harness = false
+
+[[bench]]
+name = "rope-only"
 harness = false

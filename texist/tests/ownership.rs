@@ -3,7 +3,7 @@
 use std::{cell::Cell, rc::Rc};
 use texist::{
     anchor::bst::{Anchor, AnchorBst},
-    bst::{TextSegment, TextSummary},
+    bst::TextSegment,
     model::{
         BoundsSpan,
         anchor::{
@@ -11,6 +11,7 @@ use texist::{
             DestroyAnchor, DestroyPair, PairAffinity, PairAnchors,
         },
     },
+    sumtree::{Segment, Summary},
 };
 use unyk::num::AdditiveIdentity;
 
@@ -27,7 +28,7 @@ impl AdditiveIdentity for Length {
     }
 }
 
-impl TextSummary for Length {
+impl Summary for Length {
     /// Report canonical byte length without a unit-specific trait implementation.
     fn size(&self) -> u32 {
         self.0
@@ -51,15 +52,19 @@ impl Drop for Token {
 /// A segment with no BytePosition or SizeIn implementations.
 struct UnitlessSegment(Vec<Token>);
 
-impl TextSegment for UnitlessSegment {
+impl Segment for UnitlessSegment {
     /// Only canonical byte length is available.
     type Summary = Length;
-    /// The fixture supports an identity mutation.
-    type Mutation = ();
+
     /// Count owned byte tokens.
     fn summary(&self) -> Length {
         Length(self.0.len() as u32)
     }
+}
+
+impl TextSegment for UnitlessSegment {
+    /// The fixture supports an identity mutation.
+    type Mutation = ();
     /// Leave content unchanged for the identity mutation.
     fn mutate(&mut self, (): ()) {}
     /// Transfer tokens to two segments without cloning ownership.
@@ -115,13 +120,16 @@ fn anchor_and_pair_creation_need_no_unit_capabilities() {
 
 struct PanicOnSplit(UnitlessSegment);
 
-impl TextSegment for PanicOnSplit {
+impl Segment for PanicOnSplit {
     type Summary = Length;
-    type Mutation = ();
 
     fn summary(&self) -> Length {
         self.0.summary()
     }
+}
+
+impl TextSegment for PanicOnSplit {
+    type Mutation = ();
 
     fn mutate(&mut self, (): ()) {}
 

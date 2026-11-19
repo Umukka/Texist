@@ -9,3 +9,4 @@ pub mod anchor;
 pub mod bst;
 pub mod model;
 pub mod rope;
+pub mod sumtree;

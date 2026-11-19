@@ -1,4 +1,4 @@
-//! Position/span representations, batches, and text-reading capabilities.
+//! Position and span representations, batches, and text model capabilities.
 //!
 //! Units describe coordinates, not storage. Constructors generally store coordinates
 //! without checking document bounds; models resolve and validate them when needed.
@@ -6,7 +6,13 @@
 //! An extent is both an offset position and the span from its base to that position.
 
 pub mod anchor;
+mod edit;
 pub mod unit;
+
+pub use edit::{
+    BatchTextEditError, DeleteTextError, EditText, InsertTextError, ReplaceTextError, TextEdit,
+    TextEditBatch,
+};
 
 use std::{marker::PhantomData, ops::Range, slice};
 use unit::TextUnit;
@@ -26,6 +32,18 @@ pub trait ReadTextPosition<P: TextPosition, U: TextUnit> {
     /// Resolve pos in U and read the unit beginning there. EOF has no unit
     /// to read. UTF-16 reads can select either surrogate of a scalar value.
     fn read_position(&self, pos: P) -> U;
+}
+
+/// Measure document length in the selected coordinate unit.
+pub trait TextLength<U: TextUnit> {
+    fn size_in(&self) -> u32;
+}
+
+/// Visit the starts of consecutive LF-delimited rows in the selected unit.
+pub trait VisitRowStarts<U: TextUnit> {
+    /// Visit a valid half-open range of zero-based rows in document order.
+    /// Row zero starts at zero. A final LF is followed by an empty row.
+    fn visit_row_starts(&self, rows: Range<u32>, visit: impl FnMut(AbsolutePosition<U>));
 }
 
 /// A position representation with a corresponding batch representation.

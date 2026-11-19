@@ -10,9 +10,10 @@ use crate::model::{
     TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
     anchor::{
         AnchorAffinity, AnchorHandle, AnchorModel, BatchCreateAnchors, BatchCreatePairs,
-        CoincidentAnchorAccess, CoincidentAnchorsHandle, CreateAnchor, CreatePair, DestroyAnchor,
-        DestroyPair, PairAffinity, PairAnchors, PairHandle, PositionOperations, PositionResolution,
-        SpanResolution, StructuralEdit, StructuralSpanEdit,
+        BatchStructuralEditError, CoincidentAnchorAccess, CoincidentAnchorsHandle, CreateAnchor,
+        CreatePair, DestroyAnchor, DestroyPair, PairAffinity, PairAnchors, PairHandle,
+        PositionOperations, PositionResolution, SpanResolution, StructuralEdit,
+        StructuralEditError, StructuralSpanEdit,
     },
     unit::ByteUnit,
 };
@@ -178,6 +179,51 @@ impl std::fmt::Display for EditError {
 }
 
 impl std::error::Error for EditError {}
+
+impl From<EditError> for crate::bst::EditError {
+    fn from(error: EditError) -> Self {
+        match error {
+            EditError::OutOfBounds => Self::OutOfBounds,
+            EditError::SizeOverflow => Self::SizeOverflow,
+            EditError::OverlappingEdits => Self::OverlappingEdits,
+            EditError::InvalidHandle => Self::InvalidHandle,
+            EditError::PairOwnedAnchor => Self::PairOwnedAnchor,
+        }
+    }
+}
+
+impl<M: ChunkModel> crate::model::TextLength<ByteUnit> for Chunked<M> {
+    fn size_in(&self) -> u32 {
+        self.size()
+    }
+}
+
+impl<M: ChunkModel> StructuralSpanEdit<ByteUnit> for Chunked<M> {
+    fn collapse_span(&mut self, span: Bounds, inserted: Size) -> Result<(), StructuralEditError> {
+        self.try_replace(span, inserted)
+            .map_err(structural_edit_error)
+    }
+
+    fn batch_collapse_spans(
+        &mut self,
+        spans: &impl TextSpanBatch<Member = Bounds>,
+        inserted: Size,
+    ) -> Result<(), BatchStructuralEditError> {
+        self.try_batch_replace(spans, inserted)
+            .map_err(|error| match error {
+                EditError::OverlappingEdits => BatchStructuralEditError::OverlappingEdits,
+                error => BatchStructuralEditError::Edit(structural_edit_error(error)),
+            })
+    }
+}
+
+fn structural_edit_error(error: EditError) -> StructuralEditError {
+    match error {
+        EditError::OutOfBounds => StructuralEditError::OutOfBounds,
+        EditError::SizeOverflow => StructuralEditError::SizeOverflow,
+        _ => unreachable!("unexpected error from an absolute length-only edit: {error}"),
+    }
+}
 
 impl<M: ChunkModel> Chunked<M> {
     /// Partition `size` bytes into chunks of at most `initial_chunk_size`.
@@ -623,23 +669,6 @@ where
     ) {
         let edits = (0..positions.len())
             .map(|i| normalized(offset_span(self.resolve_position(positions.get(i)), offset)))
-            .collect();
-        self.replace_batch(edits, inserted)
-            .unwrap_or_else(|error| panic!("{error}"));
-    }
-}
-
-impl<M: ChunkModel, S: TextSpan> StructuralSpanEdit<S, ByteUnit> for Chunked<M>
-where
-    Self: SpanResolution<S, ByteUnit>,
-{
-    fn collapse_span(&mut self, span: S, inserted: Size) {
-        self.replace(span, inserted);
-    }
-
-    fn batch_collapse_spans(&mut self, spans: &S::Batch, inserted: Size) {
-        let edits = (0..spans.len())
-            .map(|i| normalized(self.resolve_span(spans.get(i))))
             .collect();
         self.replace_batch(edits, inserted)
             .unwrap_or_else(|error| panic!("{error}"));

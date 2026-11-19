@@ -8,9 +8,10 @@ use crate::model::{
     TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
     anchor::{
         AnchorAffinity, AnchorHandle, AnchorModel, BatchCreateAnchors, BatchCreatePairs,
-        CoincidentAnchorAccess, CoincidentAnchorsHandle, CreateAnchor, CreatePair, DestroyAnchor,
-        DestroyPair, PairAffinity, PairAnchors, PairHandle, PositionOperations, PositionResolution,
-        SpanResolution, StructuralEdit, StructuralSpanEdit,
+        BatchStructuralEditError, CoincidentAnchorAccess, CoincidentAnchorsHandle, CreateAnchor,
+        CreatePair, DestroyAnchor, DestroyPair, PairAffinity, PairAnchors, PairHandle,
+        PositionOperations, PositionResolution, SpanResolution, StructuralEdit,
+        StructuralEditError, StructuralSpanEdit,
     },
     unit::ByteUnit,
 };
@@ -104,6 +105,39 @@ impl std::fmt::Display for EditError {
 }
 
 impl std::error::Error for EditError {}
+
+impl crate::model::TextLength<ByteUnit> for Apl {
+    fn size_in(&self) -> u32 {
+        self.size()
+    }
+}
+
+impl StructuralSpanEdit<ByteUnit> for Apl {
+    fn collapse_span(&mut self, span: Bounds, inserted: Size) -> Result<(), StructuralEditError> {
+        self.try_replace(span, inserted)
+            .map_err(structural_edit_error)
+    }
+
+    fn batch_collapse_spans(
+        &mut self,
+        spans: &impl TextSpanBatch<Member = Bounds>,
+        inserted: Size,
+    ) -> Result<(), BatchStructuralEditError> {
+        self.try_batch_replace(spans, inserted)
+            .map_err(|error| match error {
+                EditError::OverlappingEdits => BatchStructuralEditError::OverlappingEdits,
+                error => BatchStructuralEditError::Edit(structural_edit_error(error)),
+            })
+    }
+}
+
+fn structural_edit_error(error: EditError) -> StructuralEditError {
+    match error {
+        EditError::OutOfBounds => StructuralEditError::OutOfBounds,
+        EditError::SizeOverflow => StructuralEditError::SizeOverflow,
+        _ => unreachable!("unexpected error from an absolute length-only edit: {error}"),
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Edit {
@@ -585,23 +619,6 @@ where
                 Position::new(end),
             )));
         }
-        self.replace_edits(edits, inserted)
-            .unwrap_or_else(|error| panic!("{error}"));
-    }
-}
-
-impl<S: TextSpan> StructuralSpanEdit<S, ByteUnit> for Apl
-where
-    Self: SpanResolution<S, ByteUnit>,
-{
-    fn collapse_span(&mut self, span: S, inserted: Size) {
-        self.replace(span, inserted);
-    }
-
-    fn batch_collapse_spans(&mut self, spans: &S::Batch, inserted: Size) {
-        let edits = (0..spans.len())
-            .map(|i| Edit::from_bounds(self.resolve_span(spans.get(i))))
-            .collect();
         self.replace_edits(edits, inserted)
             .unwrap_or_else(|error| panic!("{error}"));
     }

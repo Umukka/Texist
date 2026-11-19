@@ -9,14 +9,14 @@ use texist::{
     },
     bst::{BytePosition, SizeIn},
     model::{
-        AbsolutePosition, BoundsSpan, PositionArrayBatch, ReadTextSpan, Row,
+        AbsolutePosition, BoundsSpan, Point, PositionArrayBatch, ReadTextSpan, Row,
         SortedAbsolutePositionBatch, SpanArrayBatch, TextOffset, TextSize,
         anchor::{
             AnchorAffinity, AnchorHandle, BatchCreateAnchors, PositionResolution, StructuralEdit,
         },
         unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
     },
-    rope::RopeBst2D,
+    rope::{ChunkedAplSumTreeRope, RopeBst2D, SumTreeRope},
 };
 
 use super::trace::{Edit, Trace};
@@ -82,11 +82,21 @@ fn create_anchors<U: TextUnit, S: BytePosition<U>, const MAX_WEIGHT: u32>(
 where
     S::Summary: SizeIn<U>,
 {
-    let mut ids: Vec<_> = (0..trace.anchors.len()).collect();
-    ids.sort_unstable_by_key(|&id| trace.anchors[id]);
+    create_anchors_at::<U, S, MAX_WEIGHT>(model, &trace.anchors)
+}
+
+fn create_anchors_at<U: TextUnit, S: BytePosition<U>, const MAX_WEIGHT: u32>(
+    model: &mut AnchorBst<S, MAX_WEIGHT>,
+    positions: &[usize],
+) -> Vec<Anchor>
+where
+    S::Summary: SizeIn<U>,
+{
+    let mut ids: Vec<_> = (0..positions.len()).collect();
+    ids.sort_unstable_by_key(|&id| positions[id]);
     let batch = SortedAbsolutePositionBatch::from_sorted(
         ids.iter()
-            .map(|&id| AbsolutePosition::<U>::new(trace.anchors[id] as u32))
+            .map(|&id| AbsolutePosition::<U>::new(positions[id] as u32))
             .collect(),
     );
     let mut sorted = vec![Anchor::START_SENTINEL; ids.len()];
@@ -96,6 +106,15 @@ where
         anchors[id] = handle;
     }
     anchors
+}
+
+fn char_positions_to_bytes(text: &str, positions: &[usize]) -> Vec<usize> {
+    let boundaries: Vec<_> = text
+        .char_indices()
+        .map(|(byte, _)| byte)
+        .chain([text.len()])
+        .collect();
+    positions.iter().map(|&at| boundaries[at]).collect()
 }
 
 fn updated_line_count(lines: usize, edits: &[Edit], added_lines: usize) -> usize {
@@ -109,7 +128,7 @@ pub struct TexistAnchor {
 }
 
 impl Backend for TexistAnchor {
-    const NAME: &'static str = "texist";
+    const NAME: &'static str = "texist_anchor_bst";
     const HANDLE_LOOKUP: bool = true;
     const STORES_TEXT: bool = false;
 
@@ -257,7 +276,7 @@ impl Texist {
 }
 
 impl Backend for Texist {
-    const NAME: &'static str = "texist";
+    const NAME: &'static str = "texist_rope_bst";
     const HANDLE_LOOKUP: bool = true;
     const STORES_TEXT: bool = true;
     fn new(trace: &Trace) -> Self {
@@ -330,6 +349,109 @@ impl Backend for Texist {
         let at: AbsolutePosition<Utf16Unit> = self.rope.resolve_position(
             texist::model::Point::new(Row::new(row as u32), column as u32),
         );
+        at.raw as usize
+    }
+
+    fn line_count(&self) -> usize {
+        self.line_count
+    }
+}
+
+pub struct TexistSumTreeRope {
+    rope: ChunkedAplSumTreeRope,
+    anchors: Vec<ChunkedAplAnchor>,
+    line_count: usize,
+}
+
+impl TexistSumTreeRope {
+    pub fn resolve_byte(&self, id: usize) -> AbsolutePosition<ByteUnit> {
+        self.rope
+            .try_resolve_byte_anchor(self.anchors[id])
+            .expect("live anchor")
+    }
+}
+
+impl Backend for TexistSumTreeRope {
+    const NAME: &'static str = "texist_sumtree_chunked_apl";
+    const HANDLE_LOOKUP: bool = true;
+    const STORES_TEXT: bool = true;
+
+    fn new(trace: &Trace) -> Self {
+        let byte_anchors = char_positions_to_bytes(&trace.text, &trace.anchors);
+        let text = SumTreeRope::from_text(trace.text.clone());
+        let mut model = Chunked::<Apl>::with_size(trace.text.len() as u32, 1024);
+        let positions = PositionArrayBatch(
+            byte_anchors
+                .into_iter()
+                .map(|at| AbsolutePosition::<ByteUnit>::new(at as u32))
+                .collect(),
+        );
+        let mut anchors = vec![ChunkedAplAnchor::START_SENTINEL; trace.anchors.len()];
+        model.batch_create_anchors(&positions, &mut anchors, AnchorAffinity::After);
+        let rope = ChunkedAplSumTreeRope::with_anchors(text, model);
+        Self {
+            rope,
+            anchors,
+            line_count: trace.lines,
+        }
+    }
+
+    fn edit(
+        &mut self,
+        edits: &[Edit],
+        text: &str,
+        _: usize,
+        added_lines: usize,
+        retired: Range<usize>,
+    ) {
+        if let [edit] = edits {
+            self.rope
+                .try_replace(span(edit.chars.start, edit.chars.end), text)
+                .unwrap();
+        } else {
+            let spans = SpanArrayBatch(
+                edits
+                    .iter()
+                    .map(|edit| span(edit.chars.start, edit.chars.end))
+                    .collect(),
+            );
+            self.rope.try_batch_replace(&spans, text).unwrap();
+        }
+        self.anchors[retired].fill(ChunkedAplAnchor::START_SENTINEL);
+        self.line_count = updated_line_count(self.line_count, edits, added_lines);
+    }
+
+    fn resolve(&self, id: usize) -> usize {
+        let at: Position = self.rope.resolve_position(self.anchors[id]);
+        at.raw as usize
+    }
+
+    fn lines(&self, rows: Range<usize>, out: &mut Vec<usize>) {
+        self.rope
+            .visit_row_starts::<CharUnit>(rows.start as u32..rows.end as u32, |at| {
+                out.push(at.raw as usize)
+            });
+    }
+
+    fn len(&self) -> usize {
+        self.rope.size_in::<CharUnit>() as usize
+    }
+
+    fn text(&self, range: Range<usize>) -> String {
+        self.rope.read_span(span(range.start, range.end))
+    }
+
+    fn point(&self, row: usize, column: usize) -> usize {
+        let at: Position = self
+            .rope
+            .resolve_position(Point::new(Row::new(row as u32), column as u32));
+        at.raw as usize
+    }
+
+    fn utf16_point(&self, row: usize, column: usize) -> usize {
+        let at: AbsolutePosition<Utf16Unit> = self
+            .rope
+            .resolve_position(Point::new(Row::new(row as u32), column as u32));
         at.raw as usize
     }
 

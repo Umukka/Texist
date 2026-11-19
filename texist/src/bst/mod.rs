@@ -10,6 +10,8 @@
 //! Callers can explicitly rebalance the whole tree.
 
 use crate::model::{anchor::AnchorAffinity, unit::TextUnit};
+pub use crate::sumtree::{DeltaSummary, Summary as TextSummary};
+use crate::sumtree::{Segment, Summary};
 use std::{
     cmp,
     collections::HashSet,
@@ -1999,18 +2001,12 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         self.take_subtree_in_order(index.right(), entries);
     }
 
-    fn complete_left_len(nodes: usize) -> usize {
-        let half_level = 1 << (nodes.ilog2() - 1);
-        let last_level = nodes - (2 * half_level - 1);
-        half_level - 1 + last_level.min(half_level)
-    }
-
     fn install_complete_subtree(&mut self, index: NodeIndex, entries: &mut [Option<Node<S>>]) {
         if entries.len() == 1 {
             *unsafe { self.nodes.live_slot_mut(index.as_usize()) } = entries[0].take();
             return;
         }
-        let left_count = Self::complete_left_len(entries.len());
+        let left_count = complete_left_len(entries.len());
         let (left, rest) = entries.split_at_mut(left_count);
         let (entry, right) = rest.split_first_mut().unwrap();
         let node = entry.take().unwrap();
@@ -2301,7 +2297,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 checked_boundary_count(group.len())?;
                 cuts += 1;
             }
-            Self::sorted_subtree_highest_slot(root, cuts)?;
+            root.complete_highest_slot(cuts)?;
             if !text.split_positions_are_valid(positions.iter().map(|&position| position - prefix))
             {
                 return Err(EditError::InvalidSplit);
@@ -2311,18 +2307,6 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     }
 
     /// The complete shape fills its final level from the left, even below a nonroot slot.
-    fn sorted_subtree_highest_slot(root: NodeIndex, cuts: usize) -> Result<usize, EditError> {
-        let nodes = 2 * cuts as u64 + 1;
-        let height = nodes.ilog2();
-        if root.get().ilog2() + height >= u32::BITS {
-            return Err(EditError::NodeIndexOverflow);
-        }
-        let first = 1_u64 << height;
-        let highest = (u64::from(root.get()) << height) + nodes - first;
-        let highest = u32::try_from(highest).map_err(|_| EditError::NodeIndexOverflow)?;
-        Ok(highest as usize)
-    }
-
     /// Create or retain a subdivision at a signed displacement in U from the focused boundary.
     ///
     /// The returned handle owns one reference; the focus itself is unchanged.
@@ -2528,7 +2512,8 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 checked_boundary_count(group.len()).expect("boundary reference count overflow")
             })
             .collect();
-        let highest = Self::sorted_subtree_highest_slot(root, counts.len())
+        let highest = root
+            .complete_highest_slot(counts.len())
             .unwrap_or_else(|error| panic!("{error}"));
         let segment = unsafe { self.get_node_unchecked(root).leaf_unchecked() };
         let mut bytes = Vec::with_capacity(counts.len());
@@ -2588,7 +2573,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         if cuts.is_empty() {
             return Node::new_leaf(pieces.next().expect("missing leaf segment"));
         }
-        let middle = cuts.start + (Self::complete_left_len(2 * cuts.len() + 1) - 1) / 2;
+        let middle = cuts.start + (complete_left_len(2 * cuts.len() + 1) - 1) / 2;
         let count = count_at(middle);
         let boundary = self.allocate_cut(root, count);
 
@@ -2639,12 +2624,14 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 
         let added: usize = plans.iter().map(|(_, cuts)| cuts.len()).sum();
         let cuts = self.boundaries.len() + added;
-        let compact = Self::sorted_subtree_highest_slot(NodeIndex::ROOT, cuts)?;
+        let compact = NodeIndex::ROOT.complete_highest_slot(cuts)?;
         // In the implicit layout, deep hot leaves can otherwise allocate
         // exponentially many vacant slots. Repack before allocating them.
         let slot_budget = compact.saturating_mul(8).max(63);
         let highest = plans.iter().try_fold(0, |highest, (index, cuts)| {
-            Self::sorted_subtree_highest_slot(*index, cuts.len()).map(|slot| highest.max(slot))
+            index
+                .complete_highest_slot(cuts.len())
+                .map(|slot| highest.max(slot))
         });
         match highest {
             Ok(highest) if highest <= slot_budget => {
@@ -2681,22 +2668,9 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             return;
         }
         let segment = unsafe { node.leaf_unchecked() };
-        let mut cuts = Vec::with_capacity(((node.weight() - 1) / MAX_WEIGHT) as usize);
-        let mut start = 0;
-        while node.weight() - start > MAX_WEIGHT {
-            let remaining = node.weight() - start;
-            let target = start + remaining.div_ceil(remaining.div_ceil(MAX_WEIGHT));
-            let mut cut = segment.split_before(target);
-            if cut <= start {
-                cut = segment.split_before(start + MAX_WEIGHT);
-            }
-            assert!(
-                (start + 1..=start + MAX_WEIGHT).contains(&cut),
-                "no legal storage split"
-            );
-            cuts.push(cut);
-            start = cut;
-        }
+        let cuts = crate::sumtree::split_offsets(node.weight(), MAX_WEIGHT, |cut| {
+            segment.split_before(cut)
+        });
         plans.push((index, cuts));
     }
 
@@ -3366,9 +3340,27 @@ impl PartialOrd for NodeIndex {
     }
 }
 
+pub(crate) fn complete_left_len(nodes: usize) -> usize {
+    let half_level = 1 << (nodes.ilog2() - 1);
+    let last_level = nodes - (2 * half_level - 1);
+    half_level - 1 + last_level.min(half_level)
+}
+
 impl NodeIndex {
+    pub(crate) fn complete_highest_slot(self, cuts: usize) -> Result<usize, EditError> {
+        let nodes = 2 * cuts as u64 + 1;
+        let height = nodes.ilog2();
+        if self.get().ilog2() + height >= u32::BITS {
+            return Err(EditError::NodeIndexOverflow);
+        }
+        let first = 1_u64 << height;
+        let highest = (u64::from(self.get()) << height) + nodes - first;
+        let highest = u32::try_from(highest).map_err(|_| EditError::NodeIndexOverflow)?;
+        Ok(highest as usize)
+    }
+
     /// The root topology index, 1.
-    const ROOT: Self = Self::new_const::<1>();
+    pub(crate) const ROOT: Self = Self::new_const::<1>();
 
     /// Test whether this topology index is an ancestor of, or equal to, other, without checking occupancy.
     fn is_ancestor_of(self, other: Self) -> bool {
@@ -3409,13 +3401,13 @@ impl NodeIndex {
 
     /// Return the raw stored coordinate or identity.
     #[inline]
-    const fn get(self) -> u32 {
+    pub(crate) const fn get(self) -> u32 {
         self.0.get()
     }
 
     /// Convert the raw handle/index to the corresponding slab lookup index.
     #[inline]
-    const fn as_usize(self) -> usize {
+    pub(crate) const fn as_usize(self) -> usize {
         self.get() as usize
     }
 
@@ -3427,7 +3419,7 @@ impl NodeIndex {
 
     /// Return the parent index, or None for the root.
     #[inline]
-    fn parent(self) -> Option<Self> {
+    pub(crate) fn parent(self) -> Option<Self> {
         Self::new(self.get() / 2)
     }
 
@@ -3444,7 +3436,7 @@ impl NodeIndex {
 
     /// Compute the left child index; the caller must keep child indices representable in u32.
     #[inline]
-    const fn left(self) -> Self {
+    pub(crate) const fn left(self) -> Self {
         #[cfg(panic = "unwind")]
         assert!(self.get() <= u32::MAX / 2, "node index overflow");
         unsafe { Self::new_unchecked(self.get() * 2) }
@@ -3452,7 +3444,7 @@ impl NodeIndex {
 
     /// Compute the right child index; the caller must keep child indices representable in u32.
     #[inline]
-    const fn right(self) -> Self {
+    pub(crate) const fn right(self) -> Self {
         #[cfg(panic = "unwind")]
         assert!(self.get() <= u32::MAX / 2, "node index overflow");
         unsafe { Self::new_unchecked(self.get() * 2 + 1) }
@@ -3460,7 +3452,7 @@ impl NodeIndex {
 
     /// Test the encoded left-child parity; does not verify occupancy.
     #[inline]
-    const fn is_left(self) -> bool {
+    pub(crate) const fn is_left(self) -> bool {
         self.get() % 2 == 0
     }
 
@@ -3472,7 +3464,7 @@ impl NodeIndex {
 
     /// Compute the child chosen by B; the caller must keep its index representable in u32.
     #[inline]
-    const fn branch<B: Branch>(self) -> Self {
+    pub(crate) const fn branch<B: Branch>(self) -> Self {
         #[cfg(panic = "unwind")]
         assert!(self.get() <= u32::MAX / 2, "node index overflow");
         unsafe { Self::new_unchecked(self.get() * 2 + B::SIBLING_OFFSET) }
@@ -3641,17 +3633,13 @@ impl NodeIndex {
 ///
 /// Splits use byte offsets in canonical storage. Splitting and merging must preserve
 /// text order and agree with summary composition; empty segments are permitted.
-pub trait TextSegment: Sized {
+pub trait TextSegment: Segment + Sized {
     /// Smallest supported bounded leaf size, in bytes.
     const MIN_LEAF_WEIGHT: u32 = 1;
 
-    /// Composable metadata representing this segment's content.
-    type Summary: TextSummary;
     /// The segment-specific mutation payload; its offsets and replacement data are defined by the implementation.
     type Mutation;
 
-    /// Return the segment's current composable metadata.
-    fn summary(&self) -> Self::Summary;
     /// Apply the segment-specific mutation and keep its summary consistent with its new content.
     fn mutate(&mut self, mutation: Self::Mutation);
     /// Consume a segment and split it at a valid byte boundary, preserving order and allowing empty halves.
@@ -3837,48 +3825,14 @@ pub trait LineLookup<U: TextUnit>: TextSegment {
     }
 }
 
-/// Composable metadata for ordered segment concatenation.
-///
-/// ZERO represents empty text. combine must be associative and preserve operand
-/// order. size reports canonical byte length, used for storage and subtree weight.
-pub trait TextSummary: Clone + AdditiveIdentity {
-    /// Return canonical byte length.
-    fn size(&self) -> u32;
-    /// Compose summaries in left-to-right text order without inspecting the represented text.
-    fn combine(&self, other: &Self) -> Self;
-
-    /// Whether the complete summaries are interchangeable in prefix composition.
-    ///
-    /// Implementations may return false conservatively. Returning true allows
-    /// the tree to skip refreshing unaffected ancestor summaries.
-    fn same_summary(&self, _other: &Self) -> bool {
-        false
-    }
-}
-
-/// Purely additive summary metadata that can propagate changes to ancestors.
-///
-/// Applying a leaf's delta to an ancestor must yield the same summary as
-/// recombining that ancestor's children. Adding deltas must produce the
-/// combined change from disjoint edits, including opposing changes in a batch.
-pub trait DeltaSummary: TextSummary {
-    /// An additive summary change that can be accumulated before application.
-    type Delta: AddAssign;
-
-    /// Return this summary's additive difference from other.
-    fn delta(&self, other: &Self) -> Self::Delta;
-    /// Apply an additive summary change; the 1D structural implementation saturates its byte length.
-    fn apply_delta(&mut self, delta: &Self::Delta);
-}
-
 /// The text length represented by a summary, measured in U.
-pub trait SizeIn<U: TextUnit>: TextSummary {
+pub trait SizeIn<U: TextUnit>: Summary {
     /// Return the represented length in U.
     fn size_in(&self) -> u32;
 }
 
 /// Line-break counts that compose across adjacent fragments of a logical line.
-pub trait LineSummary: TextSummary {
+pub trait LineSummary: Summary {
     /// Counts line breaks, so concatenating fragments of a line adds no row.
     fn line_breaks(&self) -> u32;
 }
@@ -3916,7 +3870,7 @@ impl Branch for Left {
 
 #[cfg(test)]
 mod tests {
-    use super::{BoundaryHandle, Bst, Left, NodeIndex, Right, TextSegment, TextSummary};
+    use super::{BoundaryHandle, Bst, Left, NodeIndex, Right, Segment, Summary};
     use crate::{
         anchor::bst::structural::StructuralSegment1D, model::unit::ByteUnit, rope::RopeSegment1D,
     };
@@ -3994,10 +3948,14 @@ mod tests {
         fn walk(
             tree: &Bst<StructuralSegment1D>,
             index: NodeIndex,
-            prefix: <StructuralSegment1D as TextSegment>::Summary,
+            prefix: <StructuralSegment1D as crate::sumtree::Segment>::Summary,
             seen: &mut HashSet<NodeIndex>,
             expected: &HashMap<BoundaryHandle, (u32, usize)>,
-        ) -> (<StructuralSegment1D as TextSegment>::Summary, u8, usize) {
+        ) -> (
+            <StructuralSegment1D as crate::sumtree::Segment>::Summary,
+            u8,
+            usize,
+        ) {
             assert!(seen.insert(index), "node visited twice: {index:?}");
             let node = tree.get_node(index).expect("missing child");
             assert_eq!(

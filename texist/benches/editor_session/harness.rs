@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use backend::{Backend, ChunkedApl, Core, Texist, TexistAnchor};
+use backend::{Backend, ChunkedApl, Core, Texist, TexistAnchor, TexistSumTreeRope};
 use criterion::{BatchSize, Criterion, PlottingBackend, Throughput};
 use replay::Replay;
 use trace::{Case, Session, Trace};
@@ -159,6 +159,67 @@ fn resolve_features<B: Backend>(criterion: &mut Criterion, suite: &str, trace: &
     group.finish();
 }
 
+fn resolve_feature_stages(criterion: &mut Criterion, suite: &str, trace: &Trace) {
+    use texist::{
+        model::{AbsolutePosition, anchor::PositionResolution, unit::CharUnit},
+        rope::SumTreeRope,
+    };
+
+    let anchored = TexistSumTreeRope::new(trace);
+    let text = SumTreeRope::from_text(trace.text.as_str());
+    let ids: Vec<_> = trace
+        .features
+        .iter()
+        .flat_map(|f| [f.symbol, f.fold.0, f.fold.1, f.diagnostic.0, f.diagnostic.1])
+        .collect();
+    let bytes: Vec<_> = ids.iter().map(|&id| anchored.resolve_byte(id)).collect();
+    for (&id, &byte) in ids.iter().zip(&bytes) {
+        let scalar: AbsolutePosition<CharUnit> = text.resolve_position(byte);
+        assert_eq!(scalar.raw as usize, anchored.resolve(id));
+    }
+
+    let mut group = criterion.benchmark_group(format!("{suite}_feature_resolution_stages"));
+    group.throughput(Throughput::Elements(ids.len() as u64));
+    group.bench_function("chunked_apl_anchor_to_byte", |b| {
+        b.iter(|| {
+            for &id in black_box(&ids) {
+                black_box(anchored.resolve_byte(id));
+            }
+        })
+    });
+    group.bench_function("sumtree_byte_to_scalar", |b| {
+        b.iter(|| {
+            for &byte in black_box(&bytes) {
+                let scalar: AbsolutePosition<CharUnit> = text.resolve_position(byte);
+                black_box(scalar);
+            }
+        })
+    });
+    for endpoints in bytes.chunks_exact(5) {
+        for pair in [&endpoints[1..3], &endpoints[3..5]] {
+            let both =
+                PositionResolution::<_, CharUnit>::resolve_position_pair(&text, pair[0], pair[1]);
+            assert_eq!(both.start, text.resolve_position(pair[0]));
+            assert_eq!(both.end, text.resolve_position(pair[1]));
+        }
+    }
+    group.bench_function("sumtree_byte_to_scalar_pairs", |b| {
+        b.iter(|| {
+            for endpoints in black_box(&bytes).chunks_exact(5) {
+                black_box(PositionResolution::<_, CharUnit>::resolve_position(
+                    &text,
+                    endpoints[0],
+                ));
+                for pair in [&endpoints[1..3], &endpoints[3..5]] {
+                    black_box(PositionResolution::<_, CharUnit>::resolve_position_pair(
+                        &text, pair[0], pair[1],
+                    ));
+                }
+            }
+        })
+    });
+}
+
 fn durations(label: &str, samples: &mut [Duration]) {
     if samples.is_empty() {
         println!("  {label}: n=0");
@@ -233,13 +294,13 @@ fn profile<B: Backend>(case: Case, trace: &Trace, viewport: usize) {
 
 pub fn run<const ANCHOR_ONLY: bool>() {
     if ANCHOR_ONLY {
-        run_pair::<TexistAnchor, Core<false>>("editor-session-anchor");
+        run_pair::<TexistAnchor, Core<false>>("editor-session-anchor", true);
     } else {
-        run_pair::<Texist, Core<true>>("editor-session-rope");
+        run_pair::<Texist, Core<true>>("editor-session-rope", false);
     }
 }
 
-fn run_pair<A: Backend, B: Backend>(suite: &str) {
+fn run_pair<A: Backend, B: Backend>(suite: &str, anchor_only: bool) {
     let args: Vec<_> = std::env::args().collect();
     let validate_only = args.iter().any(|arg| arg == "--validate");
     let profile_only = args.iter().any(|arg| arg == "--profile-session");
@@ -350,6 +411,29 @@ fn run_pair<A: Backend, B: Backend>(suite: &str) {
                 resolve_features::<B>(criterion, suite, trace);
                 if !A::STORES_TEXT {
                     resolve_features::<ChunkedApl>(criterion, suite, trace);
+                }
+            }
+        }
+    }
+    if !anchor_only {
+        for (case, trace) in &validated {
+            let case = *case;
+            eprintln!("Validating {} with sumtree / chunked APL rope", case.name);
+            validate::validate::<TexistSumTreeRope, B>(trace, case.policy, viewport);
+            if profile_only {
+                profile::<TexistSumTreeRope>(case, trace, viewport);
+            }
+            if let Some(criterion) = &mut criterion {
+                bench::<TexistSumTreeRope>(criterion, suite, case, trace, viewport);
+                if matches!(
+                    case.name,
+                    "coding_small" | "structural_medium" | "navigation_large"
+                ) {
+                    startup::<TexistSumTreeRope>(criterion, suite, case, trace, viewport);
+                }
+                if case.name == "navigation_large" {
+                    resolve_features::<TexistSumTreeRope>(criterion, suite, trace);
+                    resolve_feature_stages(criterion, suite, trace);
                 }
             }
         }

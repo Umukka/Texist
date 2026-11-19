@@ -319,13 +319,86 @@ pub trait StructuralEdit<P: TextPosition, U: TextUnit>: AnchorModel {
     ) -> ();
 }
 
-/// Replace span selections using length-only structural metadata.
-pub trait StructuralSpanEdit<S: TextSpan, U: TextUnit>: AnchorModel {
-    /// Replace the normalized span with the supplied structural length.
-    fn collapse_span(&mut self, span: S, new_size: TextSize<U>) -> ();
-    /// Resolves all spans before mutation. Nonempty selections may touch but
-    /// must not overlap; insertions strictly inside a selection are rejected.
-    fn batch_collapse_spans(&mut self, spans: &S::Batch, new_size: TextSize<U>) -> ();
+/// A checked length-only replacement failed without changing anchors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StructuralEditError {
+    /// A coordinate is outside the document.
+    OutOfBounds,
+    /// The resulting document size cannot be represented.
+    SizeOverflow,
+    /// The anchor model cannot store the resulting state.
+    StorageLimit,
+}
+
+impl std::fmt::Display for StructuralEditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OutOfBounds => "position is out of bounds",
+            Self::SizeOverflow => "document size overflow",
+            Self::StorageLimit => "anchor edit reached a model storage limit",
+        })
+    }
+}
+
+impl std::error::Error for StructuralEditError {}
+
+/// A checked batch of length-only edits failed without changing anchors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BatchStructuralEditError {
+    /// A replacement failed validation or hit a model limit.
+    Edit(StructuralEditError),
+    /// The original document spans overlap.
+    OverlappingEdits,
+}
+
+impl std::fmt::Display for BatchStructuralEditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Edit(error) => error.fmt(f),
+            Self::OverlappingEdits => f.write_str("batch selections overlap"),
+        }
+    }
+}
+
+impl std::error::Error for BatchStructuralEditError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Edit(error) => Some(error),
+            Self::OverlappingEdits => None,
+        }
+    }
+}
+
+/// Checked length-only edits on absolute coordinates.
+///
+/// A deletion destroys anchors in the interior, After anchors at its start,
+/// and Before anchors at its end. Destroying either endpoint destroys the
+/// owning pair. On insertion, Before anchors stay before the inserted
+/// length and After anchors move after it.
+///
+/// These operations accept absolute coordinates. Errors describe invalid
+/// bounds, size overflow, or a storage limit. A batch can also
+/// reject overlapping spans.
+///
+/// A rejected edit leaves the model unchanged. This lets a rope validate its
+/// text edit, apply the anchor edit, and then commit the planned text change.
+pub trait StructuralSpanEdit<U: TextUnit>: AnchorModel {
+    /// Replace normalized bounds with the supplied length.
+    fn collapse_span(
+        &mut self,
+        span: BoundsSpan<AbsolutePosition<U>>,
+        inserted: TextSize<U>,
+    ) -> Result<(), StructuralEditError>;
+
+    /// Replace disjoint spans in the original coordinate space. Touching
+    /// spans and repeated insertions are allowed.
+    fn batch_collapse_spans(
+        &mut self,
+        spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
+        inserted: TextSize<U>,
+    ) -> Result<(), BatchStructuralEditError>;
 }
 
 /// An anchor identity supporting reserved document-start and document-end sentinels.

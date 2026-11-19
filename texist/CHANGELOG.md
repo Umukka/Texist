@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0
+
+- Added `SumTreeRope` for standalone UTF-8 text storage and
+  `AnchoredSumTree<A>` for pairing it with a byte-coordinate anchor model.
+  `ChunkedAplSumTreeRope` pairs it with `Chunked<Apl>`.
+- Added `TextLength`, `VisitRowStarts`, and `EditText` to `model`. Checked
+  edits take a `TextEdit` or `TextEditBatch` and return errors specific to the
+  operation. Batches use the original document's coordinates.
+- Made `StructuralSpanEdit` fallible. APL and Chunked APL implement it and
+  leave the model unchanged on error. For structural BST span edits, use
+  its concrete `replace` and `batch_replace` methods.
+- Added the generic `sumtree::SumTree`. Custom BST segments now implement
+  their associated summary type and `summary` method in `sumtree::Segment`.
+  Splitting and mutation remain in `bst::TextSegment`. Existing imports of
+  `bst::TextSummary` remain valid as an alias for `sumtree::Summary`.
+- Added the `rope-only` benchmark against editor-core and Ropey, and included
+  the sum tree pairing in `editor-session-rope`.
+
 ## 0.4.0
 
 - Added a const-generic `MAX_WEIGHT` byte limit to `Bst`, `AnchorBst`, and

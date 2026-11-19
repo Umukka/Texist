@@ -231,9 +231,17 @@ impl TextUnit for CharUnit {
         if pos == 0 {
             return Some(0);
         }
-        let mut chars = s.char_indices();
-        chars.nth((pos - 1) as usize)?;
-        u32::try_from(s.len() - chars.as_str().len()).ok()
+        let pos = pos as usize;
+        if pos > s.len() {
+            return None;
+        }
+        let byte = str_indices::chars::to_byte_idx(s, pos);
+        // The helper clamps overflowing indices to EOF. Distinguish those
+        // indices from the exact end boundary.
+        if byte == s.len() && pos != s.chars().count() {
+            return None;
+        }
+        u32::try_from(byte).ok()
     }
 
     /// Read one unit at a byte position.

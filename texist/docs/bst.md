@@ -1,6 +1,6 @@
 # Boundary Subdivision Tree
 
-*Design and implementation specification for Texist 0.4.0*
+*Design and implementation specification for Texist 0.5.0*
 
 ## Abstract
 
@@ -124,8 +124,10 @@ are insufficient when the summary stores line or Unicode counts.
 
 | Capability | Contract |
 | --- | --- |
-| `TextSegment` | Own segment content or its structural description. Summarize it, split at a valid canonical byte boundary, and merge adjacent segments in order. |
-| `TextSummary` | Describe an empty sequence and compose summaries. Report canonical byte size. Optionally identify equivalent summaries through `same_summary`. |
+| `sumtree::Segment` | Declare the associated summary type and compute a summary from segment content. |
+| `sumtree::Summary` | Provide the empty identity, ordered composition, and canonical size. `same_summary` can identify equivalent summaries. Also available as `bst::TextSummary`. |
+| `sumtree::DeltaSummary` | Describe and apply summary changes for purely additive metadata. |
+| `bst::TextSegment` | Extend `Segment` with text mutation, including valid byte splits and ordered merges. |
 | `SizeIn<U>` | Report the size in unit U. For coordinate navigation, that size must be additive under composition. |
 | `BytePosition<U>` | Convert a leaf-local coordinate in U to a legal byte split position. The leaf end is a valid split position. |
 | `LineSummary`, `LineLookup<U>` | Count line breaks and find line starts or ends within a leaf in the requested unit. |

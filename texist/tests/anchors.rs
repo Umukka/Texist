@@ -19,7 +19,7 @@ use texist::{
             AnchorAffinity, AnchorHandle, CoincidentAnchorAccess, CreateAnchor, CreatePair,
             DestroyAnchor, DestroyPair, PairAffinity, PairAnchors, PositionOperations,
             PositionQuery, PositionQueryResult, PositionResolution, SpanOperations, SpanQuery,
-            SpanResolution, StructuralEdit, StructuralSpanEdit,
+            SpanResolution, StructuralEdit,
         },
         unit::ByteUnit,
     },
@@ -380,8 +380,6 @@ fn batch_edits_use_original_positions() {
 
 #[test]
 fn structural_edits_propagate_wide_and_opposing_deltas() {
-    type Span = BoundsSpan<AbsolutePosition<ByteUnit>>;
-
     let mut segment = StructuralSegment1D::new(u32::MAX - 1);
     assert_eq!(segment.mutate_with_delta(10), 1);
 
@@ -401,22 +399,14 @@ fn structural_edits_propagate_wide_and_opposing_deltas() {
 
     // The two leaf updates cancel at the document root, but move the right cut.
     let opposing = SpanArrayBatch([span(3, 7), span(9, 11)].into());
-    StructuralSpanEdit::<Span, ByteUnit>::batch_collapse_spans(
-        &mut model,
-        &opposing,
-        TextSize::new(3),
-    );
+    model.batch_replace(&opposing, TextSize::new(3));
     assert_eq!(model.size(), 12);
     assert_eq!(resolve(&model, left), 2);
     assert_eq!(resolve(&model, right), 7);
 
     let insertion = (1 << 30) + 1;
     let wide = SpanArrayBatch([span(0, 0), span(0, 0), span(10, 10)].into());
-    StructuralSpanEdit::<Span, ByteUnit>::batch_collapse_spans(
-        &mut model,
-        &wide,
-        TextSize::new(insertion),
-    );
+    model.batch_replace(&wide, TextSize::new(insertion));
     assert_eq!(model.size(), 12 + 3 * insertion);
     assert_eq!(resolve(&model, left), 2 + 2 * insertion);
     assert_eq!(resolve(&model, right), 7 + 2 * insertion);

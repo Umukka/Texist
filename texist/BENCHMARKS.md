@@ -1,17 +1,34 @@
 # Texist benchmarks
 
+## Rope storage
+
+The `rope-only` target compares `SumTreeRope`, `RopeBst2D`,
+editor-core 0.4.1's rope-backed `LineIndex`, and Ropey 1.6.1 without application
+anchors. It measures local edits, distributed edits, 60-row windows, and
+owned text range reads on 10,000- and 100,000-line Unicode documents.
+All backends use Unicode scalar coordinates. The edit measurements exclude
+rope construction, and each workload checks its results against a UTF-8 string.
+
+```bash
+mkdir -p benchmarks && cargo bench --locked --manifest-path texist/Cargo.toml --bench rope-only -- --noplot --color never > benchmarks/rope-only-results.txt
+```
+
+## Editor sessions
+
 The `editor-session-rope` target replays deterministic editing sessions
-over mutable Unicode source files. Texist uses `RopeBst2D` and editor-core
-0.4.1 uses its rope-backed `LineIndex` and `TextAnchor` values. The two
-adapters produce the same text, selections, fold ranges, diagnostics and
+over mutable Unicode source files. The `texist_rope_bst` lane uses `RopeBst2D`
+and editor-core 0.4.1 uses its rope-backed `LineIndex` and `TextAnchor` values.
+The `texist_sumtree_chunked_apl` lane pairs `SumTreeRope` with Chunked APL.
+The adapters produce the same text, selections, fold ranges, diagnostics and
 viewport positions. The workload measures positional state and viewport
 preparation. It supplies editor commands and derived feature positions as
 inputs, so parsing, language services, shaping and drawing are outside the
 measurement.
 
 The `editor-session-anchor` target uses the same case matrix, actions and
-scalar coordinates. Texist stores only lengths in `StructuralAnchorBst1D`
-and uses sorted anchor creation and its structural batch edit API.
+scalar coordinates. The `texist_anchor_bst` lane stores only lengths in
+`StructuralAnchorBst1D` and uses sorted anchor creation and its structural
+batch edit API.
 Editor-core keeps the same sorted `TextAnchor` values and updates the
 affected slices. The `texist_chunked_apl` lane initializes
 one APL per 1,024 Unicode scalar positions, maintains a Fenwick index over
@@ -23,8 +40,8 @@ The reference editor validates those results in both suites. Text content
 and Unicode index validation apply to the rope suite.
 
 Run the full matrix from the repository root. Each target has 14 replay
-configurations. There are 36 measurements in the rope target and 54 in the
-anchor target, including setup and uncached feature reads.
+configurations. The rope target has 57 measurements and the anchor target has
+54, including setup and uncached feature reads.
 
 ```bash
 mkdir -p benchmarks
@@ -116,8 +133,10 @@ reads its maintained scalar offsets directly. All adapters share view-local
 scalar caret and selection offsets, which follow edits without creating or
 removing anchors.
 
-Texist creates initial anchors with sorted subdivision, resolves adjacent row
-starts together, and applies rename transactions with `batch_replace`.
+The BST adapters create initial anchors with sorted subdivision. The
+SumTree/Chunked APL adapter creates them in a batch in byte coordinates.
+Both Texist rope adapters visit adjacent row starts together and apply
+rename transactions through their batch edit APIs.
 Editor-core retains its `LineIndex` through all edits and updates sorted
 native anchor offsets by shifted slices. Its public line index applies the
 individual text replacements in reverse snapshot order. This workload uses
@@ -141,6 +160,9 @@ separately for the three default sessions. Each target's
 endpoints of the 20 large-file navigation features directly through each
 backend. Each iteration reads 100 endpoints with the application position
 cache bypassed.
+The rope target also times the same endpoints as separate Chunked APL
+anchor-to-byte and sum tree byte-to-scalar stages. A third measurement
+converts fold and diagnostic endpoints in pairs.
 
 ## Reading the results
 

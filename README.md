@@ -1,11 +1,11 @@
 # Texist
 
 Texist is a Rust library for tracking anchors and ranges through text edits.
-It provides a structural anchor model and a UTF-8 rope with integrated anchors,
-both backed by a Boundary Subdivision Tree. It also provides flat and chunked
-absolute position lists for length-only anchor tracking.
-
-Texist 0.4.0 caps rope leaves at 1,024 bytes, including in documents with no anchors.
+Use the Boundary Subdivision Tree (BST) rope to store UTF-8 text and anchors
+together, or keep your text in a separate buffer with a structural BST, APL,
+or Chunked APL. Texist 0.5.0 adds the standalone `SumTreeRope`, which can also
+be paired with a separate anchor model, and shared model interfaces for
+checked text edits, text length, and row traversal.
 
 - [Crate guide and usage example](texist/README.md)
 - [Benchmark results](#benchmarks)
@@ -16,39 +16,50 @@ Texist 0.4.0 caps rope leaves at 1,024 bytes, including in documents with no anc
 
 ## Benchmarks
 
-`editor-session-rope` compares Texist with editor-core 0.4.1 over complete coding,
-structural editing, and large-file navigation sessions. Both update text,
-persistent marks, selections, folds, and viewport geometry. The replay times
-below include cache maintenance and viewport reads. Initial setup is measured
-separately.
+`editor-session-rope` compares implementations on coding, structural edits,
+and navigation. Replay includes text edits, persistent marks, selections,
+folds, cache maintenance, and viewport reads. Construction is measured
+separately. These are Criterion point estimates from the full 0.5.0
+development run on November 19, 2026, in milliseconds, with persistent reuse
+and a 60-line viewport.
 
-The anchor suite uses the same traces without text storage or line indexing.
-All backends receive the same viewport row starts as inputs. The table shows
-Criterion replay point estimates in milliseconds for Texist 0.4.0 on
-November 19, 2026, with persistent reuse and a 60-line viewport.
+| Session | Lines | Anchors | Rope BST | SumTree / Chunked APL | editor-core 0.4.1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Small coding | 801 | 400 | 1.06 | 1.64 | 5.20 |
+| Medium coding | 10,000 | 1,000 | 2.15 | 2.07 | 10.73 |
+| Structural editing | 10,000 | 10,000 | 12.34 | 25.49 | 30.56 |
+| Large navigation | 100,000 | 100,000 | 2.72 | 6.19 | 30.72 |
+| Large navigation | 100,000 | 10,000 | 3.37 | 6.02 | 28.56 |
+| Large navigation | 100,000 | 1,000 | 3.17 | 6.24 | 29.34 |
+| Large navigation | 100,000 | 100 | 3.73 | 7.66 | 25.14 |
 
-| Session | Lines | Anchors | Rope BST | Rope editor-core | Anchor BST | Chunked APL | Anchor editor-core |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Small coding | 801 | 400 | 1.16 | 5.78 | 0.322 | 0.409 | 0.511 |
-| Medium coding | 10,000 | 1,000 | 1.92 | 6.23 | 0.704 | 0.382 | 1.567 |
-| Structural editing | 10,000 | 10,000 | 11.05 | 36.72 | 8.62 | 8.77 | 5.85 |
-| Large navigation | 100,000 | 100,000 | 3.36 | 39.08 | 0.608 | 0.639 | 22.28 |
-| Large navigation | 100,000 | 10,000 | 3.09 | 25.23 | 0.337 | 0.313 | 1.009 |
-| Large navigation | 100,000 | 1,000 | 2.66 | 27.06 | 0.331 | 0.425 | 0.353 |
-| Large navigation | 100,000 | 100 | 2.36 | 25.39 | 0.272 | 0.391 | 0.271 |
+Across all 14 replay configurations, editor-core took 2.48–11.31× as long as
+the rope BST and 1.20–5.17× as long as the sum tree pairing by point estimate.
+A later focused run after byte-to-scalar conversion changes measured large
+navigation at 3.74 ms for the BST, 3.96 ms for the sum tree pairing, and
+48.08 ms for editor-core.
 
-Editor-core took 2.2× to 11.6× as long as the rope BST across all 14 replay
-configurations. Across the four large-navigation cases, rope replay took 2.36 to
-3.36 ms with 100 to 100,000 anchors. At 100 anchors, Texist went from taking
-2.44× as long as editor-core in 0.3.0 to replaying 10.76× faster in 0.4.0.
+The separate `rope-only` suite measures standalone edits and queries against
+editor-core and Ropey without application anchors. The `editor-session-anchor`
+suite supplies identical row starts to each backend and measures anchor
+maintenance without text storage or line indexing.
+See the [benchmark guide](texist/BENCHMARKS.md) for the workloads and commands.
 
-In the anchor-only suite, chunked APL had the lowest point estimate in nine
-configurations, the structural BST in three, and editor-core in two. Several
-confidence intervals overlapped, including for the structural BST and
-editor-core in the 100-anchor navigation case.
+### Anchor-only reference from 0.4.0
 
-On the 100,000-anchor fixture, rope setup took 41.93 ms for the BST and
-7.42 ms for editor-core. Anchor-only setup took 28.78 ms for the structural
-BST, 10.85 ms for chunked APL, and 8.47 ms for editor-core. Resolving 100
-uncached anchor-only feature endpoints took 7.74 µs for the structural BST,
-10.61 µs for chunked APL, and 0.325 µs for editor-core.
+These point estimates are from the 0.4.0 run on November 19, 2026, in
+milliseconds. They provide a historical reference for the anchor-only suite.
+
+| Session | Anchors | Anchor BST | Chunked APL | editor-core 0.4.1 |
+| --- | ---: | ---: | ---: | ---: |
+| Small coding | 400 | 0.322 | 0.409 | 0.511 |
+| Medium coding | 1,000 | 0.704 | 0.382 | 1.567 |
+| Structural editing | 10,000 | 8.62 | 8.77 | 5.85 |
+| Large navigation | 100,000 | 0.608 | 0.639 | 22.28 |
+| Large navigation | 10,000 | 0.337 | 0.313 | 1.009 |
+| Large navigation | 1,000 | 0.331 | 0.425 | 0.353 |
+| Large navigation | 100 | 0.272 | 0.391 | 0.271 |
+
+Across all 14 anchor-only configurations, Chunked APL had the lowest point
+estimate in nine, the structural BST in three, and editor-core in two.
+Several confidence intervals overlapped.

@@ -11,16 +11,16 @@ use unyk::num::AdditiveIdentity;
 use crate::{
     anchor::bst::{Anchor, AnchorBst, Pair},
     bst::{
-        BytePosition, EditError, LineLookup, LineSummary, SizeIn, TextSegment, TextSummary,
-        replacement_byte_len,
+        BytePosition, EditError, LineLookup, LineSummary, SizeIn, TextSegment, replacement_byte_len,
     },
     model::{
-        AbsolutePosition, BoundsSpan, Extent, LineEnd, LineStart, OffsetSpan, Point,
-        ReadTextPosition, ReadTextSpan, Row, TextOffset, TextPosition, TextPositionBatch, TextSpan,
-        TextSpanBatch,
+        AbsolutePosition, BatchTextEditError, BoundsSpan, Extent, LineEnd, LineStart, OffsetSpan,
+        Point, ReadTextPosition, ReadTextSpan, ReplaceTextError, Row, TextEdit, TextEditBatch,
+        TextOffset, TextPosition, TextPositionBatch, TextSpan, TextSpanBatch,
         anchor::{PositionResolution, SpanResolution},
         unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
     },
+    sumtree::{Segment, Summary},
 };
 
 /// An owned UTF-8 leaf supporting byte, scalar, and UTF-16 coordinates.
@@ -72,12 +72,21 @@ impl TextMetadata {
     /// Measure UTF-8 text, rejecting lengths that exceed the u32 coordinate space.
     pub fn from_text(text: &str) -> Self {
         let byte_units = u32::try_from(text.len()).expect("text size overflow");
-        let mut char_units = 0;
-        let mut utf16_units = 0;
-        for ch in text.chars() {
-            char_units += 1;
-            utf16_units += ch.len_utf16() as u32;
-        }
+        let (char_units, astral) = if text.len() >= 64 {
+            (
+                str_indices::chars::count(text) as u32,
+                str_indices::utf16::count_surrogates(text) as u32,
+            )
+        } else {
+            let mut char_units = 0;
+            let mut astral = 0;
+            for &byte in text.as_bytes() {
+                char_units += u32::from(byte & 0xc0 != 0x80);
+                astral += u32::from(byte >= 0xf0);
+            }
+            (char_units, astral)
+        };
+        let utf16_units = char_units + astral;
         Self {
             byte_units,
             utf16_units,
@@ -100,7 +109,7 @@ impl AdditiveIdentity for TextMetadata {
     }
 }
 
-impl TextSummary for TextMetadata {
+impl Summary for TextMetadata {
     #[inline]
     fn same_summary(&self, other: &Self) -> bool {
         self == other
@@ -142,7 +151,7 @@ impl AdditiveIdentity for RopeSegmentSummary1D {
     }
 }
 
-impl TextSummary for RopeSegmentSummary1D {
+impl Summary for RopeSegmentSummary1D {
     #[inline]
     fn same_summary(&self, other: &Self) -> bool {
         self == other
@@ -175,7 +184,7 @@ impl AdditiveIdentity for RopeSegmentSummary2D {
     }
 }
 
-impl TextSummary for RopeSegmentSummary2D {
+impl Summary for RopeSegmentSummary2D {
     #[inline]
     fn same_summary(&self, other: &Self) -> bool {
         self == other
@@ -273,7 +282,7 @@ macro_rules! rope_segment {
                 Some(())
             }
 
-            fn replace_text(&mut self, range: Range<u32>, replacement: &str) {
+            pub(crate) fn replace_text(&mut self, range: Range<u32>, replacement: &str) {
                 assert!(
                     range.start <= range.end && range.end as usize <= self.text.len(),
                     "mutation is out of bounds"
@@ -302,19 +311,21 @@ macro_rules! rope_segment {
             }
         }
 
-        impl TextSegment for $segment {
-            const MIN_LEAF_WEIGHT: u32 = 4;
-
+        impl Segment for $segment {
             /// Composable metadata representing this segment's content.
             type Summary = $summary;
-            /// A segment-local byte range and its replacement text. Endpoints
-            /// must be UTF-8 character boundaries, as with String::replace_range.
-            type Mutation = (Range<u32>, String);
-
             /// Return the segment's current composable metadata.
             fn summary(&self) -> Self::Summary {
                 <$summary>::from_text(&self.text)
             }
+        }
+
+        impl TextSegment for $segment {
+            const MIN_LEAF_WEIGHT: u32 = 4;
+
+            /// A segment-local byte range and its replacement text. Endpoints
+            /// must be UTF-8 character boundaries, as with String::replace_range.
+            type Mutation = (Range<u32>, String);
 
             /// Apply the segment-specific mutation and keep its summary consistent with its new content.
             fn mutate(&mut self, (range, replacement): Self::Mutation) {
@@ -328,11 +339,7 @@ macro_rules! rope_segment {
             }
 
             fn split_before(&self, at: u32) -> u32 {
-                let mut at = at as usize;
-                while !self.text.is_char_boundary(at) {
-                    at -= 1;
-                }
-                at as u32
+                self.text.floor_char_boundary(at as usize) as u32
             }
 
             /// Consume adjacent left and right segments and concatenate them in that order.
@@ -437,38 +444,18 @@ impl RopeSegmentSummary1D {
 impl RopeSegmentSummary2D {
     /// Scan UTF-8 text for total unit counts, LF count, and the trailing row's unit counts.
     fn from_text(text: &str) -> Self {
-        let byte_units = u32::try_from(text.len()).expect("text size overflow");
-        let mut char_units = 0;
-        let mut utf16_units = 0;
-        let mut row = 0;
-        let mut row_start = TextMetadata::default();
-        for (index, byte) in text.bytes().enumerate() {
-            // In valid UTF-8, every non-continuation byte starts one scalar,
-            // and a four-byte lead contributes one additional UTF-16 unit.
-            let scalar = u32::from(byte & 0xc0 != 0x80);
-            char_units += scalar;
-            utf16_units += scalar + u32::from(byte >= 0xf0);
-            if byte == b'\n' {
-                row += 1;
-                row_start = TextMetadata {
-                    byte_units: index as u32 + 1,
-                    char_units,
-                    utf16_units,
-                };
-            }
-        }
+        let size = TextMetadata::from_text(text);
+        let row = memchr::memchr_iter(b'\n', text.as_bytes()).count() as u32;
+        let trailing = if row == 0 {
+            size
+        } else {
+            let last_lf = memchr::memrchr(b'\n', text.as_bytes()).expect("nonzero LF count");
+            TextMetadata::from_text(&text[last_lf + 1..])
+        };
         Self {
-            size: TextMetadata {
-                byte_units,
-                char_units,
-                utf16_units,
-            },
+            size,
             row,
-            trailing: TextMetadata {
-                byte_units: byte_units - row_start.byte_units,
-                char_units: char_units - row_start.char_units,
-                utf16_units: utf16_units - row_start.utf16_units,
-            },
+            trailing,
         }
     }
 }
@@ -548,6 +535,31 @@ pub type RopeBst2D = AnchorBst<RopeSegment2D, 1024>;
 /// Generate text-edit adapters for the 1D and 2D rope aliases.
 macro_rules! rope_edits {
     ($segment:ty) => {
+        impl<U: TextUnit, const MAX_WEIGHT: u32> crate::model::EditText<U>
+            for AnchorBst<$segment, MAX_WEIGHT>
+        where
+            <$segment as Segment>::Summary: SizeIn<U>,
+        {
+            fn apply_edit(
+                &mut self,
+                edit: TextEdit<'_, BoundsSpan<AbsolutePosition<U>>>,
+            ) -> Result<(), ReplaceTextError> {
+                self.try_replace(edit.selection, edit.replacement)
+                    .map_err(crate::rope::replace_error)
+            }
+
+            fn apply_batch(
+                &mut self,
+                edit: TextEditBatch<
+                    '_,
+                    impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
+                >,
+            ) -> Result<(), BatchTextEditError> {
+                self.try_batch_replace(edit.selections, edit.replacement)
+                    .map_err(crate::rope::batch_edit_error)
+            }
+        }
+
         impl<const MAX_WEIGHT: u32> AnchorBst<$segment, MAX_WEIGHT> {
             /// Construct an anchor-empty rope owning the supplied UTF-8 text.
             pub fn from_text(text: impl Into<String>) -> Self {
@@ -561,7 +573,7 @@ macro_rules! rope_edits {
                 text: impl Into<String>,
             ) -> Result<(), EditError>
             where
-                <$segment as TextSegment>::Summary: SizeIn<U>,
+                <$segment as Segment>::Summary: SizeIn<U>,
             {
                 let text = Self::checked_edit_segment(text.into())?;
                 self.try_insert_segment_at::<U>(pos.raw, text)
@@ -574,7 +586,7 @@ macro_rules! rope_edits {
                 bounds: BoundsSpan<AbsolutePosition<U>>,
             ) -> Result<(), EditError>
             where
-                <$segment as TextSegment>::Summary: SizeIn<U>,
+                <$segment as Segment>::Summary: SizeIn<U>,
             {
                 let (start, end) = (bounds.start.raw, bounds.end.raw);
                 self.try_delete_segment_range::<U>(
@@ -593,7 +605,7 @@ macro_rules! rope_edits {
                 text: impl Into<String>,
             ) -> Result<(), EditError>
             where
-                <$segment as TextSegment>::Summary: SizeIn<U>,
+                <$segment as Segment>::Summary: SizeIn<U>,
             {
                 let (start, end) = (bounds.start.raw, bounds.end.raw);
                 let text = Self::checked_edit_segment(text.into())?;
@@ -616,7 +628,7 @@ macro_rules! rope_edits {
             ) -> Result<(), EditError>
             where
                 B: TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
-                <$segment as TextSegment>::Summary: SizeIn<U>,
+                <$segment as Segment>::Summary: SizeIn<U>,
             {
                 let text = Self::checked_edit_segment(text.into())?;
                 let ranges = (0..spans.len())
@@ -637,7 +649,7 @@ macro_rules! rope_edits {
                 text: impl Into<String>,
             ) -> Result<(), EditError>
             where
-                <$segment as TextSegment>::Summary: SizeIn<U>,
+                <$segment as Segment>::Summary: SizeIn<U>,
             {
                 let end = pos
                     .raw
@@ -656,7 +668,7 @@ macro_rules! rope_edits {
             ) -> Result<(), EditError>
             where
                 B: TextPositionBatch<Member = AbsolutePosition<U>>,
-                <$segment as TextSegment>::Summary: SizeIn<U>,
+                <$segment as Segment>::Summary: SizeIn<U>,
             {
                 let text = Self::checked_edit_segment(text.into())?;
                 let ranges = (0..positions.len())
@@ -681,7 +693,7 @@ macro_rules! rope_edits {
             pub fn insert<U: TextUnit, P: TextPosition>(&mut self, pos: P, text: impl Into<String>)
             where
                 Self: PositionResolution<P, U>,
-                <$segment as crate::bst::TextSegment>::Summary: SizeIn<U>,
+                <$segment as Segment>::Summary: SizeIn<U>,
             {
                 let position = self.resolve_position(pos).raw;
                 self.insert_segment_at::<U>(position, <$segment>::from(text.into()));
@@ -692,7 +704,7 @@ macro_rules! rope_edits {
             pub fn delete<U: TextUnit, T: TextSpan>(&mut self, span: T)
             where
                 Self: SpanResolution<T, U>,
-                <$segment as crate::bst::TextSegment>::Summary: SizeIn<U>,
+                <$segment as Segment>::Summary: SizeIn<U>,
             {
                 self.delete_span_content::<T, U>(span, <$segment>::default);
             }
@@ -701,7 +713,7 @@ macro_rules! rope_edits {
             pub fn replace<U: TextUnit, T: TextSpan>(&mut self, span: T, text: impl Into<String>)
             where
                 Self: SpanResolution<T, U>,
-                <$segment as crate::bst::TextSegment>::Summary: SizeIn<U>,
+                <$segment as Segment>::Summary: SizeIn<U>,
             {
                 self.replace_span_with_segment::<T, U>(
                     span,
@@ -718,7 +730,7 @@ macro_rules! rope_edits {
                 text: impl Into<String>,
             ) where
                 Self: SpanResolution<B::Member, U>,
-                <$segment as crate::bst::TextSegment>::Summary: SizeIn<U>,
+                <$segment as Segment>::Summary: SizeIn<U>,
             {
                 self.batch_replace_spans_with_segment::<B, U>(
                     spans,
@@ -736,7 +748,7 @@ macro_rules! rope_edits {
                 text: impl Into<String>,
             ) where
                 Self: PositionResolution<P, U>,
-                <$segment as crate::bst::TextSegment>::Summary: SizeIn<U>,
+                <$segment as Segment>::Summary: SizeIn<U>,
             {
                 self.apply_segment_edit::<P, U>(
                     pos,
@@ -755,7 +767,7 @@ macro_rules! rope_edits {
                 text: impl Into<String>,
             ) where
                 Self: PositionResolution<B::Member, U>,
-                <$segment as crate::bst::TextSegment>::Summary: SizeIn<U>,
+                <$segment as Segment>::Summary: SizeIn<U>,
             {
                 self.batch_apply_segment_edit::<B, U>(
                     positions,
@@ -771,100 +783,54 @@ macro_rules! rope_edits {
 rope_edits!(RopeSegment1D);
 rope_edits!(RopeSegment2D);
 
-// Select traversal coordinates only for UTF-8 span reads. This does not
-// impose a unit requirement on anchor or pair creation.
-/// Traversal-coordinate selection for UTF-8 rope span reads only.
-///
-/// Typed spans preserve their coordinate unit. Unitless spans are traversed using
-/// canonical byte positions; this is not a bound on creation of anchor identities.
-trait SpanUnit: TextSpan {
-    /// The coordinate unit used internally when resolving this span for a UTF-8 read.
-    type Unit: TextUnit;
-}
-
-impl<P: TextPosition + Into<Anchor>> SpanUnit for BoundsSpan<P> {
-    /// The coordinate unit used internally when resolving this span for a UTF-8 read.
-    type Unit = ByteUnit;
-}
-impl<U: TextUnit> SpanUnit for BoundsSpan<AbsolutePosition<U>> {
-    /// The coordinate unit used internally when resolving this span for a UTF-8 read.
-    type Unit = U;
-}
-impl<U: TextUnit> SpanUnit for BoundsSpan<Point<U>> {
-    /// The coordinate unit used internally when resolving this span for a UTF-8 read.
-    type Unit = U;
-}
-impl<P: TextPosition, U: TextUnit> SpanUnit for BoundsSpan<Extent<P, U>> {
-    /// The coordinate unit used internally when resolving this span for a UTF-8 read.
-    type Unit = U;
-}
-impl SpanUnit for BoundsSpan<LineStart> {
-    /// The coordinate unit used internally when resolving this span for a UTF-8 read.
-    type Unit = ByteUnit;
-}
-impl SpanUnit for BoundsSpan<LineEnd> {
-    /// The coordinate unit used internally when resolving this span for a UTF-8 read.
-    type Unit = ByteUnit;
-}
-
-impl<P: TextPosition, U: TextUnit> SpanUnit for OffsetSpan<P, U> {
-    /// The coordinate unit used internally when resolving this span for a UTF-8 read.
-    type Unit = U;
-}
-
-impl<P: TextPosition, U: TextUnit> SpanUnit for Extent<P, U> {
-    /// The coordinate unit used internally when resolving this span for a UTF-8 read.
-    type Unit = U;
-}
-
-impl<U: TextUnit> SpanUnit for Point<U> {
-    /// The coordinate unit used internally when resolving this span for a UTF-8 read.
-    type Unit = U;
-}
-
-impl SpanUnit for Row {
-    /// The coordinate unit used internally when resolving this span for a UTF-8 read.
-    type Unit = ByteUnit;
-}
-
-impl SpanUnit for Pair {
-    /// The coordinate unit used internally when resolving this span for a UTF-8 read.
-    type Unit = ByteUnit;
-}
-
-/// Generate UTF-8 span and native-unit reads for each concrete rope segment type.
-macro_rules! rope_reads {
-    ($segment:ty) => {
-        impl<T: SpanUnit, const MAX_WEIGHT: u32> ReadTextSpan<T> for AnchorBst<$segment, MAX_WEIGHT>
+/// Implement each supported span directly in its traversal coordinate.
+macro_rules! rope_span_read {
+    ($segment:ty, [$($parameter:tt)*] $span:ty, $unit:ty) => {
+        impl<const MAX_WEIGHT: u32, $($parameter)*> ReadTextSpan<$span>
+            for AnchorBst<$segment, MAX_WEIGHT>
         where
-            Self: SpanResolution<T, T::Unit>,
-            <$segment as TextSegment>::Summary: SizeIn<T::Unit>,
+            Self: SpanResolution<$span, $unit>,
+            <$segment as Segment>::Summary: SizeIn<$unit>,
         {
-            /// Allocate a string containing the normalized span's UTF-8 text, visiting only intersecting leaves.
-            fn read_span(&self, span: T) -> String {
+            fn read_span(&self, span: $span) -> String {
                 let mut out = String::new();
                 self.read_span_into(span, &mut out);
                 out
             }
 
-            /// Append the normalized span's UTF-8 text to out, preserving its existing contents.
-            fn read_span_into(&self, span: T, out: &mut String) {
-                let bounds = self.resolve_span(span);
-                let (start, end) = (
-                    bounds.start.raw.min(bounds.end.raw),
-                    bounds.start.raw.max(bounds.end.raw),
-                );
-                assert!(
-                    end <= self.bst().size_in::<T::Unit>(),
-                    "span is out of bounds"
-                );
-                // Unit count is a byte-capacity lower bound for all supported
-                // units, and is exact for byte-coordinate spans.
+            fn read_span_into(&self, span: $span, out: &mut String) {
+                self.append_resolved_span::<$unit>(self.resolve_span(span), out);
+            }
+        }
+    };
+}
+
+/// Generate UTF-8 span and native-unit reads for each concrete rope segment type.
+macro_rules! rope_reads {
+    ($segment:ty) => {
+        rope_span_read!($segment, [P: TextPosition + Into<Anchor>] BoundsSpan<P>, ByteUnit);
+        rope_span_read!($segment, [U: TextUnit] BoundsSpan<AbsolutePosition<U>>, U);
+        rope_span_read!($segment, [P: TextPosition, U: TextUnit] BoundsSpan<Extent<P, U>>, U);
+        rope_span_read!($segment, [P: TextPosition, U: TextUnit] OffsetSpan<P, U>, U);
+        rope_span_read!($segment, [P: TextPosition, U: TextUnit] Extent<P, U>, U);
+        rope_span_read!($segment, [] Pair, ByteUnit);
+
+        impl<const MAX_WEIGHT: u32> AnchorBst<$segment, MAX_WEIGHT> {
+            fn append_resolved_span<U: TextUnit>(
+                &self,
+                bounds: BoundsSpan<AbsolutePosition<U>>,
+                out: &mut String,
+            )
+            where
+                <$segment as Segment>::Summary: SizeIn<U>,
+            {
+                let start = bounds.start.raw.min(bounds.end.raw);
+                let end = bounds.start.raw.max(bounds.end.raw);
+                assert!(end <= self.bst().size_in::<U>(), "span is out of bounds");
                 out.reserve((end - start) as usize);
-                self.bst()
-                    .visit_segments_in_span::<T::Unit>(start, end, |segment, range| {
-                        out.push_str(&segment.as_str()[range.start as usize..range.end as usize]);
-                    });
+                self.bst().visit_segments_in_span::<U>(start, end, |segment, range| {
+                    out.push_str(&segment.as_str()[range.start as usize..range.end as usize]);
+                });
             }
         }
 
@@ -872,7 +838,7 @@ macro_rules! rope_reads {
             for AnchorBst<$segment, MAX_WEIGHT>
         where
             Self: PositionResolution<P, U>,
-            <$segment as TextSegment>::Summary: SizeIn<U>,
+            <$segment as Segment>::Summary: SizeIn<U>,
         {
             /// Resolve pos in U and read one native unit from its containing leaf without allocating a string.
             fn read_position(&self, pos: P) -> U {
@@ -886,3 +852,8 @@ macro_rules! rope_reads {
 
 rope_reads!(RopeSegment1D);
 rope_reads!(RopeSegment2D);
+rope_span_read!(RopeSegment2D, [U: TextUnit] BoundsSpan<Point<U>>, U);
+rope_span_read!(RopeSegment2D, [] BoundsSpan<LineStart>, ByteUnit);
+rope_span_read!(RopeSegment2D, [] BoundsSpan<LineEnd>, ByteUnit);
+rope_span_read!(RopeSegment2D, [U: TextUnit] Point<U>, U);
+rope_span_read!(RopeSegment2D, [] Row, ByteUnit);

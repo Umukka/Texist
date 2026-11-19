@@ -12,12 +12,16 @@ use texist::{
         ReadTextPosition, ReadTextSpan, Row, SpanArrayBatch, TextOffset,
         anchor::{
             AnchorAffinity, AnchorHandle, CoincidentAnchorAccess, CreateAnchor, CreatePair,
-            DestroyAnchor, PairAffinity, PositionQuery, PositionResolution, SpanOperations,
-            SpanQuery, SpanResolution,
+            DestroyAnchor, PairAffinity, PairAnchors, PositionQuery, PositionResolution,
+            SpanOperations, SpanQuery, SpanResolution,
         },
         unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
     },
-    rope::{RopeBst1D, RopeBst2D, RopeSegment1D, RopeSegment2D, TextMetadata},
+    rope::{
+        AnchoredSumTree, ChunkedAplSumTreeRope, RopeBst1D, RopeBst2D, RopeSegment1D, RopeSegment2D,
+        SumTreeRope, TextMetadata,
+    },
+    sumtree::Segment,
 };
 
 /// Construct a byte position at a known String boundary.
@@ -28,6 +32,111 @@ fn pos(raw: usize) -> AbsolutePosition<ByteUnit> {
 /// Construct byte bounds, preserving reversed-input test cases.
 fn span(start: usize, end: usize) -> BoundsSpan<AbsolutePosition<ByteUnit>> {
     BoundsSpan::new(pos(start), pos(end))
+}
+
+#[test]
+fn sum_tree_rope_updates_each_coordinate_after_edits() {
+    let mut expected = "a🙂é\n".repeat(1500);
+    let mut rope = SumTreeRope::from_text(expected.clone());
+    let large = "x\n".repeat(2250);
+    for (start, end, replacement) in [(0, 1, "z"), (1, 5, "ab"), (0, 0, &large), (0, 4500, "")] {
+        rope.replace(span(start, end), replacement);
+        expected.replace_range(start..end, replacement);
+        assert_eq!(rope.read_span(span(0, expected.len())), expected);
+        assert_eq!(rope.size_in::<CharUnit>(), expected.chars().count() as u32);
+        assert_eq!(
+            rope.size_in::<Utf16Unit>(),
+            expected.encode_utf16().count() as u32
+        );
+        assert_eq!(
+            rope.read_span(Row::new(800)),
+            expected.split('\n').nth(800).unwrap()
+        );
+        assert_eq!(
+            rope.read_position(AbsolutePosition::<Utf16Unit>::new(6500))
+                .to_raw(),
+            expected.encode_utf16().nth(6500).unwrap()
+        );
+    }
+    let all = span(0, expected.len());
+    rope.delete(all);
+    assert_eq!(rope.chunk_count(), 1);
+    assert_eq!(rope.try_line_start(Row::new(0)), Ok(pos(0)));
+    assert_eq!(rope.read_span(Row::new(0)), "");
+}
+
+#[test]
+fn anchored_sum_tree_accepts_an_existing_anchor_model() {
+    use texist::{
+        anchor::apl::Apl,
+        model::{EditText, TextLength, VisitRowStarts},
+    };
+
+    let mut anchors = Apl::with_size(7);
+    let anchor = anchors.create_anchor(pos(2), AnchorAffinity::After);
+    let mut rope = AnchoredSumTree::with_anchors(SumTreeRope::from_text("é🙂z"), anchors);
+    let pair = rope.create_pair(span(0, 7), PairAffinity::Outer);
+
+    EditText::insert(&mut rope, AbsolutePosition::<CharUnit>::new(1), "λ").unwrap();
+    assert_eq!(TextLength::<CharUnit>::size_in(&rope), 4);
+    let mut starts = Vec::new();
+    VisitRowStarts::<CharUnit>::visit_row_starts(&rope, 0..1, |at| starts.push(at.raw));
+    assert_eq!(starts, [0]);
+
+    assert_eq!(rope.resolve_anchor(anchor), pos(4));
+    assert_eq!(
+        rope.resolve_anchor::<CharUnit>(anchor),
+        AbsolutePosition::new(2)
+    );
+    assert_eq!(rope.resolve_pair(pair), span(0, 9));
+    let bounds: BoundsSpan<AbsolutePosition<ByteUnit>> = rope.resolve_pair(pair);
+    assert_eq!(rope.read_span(bounds), "éλ🙂z");
+}
+
+#[test]
+fn sum_tree_and_chunked_apl_share_byte_edits_across_seams() {
+    use texist::bst::EditError;
+
+    let mut expected = "a🙂é\n".repeat(800);
+    let text = SumTreeRope::from_text(expected.clone());
+    let mut rope = ChunkedAplSumTreeRope::from_rope(text);
+    let before = rope.create_anchor(pos(1024), AnchorAffinity::Before);
+    let after = rope.create_anchor(pos(1024), AnchorAffinity::After);
+    let pair = rope.create_pair(span(2048, 5000), PairAffinity::Outer);
+    let endpoints = rope.pair_anchors(pair);
+    let group = rope.coincident_anchors_of(before);
+    assert_eq!(rope.coincident_anchors(group).count(), 2);
+
+    let invalid = AbsolutePosition::<Utf16Unit>::new(2);
+    assert_eq!(
+        rope.try_insert(invalid, "bad"),
+        Err(texist::model::InsertTextError::InvalidSplit)
+    );
+    assert_eq!(rope.try_resolve_byte_anchor(after), Ok(pos(1024)));
+
+    rope.insert(pos(1024), "🙂");
+    expected.insert_str(1024, "🙂");
+    assert_eq!(rope.try_resolve_byte_anchor(before), Ok(pos(1024)));
+    assert_eq!(rope.try_resolve_byte_anchor(after), Ok(pos(1028)));
+    assert_eq!(
+        rope.try_resolve_anchor::<Utf16Unit>(after),
+        Ok(AbsolutePosition::new(642))
+    );
+    assert_eq!(rope.read_span(pair), expected[2052..5004]);
+
+    rope.replace(span(1024, 4100), "λ");
+    expected.replace_range(1024..4100, "λ");
+    assert_eq!(rope.try_resolve_byte_anchor(before), Ok(pos(1024)));
+    assert_eq!(
+        rope.try_resolve_byte_anchor(after),
+        Err(EditError::InvalidHandle)
+    );
+    assert_eq!(
+        rope.try_resolve_byte_anchor(endpoints.end),
+        Err(EditError::InvalidHandle)
+    );
+    assert_eq!(rope.try_destroy_pair(pair), Err(EditError::InvalidHandle));
+    assert_eq!(rope.read_span(span(0, expected.len())), expected);
 }
 
 /// Enumerate scalar byte boundaries including EOF.
@@ -780,7 +889,10 @@ fn leaf_replacements_keep_before_cut_pairs_and_refresh_changed_metadata() {
 
 #[test]
 fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
-    use texist::{bst::EditError, model::anchor::PairAnchors};
+    use texist::{
+        bst::EditError,
+        model::{DeleteTextError, EditText, anchor::PairAnchors},
+    };
 
     let mut rope = RopeBst2D::from_text("abcdefg");
     let mut left = Vec::new();
@@ -814,6 +926,10 @@ fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
         rope.try_delete(span(1, 5)),
         Err(EditError::ReferenceOverflow)
     );
+    assert_eq!(
+        EditText::delete(&mut rope, span(1, 5)),
+        Err(DeleteTextError::StorageLimit)
+    );
     assert_eq!(text(&rope), "abcdefg");
     assert_eq!(rope.resolve_position(interior), pos(3));
     assert_eq!(rope.resolve_span(pair), span(2, 6));
@@ -843,7 +959,13 @@ fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
 
 #[test]
 fn checked_creation_and_edits_report_unicode_and_batch_errors() {
-    use texist::{bst::EditError, model::SortedAbsolutePositionBatch};
+    use texist::{
+        bst::EditError,
+        model::{
+            BatchTextEditError, EditText, ReplaceTextError, SortedAbsolutePositionBatch, TextEdit,
+            TextEditBatch,
+        },
+    };
 
     let mut rope = RopeBst2D::from_text("a🙂bc");
     let utf16 = AbsolutePosition::<Utf16Unit>::new;
@@ -866,6 +988,14 @@ fn checked_creation_and_edits_report_unicode_and_batch_errors() {
     assert_eq!(
         rope.try_batch_replace(&overlapping, "x"),
         Err(EditError::OverlappingEdits)
+    );
+    assert_eq!(
+        EditText::apply_batch(&mut rope, TextEditBatch::new(&overlapping, "x")),
+        Err(BatchTextEditError::OverlappingEdits)
+    );
+    assert_eq!(
+        EditText::batch_replace(&mut rope, &SpanArrayBatch([span(0, 99)].into()), "x"),
+        Err(BatchTextEditError::Edit(ReplaceTextError::OutOfBounds))
     );
 
     let original = rope
@@ -891,8 +1021,8 @@ fn checked_creation_and_edits_report_unicode_and_batch_errors() {
         1
     );
     assert_eq!(text(&rope), "a🙂bc");
-    rope.try_replace(BoundsSpan::new(utf16(1), utf16(3)), "é")
-        .unwrap();
+    let edit = TextEdit::from_offset(utf16(3), TextOffset::new(-2), "é").unwrap();
+    EditText::apply_edit(&mut rope, edit).unwrap();
     assert_eq!(text(&rope), "aébc");
     assert_eq!(rope.resolve_position(original), pos(1));
 }

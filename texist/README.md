@@ -1,20 +1,16 @@
 # Texist
 
 Texist is a Rust library for tracking positions and ranges through text edits.
-It provides both an anchor model that leaves text storage to the caller and a
-UTF-8 rope that manages text and anchors in the same tree.
-
-Both models use a **Boundary Subdivision Tree (BST)**. Leaves hold consecutive
-segments. Internal nodes represent cuts between those segments and can be
-referenced by stable handles. Each node stores a summary of its own subtree.
-Edits refresh the affected ancestor paths. To resolve a known boundary, the
-tree reads the summaries of the preceding subtrees that make up its offset.
+Use `RopeBst2D` to store UTF-8 text and persistent anchors in one Boundary
+Subdivision Tree (BST), or use a structural anchor model with text storage
+you already own. `SumTreeRope` stores text in adaptive chunks and can be
+paired with a separate anchor model.
 
 Add Texist to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-texist = "0.4.0"
+texist = "0.5.0"
 ```
 
 ## Example
@@ -53,6 +49,8 @@ document.destroy_anchor(anchor);
 | `anchor::chunked::Chunked<Apl>` | Track byte positions in independent APL chunks. Local edits visit the intersecting chunks, and a prefix index resolves global offsets. |
 | `StructuralAnchorBst2D` | Track byte positions and line information supplied by the caller. |
 | `RopeBst1D` / `RopeBst2D` | Store UTF-8 text and anchors together. Rope coordinates support bytes, Unicode scalar values, and UTF-16 code units. The 2D variant also provides line lookup. |
+| `SumTreeRope` | Store UTF-8 text in adaptive chunks with byte, scalar, UTF-16, and line coordinates. |
+| `AnchoredSumTree<A>` | Pair a `SumTreeRope` with a byte-coordinate anchor model. Use `ChunkedAplSumTreeRope` for the chunked APL pairing. |
 | `Bst<S>` | Define your own segment and summary types or work directly with boundary handles and cursors. |
 
 The `model` module provides typed positions and spans, including absolute
@@ -76,15 +74,35 @@ created with zero bytes starts with one chunk. Implement the public
 
 ## Checked edits
 
-The concrete BST, anchor, and rope types provide `try_*` methods that return
-`texist::bst::EditError` for invalid input or structural limits. For example,
-`RopeBst2D::try_insert` takes an absolute coordinate and reports a byte offset
-inside a UTF-8 character or a UTF-16 offset inside a surrogate pair as
-`EditError::InvalidSplit`. The existing model traits retain their signatures.
+Use `model::EditText` to edit a rope through a shared interface. `TextEdit`
+holds a span and replacement text. `TextEditBatch` applies the same
+replacement to disjoint spans in the original document. `TextLength` measures
+the document in a specific unit, and `VisitRowStarts` visits consecutive
+LF-delimited row starts on models that support line lookup.
 
-Checked rope batches validate coordinates, sizes, and overlap before editing.
-If a later edit hits a structural limit, edits already applied to its right can
-remain. If you catch a panic during a mutation, discard the tree and its handles.
+```rust
+use texist::{
+    model::{AbsolutePosition, BoundsSpan, EditText, ReadTextSpan, TextEdit, unit::CharUnit},
+    rope::SumTreeRope,
+};
+
+let mut rope = SumTreeRope::from_text("a🙂c");
+let at = AbsolutePosition::<CharUnit>::new;
+let edit = TextEdit::new(BoundsSpan::new(at(1), at(2)), "β");
+EditText::apply_edit(&mut rope, edit).unwrap();
+assert_eq!(rope.read_span(BoundsSpan::new(at(0), at(3))), "aβc");
+```
+
+The shared methods return operation-specific errors. For example, editing at
+a UTF-16 offset inside a surrogate pair returns an invalid split error.
+Concrete methods document their own error types. A checked BST edit that
+reaches a storage limit can leave part of the edit applied. If a panic is
+caught during a mutation, discard the affected model and its handles.
+
+`AnchoredSumTree<A>` supports checked text edits when its anchor model
+implements `StructuralSpanEdit`. APL and Chunked APL implement this
+contract, so an anchor edit that returns an error leaves both anchors and text
+unchanged.
 
 ## Benchmarks
 

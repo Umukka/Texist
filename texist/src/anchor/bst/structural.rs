@@ -11,14 +11,15 @@ use super::AnchorBst;
 
 use crate::{
     bst::{
-        BytePosition, DeltaSegment, DeltaSummary, LineLookup, LineSummary, SizeIn, TextSegment,
-        TextSummary, replacement_byte_len,
+        BytePosition, DeltaSegment, LineLookup, LineSummary, SizeIn, TextSegment,
+        replacement_byte_len,
     },
     model::{
         TextOffset, TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
-        anchor::{PositionResolution, SpanResolution, StructuralEdit, StructuralSpanEdit},
+        anchor::{PositionResolution, SpanResolution, StructuralEdit},
         unit::ByteUnit,
     },
+    sumtree::{DeltaSummary, Segment, Summary},
 };
 
 /// A byte-based anchor model retaining LF positions but no text.
@@ -107,16 +108,19 @@ impl From<&str> for StructuralSegment2D {
     }
 }
 
-impl TextSegment for StructuralSegment2D {
+impl Segment for StructuralSegment2D {
     /// Composable metadata representing this segment's content.
     type Summary = StructuralSegmentSummary2D;
-    /// A segment-local byte range and the structural segment replacing it.
-    type Mutation = (Range<u32>, Self);
 
     /// Return the segment's current composable metadata.
     fn summary(&self) -> Self::Summary {
         self.summary.clone()
     }
+}
+
+impl TextSegment for StructuralSegment2D {
+    /// A segment-local byte range and the structural segment replacing it.
+    type Mutation = (Range<u32>, Self);
 
     /// Consume adjacent left and right segments and concatenate them in that order.
     fn merge(mut left: Self, right: Self) -> Self {
@@ -230,7 +234,7 @@ impl AdditiveIdentity for StructuralSegmentSummary2D {
     }
 }
 
-impl TextSummary for StructuralSegmentSummary2D {
+impl Summary for StructuralSegmentSummary2D {
     #[inline]
     fn same_summary(&self, other: &Self) -> bool {
         self == other
@@ -316,7 +320,7 @@ impl AdditiveIdentity for StructuralSegmentSummary1D {
     }
 }
 
-impl TextSummary for StructuralSegmentSummary1D {
+impl Summary for StructuralSegmentSummary1D {
     #[inline]
     fn same_summary(&self, other: &Self) -> bool {
         self == other
@@ -356,9 +360,18 @@ impl DeltaSummary for StructuralSegmentSummary1D {
     }
 }
 
-impl TextSegment for StructuralSegment1D {
+impl Segment for StructuralSegment1D {
     /// Composable metadata representing this segment's content.
     type Summary = StructuralSegmentSummary1D;
+
+    /// Return the segment's current composable metadata.
+    #[inline]
+    fn summary(&self) -> Self::Summary {
+        self.summary.clone()
+    }
+}
+
+impl TextSegment for StructuralSegment1D {
     /// The segment-specific mutation payload; its offsets and replacement data are defined by the implementation.
     type Mutation = i32;
 
@@ -435,12 +448,6 @@ impl TextSegment for StructuralSegment1D {
                 segment
             })
             .collect()
-    }
-
-    /// Return the segment's current composable metadata.
-    #[inline]
-    fn summary(&self) -> Self::Summary {
-        self.summary.clone()
     }
 }
 
@@ -602,6 +609,21 @@ impl StructuralAnchorBst1D {
         );
     }
 
+    /// Replace each span with the same length. Spans refer to the original
+    /// document and must not overlap, though they may touch.
+    ///
+    /// Panics on invalid input or if a storage limit prevents the edit.
+    pub fn batch_replace<B: TextSpanBatch>(&mut self, spans: &B, new_size: TextSize<ByteUnit>)
+    where
+        Self: SpanResolution<B::Member, ByteUnit>,
+    {
+        self.batch_replace_spans_with_segment::<B, ByteUnit>(
+            spans,
+            StructuralSegment1D::new(new_size.raw),
+            || StructuralSegment1D::new(0),
+        );
+    }
+
     /// Deletes normalized bounds. Interior anchors are destroyed, as are After
     /// anchors at the start and Before anchors at the end. A pair is destroyed
     /// if either endpoint is selected, including its other endpoint. Surviving
@@ -649,26 +671,6 @@ where
         self.batch_apply_segment_edit::<P::Batch, ByteUnit>(
             positions,
             selection_offset,
-            StructuralSegment1D::new(new_size.raw),
-            || StructuralSegment1D::new(0),
-        );
-    }
-}
-
-impl<T: TextSpan> StructuralSpanEdit<T, ByteUnit> for StructuralAnchorBst1D
-where
-    Self: SpanResolution<T, ByteUnit>,
-{
-    /// Replace the normalized span with the supplied structural length.
-    fn collapse_span(&mut self, span: T, new_size: TextSize<ByteUnit>) {
-        self.replace(span, new_size);
-    }
-
-    /// Spans are resolved before mutation and applied from right to left.
-    /// An insertion strictly inside another selection is rejected as overlapping.
-    fn batch_collapse_spans(&mut self, spans: &T::Batch, new_size: TextSize<ByteUnit>) {
-        self.batch_replace_spans_with_segment::<T::Batch, ByteUnit>(
-            spans,
             StructuralSegment1D::new(new_size.raw),
             || StructuralSegment1D::new(0),
         );
