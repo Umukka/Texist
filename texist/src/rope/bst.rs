@@ -10,7 +10,7 @@ use unyk::num::AdditiveIdentity;
 
 use crate::{
     anchor::bst::{Anchor, AnchorBst, Pair},
-    bst::{BytePosition, LineLookup, LineSummary, SizeIn, TextSegment, TextSummary},
+    bst::{BytePosition, EditError, LineLookup, LineSummary, SizeIn, TextSegment, TextSummary},
     model::{
         AbsolutePosition, BoundsSpan, Extent, LineEnd, LineStart, OffsetSpan, Point,
         ReadTextPosition, ReadTextSpan, Row, TextOffset, TextPosition, TextPositionBatch, TextSpan,
@@ -248,6 +248,40 @@ macro_rules! rope_segment {
             pub fn into_string(self) -> String {
                 self.text
             }
+
+            fn visit_sorted_split_bytes<U: TextUnit>(
+                &self,
+                positions: impl Iterator<Item = u32>,
+                mut visit: impl FnMut(u32),
+            ) -> Option<()> {
+                let mut text = self.text.as_str();
+                let mut previous = 0;
+                let mut bytes = 0;
+                for position in positions {
+                    let distance = position.checked_sub(previous)?;
+                    if distance != 0 {
+                        let width = U::try_byte_position_in(text, distance)?;
+                        text = text.get(width as usize..)?;
+                        bytes += width;
+                        previous = position;
+                    }
+                    visit(bytes);
+                }
+                Some(())
+            }
+
+            fn replace_text(&mut self, range: Range<u32>, replacement: &str) {
+                assert!(
+                    range.start <= range.end && range.end as usize <= self.text.len(),
+                    "mutation is out of bounds"
+                );
+                let size = (self.text.len() - (range.end - range.start) as usize)
+                    .checked_add(replacement.len())
+                    .expect("text size overflow");
+                u32::try_from(size).expect("text size overflow");
+                self.text
+                    .replace_range(range.start as usize..range.end as usize, replacement);
+            }
         }
 
         impl From<String> for $segment {
@@ -279,16 +313,7 @@ macro_rules! rope_segment {
 
             /// Apply the segment-specific mutation and keep its summary consistent with its new content.
             fn mutate(&mut self, (range, replacement): Self::Mutation) {
-                assert!(
-                    range.start <= range.end && range.end as usize <= self.text.len(),
-                    "mutation is out of bounds"
-                );
-                let size = (self.text.len() - (range.end - range.start) as usize)
-                    .checked_add(replacement.len())
-                    .expect("text size overflow");
-                u32::try_from(size).expect("text size overflow");
-                self.text
-                    .replace_range(range.start as usize..range.end as usize, &replacement);
+                self.replace_text(range, &replacement);
             }
 
             /// Consume a segment and split it at a valid byte boundary, preserving order and allowing empty halves.
@@ -308,6 +333,27 @@ macro_rules! rope_segment {
                 left.text.push_str(&right.text);
                 left
             }
+
+            fn split_at_sorted_bytes(self, bytes: &[u32]) -> Vec<Self> {
+                let mut pieces = Vec::with_capacity(bytes.len() + 1);
+                let mut start = 0;
+                for end in bytes
+                    .iter()
+                    .map(|&byte| byte as usize)
+                    .chain(std::iter::once(self.text.len()))
+                {
+                    pieces.push(Self {
+                        text: self.text[start..end].to_owned(),
+                    });
+                    start = end;
+                }
+                pieces
+            }
+
+            fn replace_byte_range(mut self, range: Range<u32>, replacement: Option<Self>) -> Self {
+                self.replace_text(range, replacement.as_ref().map_or("", Self::as_str));
+                self
+            }
         }
 
         impl<U: TextUnit> BytePosition<U> for $segment {
@@ -319,6 +365,23 @@ macro_rules! rope_segment {
                     "position is not a UTF-8 character boundary"
                 );
                 byte
+            }
+
+            fn try_byte_position(&self, pos: u32) -> Option<u32> {
+                U::try_byte_position_in(&self.text, pos)
+            }
+
+            fn append_sorted_byte_positions(
+                &self,
+                positions: impl Iterator<Item = u32>,
+                output: &mut Vec<u32>,
+            ) -> Option<()> {
+                self.visit_sorted_split_bytes::<U>(positions, |offset| output.push(offset))
+            }
+
+            fn split_positions_are_valid(&self, positions: impl Iterator<Item = u32>) -> bool {
+                self.visit_sorted_split_bytes::<U>(positions, |_| {})
+                    .is_some()
             }
         }
     };
@@ -428,6 +491,128 @@ macro_rules! rope_edits {
             /// Construct an anchor-empty rope owning the supplied UTF-8 text in one root leaf.
             pub fn from_text(text: impl Into<String>) -> Self {
                 Self::with_root(<$segment>::from(text.into()))
+            }
+
+            /// Insert at an absolute coordinate, returning input errors before editing.
+            pub fn try_insert<U: TextUnit>(
+                &mut self,
+                pos: AbsolutePosition<U>,
+                text: impl Into<String>,
+            ) -> Result<(), EditError>
+            where
+                <$segment as TextSegment>::Summary: SizeIn<U>,
+            {
+                let text = Self::checked_edit_segment(text.into())?;
+                self.try_insert_segment_at::<U>(pos.raw, text)
+            }
+
+            /// Delete checked absolute bounds. A seam with too many retained
+            /// anchors is rejected before removing text or changing ownership.
+            pub fn try_delete<U: TextUnit>(
+                &mut self,
+                bounds: BoundsSpan<AbsolutePosition<U>>,
+            ) -> Result<(), EditError>
+            where
+                <$segment as TextSegment>::Summary: SizeIn<U>,
+            {
+                let (start, end) = (bounds.start.raw, bounds.end.raw);
+                self.try_delete_segment_range::<U>(
+                    start.min(end),
+                    start.max(end),
+                    <$segment>::default,
+                )
+            }
+
+            /// Replace checked absolute bounds. If the deletion succeeds but
+            /// making the new cut hits a topology or reference limit, the deletion
+            /// remains applied.
+            pub fn try_replace<U: TextUnit>(
+                &mut self,
+                bounds: BoundsSpan<AbsolutePosition<U>>,
+                text: impl Into<String>,
+            ) -> Result<(), EditError>
+            where
+                <$segment as TextSegment>::Summary: SizeIn<U>,
+            {
+                let (start, end) = (bounds.start.raw, bounds.end.raw);
+                let text = Self::checked_edit_segment(text.into())?;
+                self.try_replace_segment_range::<U>(
+                    start.min(end),
+                    start.max(end),
+                    text,
+                    <$segment>::default,
+                )
+            }
+
+            /// Replace positions from a checked snapshot batch. All coordinates,
+            /// overlaps and sizes are validated up front. If a cut-changing edit
+            /// later hits a topology or reference limit, edits applied on its right
+            /// remain in the document.
+            pub fn try_batch_replace<U: TextUnit, B>(
+                &mut self,
+                spans: &B,
+                text: impl Into<String>,
+            ) -> Result<(), EditError>
+            where
+                B: TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
+                <$segment as TextSegment>::Summary: SizeIn<U>,
+            {
+                let text = Self::checked_edit_segment(text.into())?;
+                let ranges = (0..spans.len())
+                    .map(|i| {
+                        let bounds = spans.get(i);
+                        let (start, end) = (bounds.start.raw, bounds.end.raw);
+                        (start.min(end), start.max(end))
+                    })
+                    .collect();
+                self.try_replace_segment_ranges::<U>(ranges, text, <$segment>::default)
+            }
+
+            /// Replace the selection at an absolute coordinate and a checked signed displacement.
+            pub fn try_apply_edit<U: TextUnit>(
+                &mut self,
+                pos: AbsolutePosition<U>,
+                selection: TextOffset<U>,
+                text: impl Into<String>,
+            ) -> Result<(), EditError>
+            where
+                <$segment as TextSegment>::Summary: SizeIn<U>,
+            {
+                let end = pos
+                    .raw
+                    .checked_add_signed(selection.raw)
+                    .ok_or(EditError::OutOfBounds)?;
+                self.try_replace(BoundsSpan::new(pos, AbsolutePosition::new(end)), text)
+            }
+
+            /// Replace selections from snapshot coordinates. As with
+            /// `try_batch_replace`, a structural error can leave edits to its right applied.
+            pub fn try_batch_apply_edit<U: TextUnit, B>(
+                &mut self,
+                positions: &B,
+                selection: TextOffset<U>,
+                text: impl Into<String>,
+            ) -> Result<(), EditError>
+            where
+                B: TextPositionBatch<Member = AbsolutePosition<U>>,
+                <$segment as TextSegment>::Summary: SizeIn<U>,
+            {
+                let text = Self::checked_edit_segment(text.into())?;
+                let ranges = (0..positions.len())
+                    .map(|i| {
+                        let start = positions.get(i).raw;
+                        let end = start
+                            .checked_add_signed(selection.raw)
+                            .ok_or(EditError::OutOfBounds)?;
+                        Ok((start.min(end), start.max(end)))
+                    })
+                    .collect::<Result<_, EditError>>()?;
+                self.try_replace_segment_ranges::<U>(ranges, text, <$segment>::default)
+            }
+
+            fn checked_edit_segment(text: String) -> Result<$segment, EditError> {
+                u32::try_from(text.len()).map_err(|_| EditError::SizeOverflow)?;
+                Ok(<$segment>::from(text))
             }
 
             /// Insert text at a position measured in U. When the position is

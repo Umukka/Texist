@@ -1,0 +1,468 @@
+use std::ops::Range;
+
+use editor_core::{AnchorBias, LineIndex, TextAnchor};
+use texist::{
+    anchor::{
+        apl::{Anchor as AplAnchor, Apl},
+        bst::{Anchor, AnchorBst, structural::StructuralAnchorBst1D},
+        chunked::{Anchor as ChunkedAnchor, Chunked},
+    },
+    bst::{BytePosition, SizeIn},
+    model::{
+        AbsolutePosition, BoundsSpan, PositionArrayBatch, ReadTextSpan, Row,
+        SortedAbsolutePositionBatch, SpanArrayBatch, TextOffset, TextSize,
+        anchor::{
+            AnchorAffinity, AnchorHandle, BatchCreateAnchors, PositionResolution, StructuralEdit,
+        },
+        unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
+    },
+    rope::RopeBST2D,
+};
+
+use super::trace::{Edit, Trace};
+
+type Position = AbsolutePosition<CharUnit>;
+type Span = BoundsSpan<Position>;
+
+fn span(start: usize, end: usize) -> Span {
+    BoundsSpan::new(Position::new(start as u32), Position::new(end as u32))
+}
+
+pub trait Backend {
+    const NAME: &'static str;
+    const HANDLE_LOOKUP: bool;
+    const CACHE_POSITIONS: bool = Self::HANDLE_LOOKUP;
+    const STORES_TEXT: bool;
+    fn new(trace: &Trace) -> Self;
+    fn edit(
+        &mut self,
+        edits: &[Edit],
+        text: &str,
+        inserted: usize,
+        added_lines: usize,
+        retired: Range<usize>,
+    );
+    fn resolve(&self, id: usize) -> usize;
+    fn lines(&self, _: Range<usize>, _: &mut Vec<usize>) {
+        unreachable!("anchor-only mode supplies row starts")
+    }
+    fn len(&self) -> usize;
+    fn text(&self, _: Range<usize>) -> String {
+        unreachable!("anchor-only mode stores no text")
+    }
+    fn point(&self, _: usize, _: usize) -> usize {
+        unreachable!("anchor-only mode supplies row starts")
+    }
+    fn utf16_point(&self, _: usize, _: usize) -> usize {
+        unreachable!("anchor-only mode stores no Unicode index")
+    }
+    fn line_count(&self) -> usize;
+}
+
+// Selection offsets follow right affinity through a transaction, clamping
+// a covered endpoint to the end of the replacement.
+pub fn shifted(at: usize, edits: &[Edit], inserted: usize) -> usize {
+    let mut shift = 0;
+    for edit in edits {
+        if at < edit.chars.start {
+            break;
+        }
+        if at < edit.chars.end {
+            return ((edit.chars.start + inserted) as isize + shift) as usize;
+        }
+        shift += inserted as isize - edit.chars.len() as isize;
+    }
+    (at as isize + shift) as usize
+}
+
+fn create_anchors<U: TextUnit, S: BytePosition<U>>(
+    model: &mut AnchorBst<S>,
+    trace: &Trace,
+) -> Vec<Anchor>
+where
+    S::Summary: SizeIn<U>,
+{
+    let mut ids: Vec<_> = (0..trace.anchors.len()).collect();
+    ids.sort_unstable_by_key(|&id| trace.anchors[id]);
+    let batch = SortedAbsolutePositionBatch::from_sorted(
+        ids.iter()
+            .map(|&id| AbsolutePosition::<U>::new(trace.anchors[id] as u32))
+            .collect(),
+    );
+    let mut sorted = vec![Anchor::START_SENTINEL; ids.len()];
+    model.batch_create_anchors(&batch, &mut sorted, AnchorAffinity::After);
+    let mut anchors = vec![Anchor::START_SENTINEL; ids.len()];
+    for (id, handle) in ids.into_iter().zip(sorted) {
+        anchors[id] = handle;
+    }
+    anchors
+}
+
+fn updated_line_count(lines: usize, edits: &[Edit], added_lines: usize) -> usize {
+    lines + added_lines * edits.len() - edits.iter().map(|edit| edit.removed_lines).sum::<usize>()
+}
+
+pub struct TexistAnchor {
+    model: StructuralAnchorBst1D,
+    anchors: Vec<Anchor>,
+    line_count: usize,
+}
+
+impl Backend for TexistAnchor {
+    const NAME: &'static str = "texist";
+    const HANDLE_LOOKUP: bool = true;
+    const STORES_TEXT: bool = false;
+
+    fn new(trace: &Trace) -> Self {
+        let mut model = StructuralAnchorBst1D::with_size(trace.chars as u32);
+        // A structural byte is one abstract position unit. These offsets count
+        // Unicode scalars in the trace and do not address a UTF-8 buffer.
+        let anchors = create_anchors::<ByteUnit, _>(&mut model, trace);
+        Self {
+            model,
+            anchors,
+            line_count: trace.lines,
+        }
+    }
+
+    fn edit(
+        &mut self,
+        edits: &[Edit],
+        _: &str,
+        inserted: usize,
+        added_lines: usize,
+        retired: Range<usize>,
+    ) {
+        let pos = |at: usize| AbsolutePosition::<ByteUnit>::new(at as u32);
+        let size = TextSize::new(inserted as u32);
+        if let [edit] = edits {
+            let range = BoundsSpan::new(pos(edit.chars.start), pos(edit.chars.end));
+            if edit.chars.is_empty() {
+                self.model.insert(range.start, size);
+            } else if inserted == 0 {
+                self.model.delete(range);
+            } else {
+                self.model.replace(range, size);
+            }
+        } else {
+            // A rename replaces multiple occurrences of the same spelling.
+            let width = edits[0].chars.len();
+            debug_assert!(edits.iter().all(|edit| edit.chars.len() == width));
+            let starts =
+                PositionArrayBatch(edits.iter().map(|edit| pos(edit.chars.start)).collect());
+            StructuralEdit::<AbsolutePosition<ByteUnit>, ByteUnit>::batch_apply_edit(
+                &mut self.model,
+                &starts,
+                TextOffset::new(width as i32),
+                size,
+            );
+        }
+        self.anchors[retired].fill(Anchor::START_SENTINEL);
+        self.line_count = updated_line_count(self.line_count, edits, added_lines);
+    }
+    fn resolve(&self, id: usize) -> usize {
+        let pos: AbsolutePosition<ByteUnit> = self.model.resolve_position(self.anchors[id]);
+        pos.raw as usize
+    }
+    fn len(&self) -> usize {
+        self.model.size() as usize
+    }
+    fn line_count(&self) -> usize {
+        self.line_count
+    }
+}
+
+type ChunkedAplAnchor = ChunkedAnchor<AplAnchor>;
+
+pub struct ChunkedApl {
+    model: Chunked<Apl>,
+    anchors: Vec<ChunkedAplAnchor>,
+    line_count: usize,
+}
+
+impl Backend for ChunkedApl {
+    const NAME: &'static str = "texist_chunked_apl";
+    const HANDLE_LOOKUP: bool = true;
+    const STORES_TEXT: bool = false;
+
+    fn new(trace: &Trace) -> Self {
+        let mut model = Chunked::with_size(trace.chars as u32, 1024);
+        let positions = PositionArrayBatch(
+            trace
+                .anchors
+                .iter()
+                .map(|&at| AbsolutePosition::<ByteUnit>::new(at as u32))
+                .collect(),
+        );
+        let mut anchors = vec![ChunkedAplAnchor::START_SENTINEL; trace.anchors.len()];
+        model.batch_create_anchors(&positions, &mut anchors, AnchorAffinity::After);
+        Self {
+            model,
+            anchors,
+            line_count: trace.lines,
+        }
+    }
+
+    fn edit(
+        &mut self,
+        edits: &[Edit],
+        _: &str,
+        inserted: usize,
+        added_lines: usize,
+        retired: Range<usize>,
+    ) {
+        let bounds = |edit: &Edit| {
+            BoundsSpan::new(
+                AbsolutePosition::<ByteUnit>::new(edit.chars.start as u32),
+                AbsolutePosition::<ByteUnit>::new(edit.chars.end as u32),
+            )
+        };
+        let size = TextSize::new(inserted as u32);
+        if let [edit] = edits {
+            self.model.try_replace(bounds(edit), size).unwrap();
+        } else {
+            let spans = SpanArrayBatch(edits.iter().map(bounds).collect());
+            self.model.try_batch_replace(&spans, size).unwrap();
+        }
+        self.anchors[retired].fill(ChunkedAplAnchor::START_SENTINEL);
+        self.line_count = updated_line_count(self.line_count, edits, added_lines);
+    }
+
+    fn resolve(&self, id: usize) -> usize {
+        self.model.resolve_position(self.anchors[id]).raw as usize
+    }
+
+    fn len(&self) -> usize {
+        self.model.size() as usize
+    }
+    fn line_count(&self) -> usize {
+        self.line_count
+    }
+}
+
+pub struct Texist {
+    rope: RopeBST2D,
+    anchors: Vec<Anchor>,
+    line_count: usize,
+}
+
+impl Texist {
+    fn at<U: texist::model::unit::TextUnit>(&self, anchor: Anchor) -> usize
+    where
+        RopeBST2D: PositionResolution<Anchor, U>,
+    {
+        let at: AbsolutePosition<U> = self.rope.resolve_position(anchor);
+        at.raw as usize
+    }
+}
+
+impl Backend for Texist {
+    const NAME: &'static str = "texist";
+    const HANDLE_LOOKUP: bool = true;
+    const STORES_TEXT: bool = true;
+    fn new(trace: &Trace) -> Self {
+        let mut rope = RopeBST2D::from_text(trace.text.as_str());
+        let anchors = create_anchors::<CharUnit, _>(&mut rope, trace);
+        Self {
+            rope,
+            anchors,
+            line_count: trace.lines,
+        }
+    }
+
+    fn edit(
+        &mut self,
+        edits: &[Edit],
+        text: &str,
+        _: usize,
+        added_lines: usize,
+        retired: Range<usize>,
+    ) {
+        if let [edit] = edits {
+            let range = span(edit.chars.start, edit.chars.end);
+            if edit.chars.is_empty() {
+                self.rope
+                    .insert(Position::new(edit.chars.start as u32), text);
+            } else if text.is_empty() {
+                self.rope.delete(range);
+            } else {
+                self.rope.replace(range, text);
+            }
+        } else {
+            let spans = SpanArrayBatch(
+                edits
+                    .iter()
+                    .map(|e| span(e.chars.start, e.chars.end))
+                    .collect(),
+            );
+            self.rope.batch_replace(&spans, text);
+        }
+        self.anchors[retired].fill(Anchor::START_SENTINEL);
+        self.line_count = updated_line_count(self.line_count, edits, added_lines);
+    }
+
+    fn resolve(&self, id: usize) -> usize {
+        self.at::<CharUnit>(self.anchors[id])
+    }
+
+    fn lines(&self, rows: Range<usize>, out: &mut Vec<usize>) {
+        self.rope
+            .visit_row_starts(rows.start as u32..rows.end as u32, |at: Position| {
+                out.push(at.raw as usize)
+            });
+    }
+
+    fn len(&self) -> usize {
+        self.rope.size_in::<CharUnit>() as usize
+    }
+    fn text(&self, range: Range<usize>) -> String {
+        self.rope.read_span(span(range.start, range.end))
+    }
+    fn point(&self, row: usize, column: usize) -> usize {
+        let at: Position = self.rope.resolve_position(texist::model::Point::new(
+            Row::new(row as u32),
+            column as u32,
+        ));
+        at.raw as usize
+    }
+
+    fn utf16_point(&self, row: usize, column: usize) -> usize {
+        let at: AbsolutePosition<Utf16Unit> = self.rope.resolve_position(
+            texist::model::Point::new(Row::new(row as u32), column as u32),
+        );
+        at.raw as usize
+    }
+
+    fn line_count(&self) -> usize {
+        self.line_count
+    }
+}
+
+pub struct Core<const WITH_TEXT: bool> {
+    index: Option<LineIndex>,
+    chars: usize,
+    lines: usize,
+    anchors: Vec<TextAnchor>,
+    order: Vec<usize>,
+}
+
+impl<const WITH_TEXT: bool> Backend for Core<WITH_TEXT> {
+    const NAME: &'static str = "editor_core";
+    const HANDLE_LOOKUP: bool = false;
+    const STORES_TEXT: bool = WITH_TEXT;
+    fn new(trace: &Trace) -> Self {
+        let mut order: Vec<_> = (0..trace.anchors.len()).collect();
+        order.sort_unstable_by_key(|&id| trace.anchors[id]);
+        Self {
+            index: WITH_TEXT.then(|| LineIndex::from_text(&trace.text)),
+            chars: trace.chars,
+            lines: trace.lines,
+            anchors: trace
+                .anchors
+                .iter()
+                .map(|&at| TextAnchor::new(at, AnchorBias::Right))
+                .collect(),
+            order,
+        }
+    }
+
+    fn edit(
+        &mut self,
+        edits: &[Edit],
+        text: &str,
+        inserted: usize,
+        added_lines: usize,
+        retired: Range<usize>,
+    ) {
+        // Snapshot starts let us update each shifted slice once. A transaction
+        // with zero net shift on a slice never visits that slice.
+        let mut shift = 0;
+        let mut previous = self
+            .order
+            .partition_point(|&id| self.anchors[id].offset < edits[0].chars.start);
+        for edit in edits {
+            let start = previous
+                + self.order[previous..]
+                    .partition_point(|&id| self.anchors[id].offset < edit.chars.start);
+            let end = start
+                + self.order[start..]
+                    .partition_point(|&id| self.anchors[id].offset < edit.chars.end);
+            if shift != 0 {
+                for &id in &self.order[previous..start] {
+                    self.anchors[id].offset = (self.anchors[id].offset as isize + shift) as usize;
+                }
+            }
+            if start != end {
+                debug_assert!(!retired.is_empty());
+                debug_assert!(self.order[start..end].iter().all(|id| retired.contains(id)));
+                self.order.drain(start..end);
+            }
+            shift += inserted as isize - edit.chars.len() as isize;
+            previous = start;
+        }
+        if shift != 0 {
+            for &id in &self.order[previous..] {
+                self.anchors[id].offset = (self.anchors[id].offset as isize + shift) as usize;
+            }
+        }
+        if WITH_TEXT {
+            let index = self.index.as_mut().unwrap();
+            for edit in edits.iter().rev() {
+                if !edit.chars.is_empty() {
+                    index.delete(edit.chars.start, edit.chars.len());
+                }
+                if !text.is_empty() {
+                    index.insert(edit.chars.start, text);
+                }
+            }
+        } else {
+            self.chars = (self.chars as isize + shift) as usize;
+            self.lines = updated_line_count(self.lines, edits, added_lines);
+        }
+    }
+
+    fn resolve(&self, id: usize) -> usize {
+        self.anchors[id].offset
+    }
+    fn lines(&self, rows: Range<usize>, out: &mut Vec<usize>) {
+        out.extend(rows.map(|row| self.index.as_ref().unwrap().position_to_char_offset(row, 0)));
+    }
+    fn len(&self) -> usize {
+        if WITH_TEXT {
+            self.index.as_ref().unwrap().char_count()
+        } else {
+            self.chars
+        }
+    }
+    fn text(&self, range: Range<usize>) -> String {
+        self.index
+            .as_ref()
+            .unwrap()
+            .get_range(range.start, range.len())
+    }
+    fn point(&self, row: usize, column: usize) -> usize {
+        self.index
+            .as_ref()
+            .unwrap()
+            .position_to_char_offset(row, column)
+    }
+    fn utf16_point(&self, row: usize, column: usize) -> usize {
+        // editor-core 0.4.1 exposes scalar and byte coordinates via LineIndex.
+        // This fallback is used only by the independent Unicode validator.
+        let start = self.index.as_ref().unwrap().position_to_char_offset(row, 0);
+        self.index
+            .as_ref()
+            .unwrap()
+            .get_range(0, start)
+            .encode_utf16()
+            .count()
+            + column
+    }
+    fn line_count(&self) -> usize {
+        if WITH_TEXT {
+            self.index.as_ref().unwrap().line_count()
+        } else {
+            self.lines
+        }
+    }
+}

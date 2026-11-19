@@ -24,6 +24,13 @@ pub trait TextUnit: Copy + Eq {
     /// validate their ranges, and UTF-16 rejects the middle of a surrogate pair.
     fn byte_position_in(s: &str, pos: u32) -> u32;
 
+    /// Convert to a valid UTF-8 split, or return None for an invalid position.
+    /// Custom units may override this to report errors from their conversion.
+    fn try_byte_position_in(s: &str, pos: u32) -> Option<u32> {
+        let byte = Self::byte_position_in(s, pos);
+        s.is_char_boundary(byte as usize).then_some(byte)
+    }
+
     /// Read one unit at a byte position.
     ///
     /// Byte reads accept any byte; scalar and UTF-16 reads require a scalar boundary.
@@ -115,26 +122,21 @@ impl TextUnit for Utf16Unit {
     /// Byte coordinates are returned unchanged; character and UTF-16 conversions
     /// validate their ranges, and UTF-16 rejects the middle of a surrogate pair.
     fn byte_position_in(s: &str, pos: u32) -> u32 {
-        let target = pos;
-        let mut utf16_pos = 0u32;
+        Self::try_byte_position_in(s, pos).expect("UTF-16 position is not a valid string boundary")
+    }
 
-        for (byte_pos, ch) in s.char_indices() {
-            if utf16_pos == target {
-                return byte_pos as u32;
+    fn try_byte_position_in(s: &str, pos: u32) -> Option<u32> {
+        let mut remaining = pos;
+        for (byte, ch) in s.char_indices() {
+            if remaining == 0 {
+                return u32::try_from(byte).ok();
             }
-
-            utf16_pos += ch.len_utf16() as u32;
-
-            assert!(
-                utf16_pos <= target,
-                "UTF-16 position is not a valid string boundary"
-            );
+            remaining = remaining.checked_sub(ch.len_utf16() as u32)?;
         }
-
-        if utf16_pos == target {
-            s.len() as u32
+        if remaining == 0 {
+            u32::try_from(s.len()).ok()
         } else {
-            panic!("UTF-16 position out of bounds")
+            None
         }
     }
 
@@ -221,12 +223,16 @@ impl TextUnit for CharUnit {
     /// validate their ranges, and UTF-16 rejects the middle of a surrogate pair.
     #[inline]
     fn byte_position_in(s: &str, pos: u32) -> u32 {
-        let mut chars = s.char_indices();
+        Self::try_byte_position_in(s, pos).expect("character position out of bounds")
+    }
 
+    #[inline]
+    fn try_byte_position_in(s: &str, pos: u32) -> Option<u32> {
+        let mut chars = s.char_indices();
         match chars.nth(pos as usize) {
-            Some((byte_pos, _)) => byte_pos as u32,
-            None if pos as usize == s.chars().count() => s.len() as u32,
-            None => panic!("character position out of bounds"),
+            Some((byte, _)) => u32::try_from(byte).ok(),
+            None if pos as usize == s.chars().count() => u32::try_from(s.len()).ok(),
+            None => None,
         }
     }
 

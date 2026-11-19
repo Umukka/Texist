@@ -12,8 +12,9 @@ pub mod structural;
 
 use crate::{
     bst::{
-        BoundaryHandle, BoundaryQueryResult, Bst, BstBoundaryCursor, BytePosition, Left,
-        LineLookup, LineSummary, NodeIndex, Right, SizeIn, TextSegment,
+        BoundaryHandle, BoundaryQueryResult, Bst, BstBoundaryCursor, BytePosition, EditError,
+        InsertionSite, Left, LineLookup, LineSummary, LiveSlots, NodeIndex, ReleaseLiveSlot, Right,
+        SizeIn, TextSegment, TextSummary,
     },
     model::{
         AbsolutePosition, BoundsSpan, Extent, ExtentBatch, LineEnd, LineStart, OffsetSpan, Point,
@@ -146,11 +147,14 @@ fn preserves_start_cut<'a>(
     groups: &'a SlabArray<Vec<Anchor>>,
 ) -> impl Fn(BoundaryHandle) -> bool + Copy + 'a {
     move |boundary| {
-        groups.get_strict(boundary.as_usize()).iter().all(|anchor| {
-            // SAFETY: A reverse-group member has a live anchor entry.
-            let entry = unsafe { anchors.get_unchecked(anchor.as_usize()) };
-            entry.affinity == AnchorAffinity::Before
-        })
+        // An installed cut has a reverse group after a completed mutation.
+        unsafe { groups.live_slot(boundary.as_usize()) }
+            .iter()
+            .all(|anchor| {
+                // SAFETY: A reverse-group member has a live anchor entry.
+                let entry = unsafe { anchors.live_slot(anchor.as_usize()) };
+                entry.affinity == AnchorAffinity::Before
+            })
     }
 }
 
@@ -482,20 +486,6 @@ impl<S: TextSegment> AnchorBst<S> {
         self.bst.rebalance_tree()
     }
 
-    /// Append resolved positions for the anchors a caller will reuse in a read pass.
-    ///
-    /// Results preserve caller order and are a snapshot of the current model. Use
-    /// a caller-owned buffer to reuse its allocation across frames.
-    pub fn resolve_anchor_frame<U: TextUnit>(
-        &self,
-        anchors: &[Anchor],
-        positions: &mut Vec<AbsolutePosition<U>>,
-    ) where
-        S::Summary: SizeIn<U>,
-    {
-        positions.extend(anchors.iter().map(|&anchor| self.resolve_position(anchor)));
-    }
-
     /// Borrow structural storage for crate-level rope traversal without exposing
     /// mutable tree access or anchor ownership records.
     pub(crate) fn bst(&self) -> &Bst<S> {
@@ -631,7 +621,6 @@ impl<S: TextSegment> AnchorBst<S> {
     where
         S::Summary: SizeIn<U>,
     {
-        self.bst.assert_usable();
         for (index, entry) in &self.pairs {
             let pair = Pair::new(u32::try_from(index).expect("pair ID overflow"));
             // SAFETY: Live pair records own both endpoint anchors.
@@ -677,16 +666,16 @@ impl<S: TextSegment> AnchorBst<S> {
             .visit_cut_positions::<U>(start, end, |boundary, position| {
                 for &anchor in self.coincident_anchors.get_strict(boundary.as_usize()) {
                     // SAFETY: Every reverse-group member has a live anchor entry.
-                    let owner = unsafe { self.anchors.get_unchecked(anchor.as_usize()) }.user;
+                    let owner = unsafe { self.anchors.live_slot(anchor.as_usize()) }.user;
                     let AnchorUser::Pair(pair) = owner else {
                         continue;
                     };
                     // SAFETY: The active member is owned by an occupied pair entry.
-                    let entry = unsafe { self.pairs.get_unchecked(pair.as_usize()) };
+                    let entry = unsafe { self.pairs.live_slot(pair.as_usize()) };
                     let first_role = entry.start == anchor;
                     let other = if first_role { entry.end } else { entry.start };
                     // SAFETY: The live pair owns this endpoint, which retains its boundary.
-                    let other = unsafe { self.anchors.get_unchecked(other.as_usize()) }.boundary;
+                    let other = unsafe { self.anchors.live_slot(other.as_usize()) }.boundary;
                     let other = if other == boundary {
                         position
                     } else {
@@ -716,6 +705,117 @@ impl<S: TextSegment> AnchorBst<S> {
                 }
             });
         anchors.into_boxed_slice()
+    }
+
+    /// Destroy an independently owned anchor, or report why the handle cannot be released.
+    pub fn try_destroy_anchor(&mut self, anchor: Anchor) -> Result<(), EditError> {
+        let entry = self
+            .anchors
+            .get(anchor.as_usize())
+            .ok_or(EditError::InvalidHandle)?;
+        if entry.user != AnchorUser::Direct {
+            return Err(EditError::PairOwnedAnchor);
+        }
+        self.release_anchor(anchor);
+        Ok(())
+    }
+
+    /// Destroy a pair and its endpoints, or report a vacant pair handle.
+    pub fn try_destroy_pair(&mut self, pair: Pair) -> Result<(), EditError> {
+        if self.pairs.get(pair.as_usize()).is_none() {
+            return Err(EditError::InvalidHandle);
+        }
+        self.destroy_pair(pair);
+        Ok(())
+    }
+
+    /// Create an anchor at a checked absolute coordinate.
+    pub fn try_create_anchor<U: TextUnit>(
+        &mut self,
+        position: AbsolutePosition<U>,
+        affinity: AnchorAffinity,
+    ) -> Result<Anchor, EditError>
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        let boundary = self
+            .bst
+            .try_create_boundary_at_absolute_position::<U>(position.raw)?;
+        Ok(self.acquire_anchor(boundary, affinity, AnchorUser::Direct))
+    }
+
+    /// Create anchors at checked sorted coordinates.
+    pub fn try_batch_create_anchors<U: TextUnit>(
+        &mut self,
+        batch: &SortedAbsolutePositionBatch<U>,
+        out: &mut [Anchor],
+        affinity: AnchorAffinity,
+    ) -> Result<(), EditError>
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        let positions = batch.as_raw_ref();
+        if out.len() < positions.len() {
+            return Err(EditError::OutputTooShort);
+        }
+        let mut boundaries = vec![MaybeUninit::uninit(); positions.len()];
+        self.bst.try_create_boundary_at_sorted_positions::<U>(
+            positions,
+            OutputBuffer::new(&mut boundaries),
+        )?;
+        for (anchor, boundary) in out.iter_mut().zip(boundaries) {
+            // The successful raw batch initialized one handle per position.
+            *anchor = self.acquire_anchor(
+                unsafe { boundary.assume_init() },
+                affinity,
+                AnchorUser::Direct,
+            );
+        }
+        Ok(())
+    }
+
+    /// Create a pair after checking both absolute endpoints and their shared reference use.
+    pub fn try_create_pair<U: TextUnit>(
+        &mut self,
+        bounds: BoundsSpan<AbsolutePosition<U>>,
+        affinity: PairAffinity,
+    ) -> Result<Pair, EditError>
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        let reversed = bounds.start.raw > bounds.end.raw;
+        let positions = [
+            bounds.start.raw.min(bounds.end.raw),
+            bounds.start.raw.max(bounds.end.raw),
+        ];
+        let mut slots = [MaybeUninit::uninit(); 2];
+        self.bst.try_create_boundary_at_sorted_positions::<U>(
+            &positions,
+            OutputBuffer::new(&mut slots),
+        )?;
+        // The successful raw batch initialized both output slots.
+        let [mut start, mut end] = slots.map(|slot| unsafe { slot.assume_init() });
+        if reversed {
+            std::mem::swap(&mut start, &mut end);
+        }
+        let (start_affinity, end_affinity) = affinity.anchors();
+        let start = self.acquire_anchor(start, start_affinity, AnchorUser::Direct);
+        let end = self.acquire_anchor(end, end_affinity, AnchorUser::Direct);
+        Ok(self.own_pair(start, end))
+    }
+
+    fn own_pair(&mut self, start: Anchor, end: Anchor) -> Pair {
+        let id = self.pairs.acquire(PairEntry { start, end });
+        let pair = Pair::new(u32::try_from(id).expect("pair ID overflow"));
+        // The two live endpoints are independently owned until this transfer.
+        unsafe {
+            self.anchors.live_slot_mut(start.as_usize()).user = AnchorUser::Pair(pair);
+            self.anchors.live_slot_mut(end.as_usize()).user = AnchorUser::Pair(pair);
+        }
+        pair
     }
 
     // Each caller supplies one boundary reference for the new anchor to own.
@@ -817,7 +917,7 @@ impl<S: TextSegment> AnchorBst<S> {
     where
         S::Summary: SizeIn<U>,
     {
-        let entry = unsafe { self.anchors.get_unchecked(anchor.as_usize()) };
+        let entry = unsafe { self.anchors.live_slot(anchor.as_usize()) };
         let node = unsafe { self.bst.live_boundary_node(entry.boundary) };
         self.bst.resolve_boundary_node::<U>(node)
     }
@@ -825,7 +925,6 @@ impl<S: TextSegment> AnchorBst<S> {
     /// Borrow a live stored anchor entry; sentinel anchors are rejected because they have no pool entry.
     #[inline]
     fn get_anchor_entry(&self, anchor: Anchor) -> &AnchorEntry {
-        self.bst.assert_usable();
         assert!(
             !anchor.is_sentinel(),
             "sentinel anchors do not have stored anchor entries"
@@ -846,15 +945,12 @@ impl<S: TextSegment> AnchorBst<S> {
         let entry = self.get_anchor_entry(anchor);
         let (boundary, slot) = (entry.boundary, entry.group_slot);
         // SAFETY: A checked live anchor has a reverse-group slot.
-        let group = unsafe {
-            self.coincident_anchors
-                .get_mut_unchecked(boundary.as_usize())
-        };
+        let group = unsafe { self.coincident_anchors.live_slot_mut(boundary.as_usize()) };
         debug_assert_eq!(group[slot], anchor);
         group.swap_remove(slot);
         if let Some(&moved) = group.get(slot) {
             // SAFETY: The swapped value is another live member of this group.
-            unsafe { self.anchors.get_unchecked_mut(moved.as_usize()) }.group_slot = slot;
+            unsafe { self.anchors.live_slot_mut(moved.as_usize()) }.group_slot = slot;
         }
         if group.is_empty() {
             // Drop the allocation before the boundary ID can be reused.
@@ -886,7 +982,7 @@ impl<S: TextSegment> AnchorBst<S> {
                 .get_mut_unchecked(boundary.as_usize())
         };
         // SAFETY: Detaching checked the anchor without freeing its entry.
-        let entry = unsafe { self.anchors.get_unchecked_mut(anchor.as_usize()) };
+        let entry = unsafe { self.anchors.live_slot_mut(anchor.as_usize()) };
         entry.boundary = boundary;
         entry.group_slot = group.len();
         group.push(anchor);
@@ -905,7 +1001,7 @@ impl<S: TextSegment> AnchorBst<S> {
     fn release_anchor_deferred(&mut self, anchor: Anchor, released: &mut Vec<BoundaryHandle>) {
         let boundary = self.detach_anchor_group(anchor);
         // SAFETY: Detaching checked the anchor without freeing its entry.
-        unsafe { self.anchors.release_unchecked(anchor.as_usize()) };
+        unsafe { self.anchors.release_live_slot(anchor.as_usize()) };
         if self.bst.release_boundary_deferred(boundary) {
             released.push(boundary);
         }
@@ -916,7 +1012,7 @@ impl<S: TextSegment> AnchorBst<S> {
     fn release_anchor(&mut self, anchor: Anchor) -> () {
         let boundary = self.detach_anchor_group(anchor);
         // SAFETY: Detaching checked the anchor without freeing its entry.
-        unsafe { self.anchors.release_unchecked(anchor.as_usize()) };
+        unsafe { self.anchors.release_live_slot(anchor.as_usize()) };
         // SAFETY: The removed anchor owned this reference until release.
         unsafe { self.bst.release_live_boundary(boundary) };
     }
@@ -924,13 +1020,11 @@ impl<S: TextSegment> AnchorBst<S> {
     /// Borrow the ownership record of a live pair in this model.
     #[inline]
     fn get_pair_entry(&self, pair: Pair) -> &PairEntry {
-        self.bst.assert_usable();
         &self.pairs[pair.as_usize()]
     }
 
     /// Remove a pair's record. The caller releases its endpoint anchors.
     fn take_pair_entry(&mut self, pair: Pair) -> PairEntry {
-        self.bst.assert_usable();
         self.pairs.take_strict(pair.as_usize())
     }
 }
@@ -1788,14 +1882,7 @@ where
         assert_ne!(start, end, "pair endpoints must own separate anchors");
         assert_eq!(self.get_anchor_entry(start).user, AnchorUser::Direct);
         assert_eq!(self.get_anchor_entry(end).user, AnchorUser::Direct);
-        let id = self.pairs.acquire(PairEntry { start, end });
-        let pair = Pair::new(u32::try_from(id).expect("pair ID overflow"));
-        // SAFETY: Both owned endpoints were checked above and neither was removed.
-        unsafe {
-            self.anchors.get_unchecked_mut(start.as_usize()).user = AnchorUser::Pair(pair);
-            self.anchors.get_unchecked_mut(end.as_usize()).user = AnchorUser::Pair(pair);
-        }
-        pair
+        self.own_pair(start, end)
     }
 }
 
@@ -1955,64 +2042,194 @@ impl<S: TextSegment> AnchorBst<S> {
         S: BytePosition<U>,
         S::Summary: SizeIn<U>,
     {
-        let inserted_size = inserted.summary().size_in();
+        self.try_insert_segment_at::<U>(position, inserted)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    pub(crate) fn try_insert_segment_at<U: TextUnit>(
+        &mut self,
+        position: u32,
+        inserted: S,
+    ) -> Result<(), EditError>
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
         let size = self.bst.size_in::<U>();
-        assert!(position <= size, "position is out of bounds");
-        let end = position
-            .checked_add(inserted_size)
-            .expect("text size overflow");
-        size.checked_add(inserted_size).expect("text size overflow");
-        if inserted_size == 0 {
-            return;
+        if position > size {
+            return Err(EditError::OutOfBounds);
         }
-        let Some(boundary) = self.bst.boundary_at_position::<U>(position) else {
-            self.bst.insert_segment_at_position::<U>(position, inserted);
-            return;
+        let summary = inserted.summary();
+        let inserted_size = summary.size_in();
+        size.checked_add(inserted_size)
+            .ok_or(EditError::SizeOverflow)?;
+        let site = self.bst.locate_insertion::<U>(position);
+        if inserted_size == 0 {
+            if let InsertionSite::Leaf(node, local) = site {
+                self.bst.leaf_byte_position::<U>(node, local)?;
+            }
+            return Ok(());
+        }
+        self.bst.check_byte_growth(summary.size())?;
+        let (node, boundary) = match site {
+            InsertionSite::Cut(node, boundary) => (node, boundary),
+            InsertionSite::Leaf(node, local) => {
+                return self.bst.try_insert_at_leaf::<U>(node, local, inserted);
+            }
         };
-        let group = self.coincident_anchors.get_strict(boundary.as_usize());
+        // The cut found by the descent owns a reverse group in a completed tree.
+        let group = unsafe { self.coincident_anchors.live_slot(boundary.as_usize()) };
         let after_count = group
             .iter()
             .filter(|&&anchor| {
                 // SAFETY: Reverse-group membership guarantees a live slot.
-                unsafe { self.anchors.get_unchecked(anchor.as_usize()) }.affinity
+                unsafe { self.anchors.live_slot(anchor.as_usize()) }.affinity
                     == AnchorAffinity::After
             })
             .count();
         if after_count == 0 {
-            self.bst
-                .insert_segment_at_boundary::<Right>(boundary, inserted);
+            self.bst.insert_at_known_cut::<Right>(node, inserted);
         } else if after_count == group.len() {
-            self.bst
-                .insert_segment_at_boundary::<Left>(boundary, inserted);
+            self.bst.insert_at_known_cut::<Left>(node, inserted);
         } else {
-            // Retain the original boundary for Before anchors and split off
-            // After anchors at the end of the inserted segment.
-            let after_boundary = {
-                let mut session = self.bst.session_mut(boundary);
-                session.insert_segment::<Right>(inserted);
-                i32::try_from(inserted_size)
-                    .ok()
-                    .map(|offset| session.create_boundary_at_offset::<U>(offset))
+            self.bst
+                .check_insertion_split::<U>(node, position, after_count)?;
+            // Before anchors stay at the old cut. After anchors move to the
+            // cut at the end of the inserted segment.
+            self.bst.insert_at_known_cut::<Right>(node, inserted);
+            let after_boundary = if let Ok(offset) = i32::try_from(inserted_size) {
+                self.bst.create_boundary_at_offset::<U>(boundary, offset)
+            } else {
+                self.bst
+                    .create_boundary_at_absolute_position::<U>(position + inserted_size)
             };
-            let after_boundary = after_boundary
-                .unwrap_or_else(|| self.bst.create_boundary_at_absolute_position::<U>(end));
             let mut slot = 0;
-            while let Some(&anchor) = self
-                .coincident_anchors
-                .get_strict(boundary.as_usize())
-                .get(slot)
+            // Rebinding changes membership, so each step borrows the current group.
+            while let Some(&anchor) =
+                unsafe { self.coincident_anchors.live_slot(boundary.as_usize()) }.get(slot)
             {
                 // SAFETY: The anchor was read from the current reverse group.
-                let entry = unsafe { self.anchors.get_unchecked(anchor.as_usize()) };
+                let entry = unsafe { self.anchors.live_slot(anchor.as_usize()) };
                 if entry.affinity == AnchorAffinity::After {
                     self.rebind_anchor_boundary(anchor, after_boundary);
                 } else {
                     slot += 1;
                 }
             }
-            // Each moved anchor owns a reference; release creation's temporary one.
             self.bst.release_boundary(after_boundary);
         }
+        Ok(())
+    }
+
+    fn check_replacement<U: TextUnit>(
+        &self,
+        start: u32,
+        end: u32,
+        replacement: &S,
+    ) -> Result<(), EditError>
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        let size = self.bst.size_in::<U>();
+        if start > end || end > size {
+            return Err(EditError::OutOfBounds);
+        }
+        let first = self.bst.checked_byte_position::<U>(start)?;
+        let last = if start == end {
+            first
+        } else {
+            self.bst.checked_byte_position::<U>(end)?
+        };
+        let summary = replacement.summary();
+        (size - (end - start))
+            .checked_add(summary.size_in())
+            .ok_or(EditError::SizeOverflow)?;
+        (self.bst.byte_len() - (last - first))
+            .checked_add(summary.size())
+            .ok_or(EditError::SizeOverflow)?;
+        Ok(())
+    }
+
+    pub(crate) fn try_replace_segment_range<U: TextUnit>(
+        &mut self,
+        start: u32,
+        end: u32,
+        replacement: S,
+        empty: impl Fn() -> S,
+    ) -> Result<(), EditError>
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        if start == end {
+            return self.try_insert_segment_at::<U>(start, replacement);
+        }
+        self.check_replacement::<U>(start, end, &replacement)?;
+        let keep_start = preserves_start_cut(&self.anchors, &self.coincident_anchors);
+        if let Some((leaf, prefix)) = self.bst.leaf_for_replacement::<U>(start, end, &keep_start) {
+            self.bst
+                .replace_in_leaf::<U>(leaf, prefix, start, end, replacement);
+            return Ok(());
+        }
+        self.try_delete_segment_range::<U>(start, end, empty)?;
+        self.try_insert_segment_at::<U>(start, replacement)
+    }
+
+    pub(crate) fn try_replace_segment_ranges<U: TextUnit>(
+        &mut self,
+        mut ranges: Vec<(u32, u32)>,
+        replacement: S,
+        empty: impl Fn() -> S,
+    ) -> Result<(), EditError>
+    where
+        S: BytePosition<U> + Clone,
+        S::Summary: SizeIn<U>,
+    {
+        ranges.sort_unstable();
+        let original_size = self.bst.size_in::<U>();
+        let summary = replacement.summary();
+        let mut size = original_size;
+        let mut bytes = self.bst.byte_len();
+        let mut after = original_size;
+        for &(start, end) in ranges.iter().rev() {
+            if start > end || end > original_size {
+                return Err(EditError::OutOfBounds);
+            }
+            if end > after {
+                return Err(EditError::OverlappingEdits);
+            }
+            after = start;
+            let first = self.bst.checked_byte_position::<U>(start)?;
+            let last = if start == end {
+                first
+            } else {
+                self.bst.checked_byte_position::<U>(end)?
+            };
+            size = (size - (end - start))
+                .checked_add(summary.size_in())
+                .ok_or(EditError::SizeOverflow)?;
+            bytes = (bytes - (last - first))
+                .checked_add(summary.size())
+                .ok_or(EditError::SizeOverflow)?;
+        }
+        let keep_start = preserves_start_cut(&self.anchors, &self.coincident_anchors);
+        let replacement =
+            match self
+                .bst
+                .try_replace_leaf_ranges::<U>(&ranges, replacement, &keep_start)
+            {
+                Ok(()) => return Ok(()),
+                Err(replacement) => replacement,
+            };
+        let mut ranges = ranges.into_iter().rev().peekable();
+        while let Some((start, end)) = ranges.next() {
+            if ranges.peek().is_none() {
+                return self.try_replace_segment_range::<U>(start, end, replacement, &empty);
+            }
+            self.try_replace_segment_range::<U>(start, end, replacement.clone(), &empty)?;
+        }
+        Ok(())
     }
 
     /// Preflight the resulting length, delete normalized absolute bounds, and insert replacement at start.
@@ -2037,8 +2254,9 @@ impl<S: TextSegment> AnchorBst<S> {
             return;
         }
         let keep_start = preserves_start_cut(&self.anchors, &self.coincident_anchors);
-        if let Some(leaf) = self.bst.leaf_for_replacement::<U>(start, end, &keep_start) {
-            self.bst.replace_in_leaf::<U>(leaf, start, end, replacement);
+        if let Some((leaf, prefix)) = self.bst.leaf_for_replacement::<U>(start, end, &keep_start) {
+            self.bst
+                .replace_in_leaf::<U>(leaf, prefix, start, end, replacement);
             return;
         }
         self.delete_segment_range::<U>(start, end, empty);
@@ -2148,14 +2366,27 @@ impl<S: TextSegment> AnchorBst<S> {
         S: BytePosition<U>,
         S::Summary: SizeIn<U>,
     {
-        assert!(
-            start <= end && end <= self.bst.size_in::<U>(),
-            "deletion is out of bounds"
-        );
-        if start == end {
-            return;
+        self.try_delete_segment_range::<U>(start, end, empty)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    pub(crate) fn try_delete_segment_range<U: TextUnit>(
+        &mut self,
+        start: u32,
+        end: u32,
+        empty: impl Fn() -> S,
+    ) -> Result<(), EditError>
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        if start > end || end > self.bst.size_in::<U>() {
+            return Err(EditError::OutOfBounds);
         }
-        let (left, right) = self.bst.boundaries_at_span_ends::<U>(start, end);
+        if start == end {
+            return Ok(());
+        }
+        let (left, right) = self.bst.checked_span_end_cuts::<U>(start, end)?;
         let mut direct = Vec::new();
         let mut pairs = HashSet::new();
         let mut select = |anchor, owner| match owner {
@@ -2168,7 +2399,7 @@ impl<S: TextSegment> AnchorBst<S> {
             .visit_boundaries_in_span::<U>(start, end, |boundary| {
                 for &anchor in self.coincident_anchors.get_strict(boundary.as_usize()) {
                     // SAFETY: The cut's reverse group contains only live anchors.
-                    let entry = unsafe { self.anchors.get_unchecked(anchor.as_usize()) };
+                    let entry = unsafe { self.anchors.live_slot(anchor.as_usize()) };
                     if Some(boundary) != left || entry.affinity == AnchorAffinity::After {
                         select(anchor, entry.user);
                     }
@@ -2177,9 +2408,39 @@ impl<S: TextSegment> AnchorBst<S> {
         if let Some(boundary) = right {
             for &anchor in self.coincident_anchors.get_strict(boundary.as_usize()) {
                 // SAFETY: The cut's reverse group contains only live anchors.
-                let entry = unsafe { self.anchors.get_unchecked(anchor.as_usize()) };
+                let entry = unsafe { self.anchors.live_slot(anchor.as_usize()) };
                 if entry.affinity == AnchorAffinity::Before {
                     select(anchor, entry.user);
+                }
+            }
+        }
+
+        if let (Some(left), Some(right)) = (left, right) {
+            if self.bst.boundary_ref_count(left) + self.bst.boundary_ref_count(right)
+                > usize::from(u8::MAX)
+            {
+                let survivors = [
+                    (left, AnchorAffinity::Before),
+                    (right, AnchorAffinity::After),
+                ]
+                .into_iter()
+                .map(|(boundary, affinity)| {
+                    self.coincident_anchors
+                        .get_strict(boundary.as_usize())
+                        .iter()
+                        .filter(|&&anchor| {
+                            let entry = self.get_anchor_entry(anchor);
+                            entry.affinity == affinity
+                                && match entry.user {
+                                    AnchorUser::Direct => true,
+                                    AnchorUser::Pair(pair) => !pairs.contains(&pair),
+                                }
+                        })
+                        .count()
+                })
+                .sum::<usize>();
+                if survivors > usize::from(u8::MAX) {
+                    return Err(EditError::ReferenceOverflow);
                 }
             }
         }
@@ -2217,6 +2478,7 @@ impl<S: TextSegment> AnchorBst<S> {
         }
         self.bst
             .delete_range::<U>(start, end, seam, &released, empty);
+        Ok(())
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "texist"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Text anchors and ropes backed by a Boundary Subdivision Tree"
@@ -18,5 +18,9 @@ criterion = { version = "=0.5.1", features = ["html_reports"] }
 editor-core = "=0.4.1"
 
 [[bench]]
-name = "anchor_comparison"
+name = "editor-session-rope"
+harness = false
+
+[[bench]]
+name = "editor-session-anchor"
 harness = false

@@ -1,6 +1,6 @@
 # Boundary Subdivision Tree
 
-*Design and implementation specification for Texist 0.1.0*
+*Design and implementation specification for Texist 0.2.0*
 
 ## Abstract
 
@@ -8,10 +8,10 @@ A Boundary Subdivision Tree (BST) represents an editable sequence as a recursive
 subdivided partition. Leaves own segments of the sequence. Every internal node
 represents the cut between its left and right subtrees. A cut has an identity that
 survives changes to its absolute coordinate and, when a subtree is relocated, its
-storage index. Texist uses an implicit binary topology and maintains both local
-subtree summaries and absolute prefix summaries. This makes the coordinate of a
-known cut available through a fixed number of lookups. Edits pay for maintaining
-those summaries, and structural edits can also pay for moving occupied slots.
+storage index. Texist uses an implicit binary topology and maintains local
+subtree summaries. An absolute cut coordinate comes from the local summaries
+of the subtrees preceding the cut. Editing updates summaries along the modified
+paths. Structural edits can also pay for moving occupied slots.
 The same core supports a structural anchor model and a UTF-8 rope with anchors.
 
 ## 1. Scope and terminology
@@ -76,8 +76,8 @@ well-defined.
    boundary identities.
 3. **Local summary.** Each leaf's summary describes its segment. Each internal
    summary is the ordered composition of its children's summaries.
-4. **Absolute prefix.** Each node's prefix describes all content before that
-   node's subtree. The root has the empty prefix.
+4. **Derived prefix.** The prefix describes all content before a subtree.
+   It is derived from local summaries. The root has the empty prefix.
 5. **Height.** A leaf has height zero. An internal node's height is one plus
    the larger child height. Texist also uses this distinction to select the
    active arm of the node's storage union.
@@ -114,7 +114,7 @@ summary of a sequence. A valid split into segments a and b must satisfy
 must preserve both their concatenated content and that summary. The tree
 relies on these laws when splitting a leaf without recomputing the local
 summaries of its ancestors. Complete summary equivalence can also prove
-that an edit leaves later prefixes unchanged. Equal byte lengths alone
+that an edit leaves ancestor summaries unchanged. Equal byte lengths alone
 are insufficient when the summary stores line or Unicode counts.
 
 | Capability | Contract |
@@ -143,7 +143,7 @@ Row zero starts at document position zero. Row r > 0 starts immediately after
 break r − 1. A row with a terminating break ends before its terminator. The
 final row ends at the document length, and a trailing break produces a final
 empty row. The model resolves row-relative coordinates using this lookup and
-the leaf's cached prefix. For example, leaves containing `ab`, `c\n`, and
+the prefix accumulated during descent. For example, leaves containing `ab`, `c\n`, and
 `de` have a combined first line `abc`. Its end is byte 3 and the second
 line starts at byte 4.
 
@@ -155,10 +155,18 @@ floor(i / 2). Removing the leading 1 from the binary index gives the path
 from the root, with 0 for left and 1 for right. An index alone does not prove
 that its slot is occupied.
 
-A node stores the local summary, prefix summary, height, and either an owned
-segment or a boundary handle. The separate slab pool maps each boundary
-handle to its current index and reference count. Resolving a handle reads its
-pool entry, derives the right child index, and reads that child's prefix.
+A node stores the local summary, height, and either an owned segment or a
+boundary handle. The separate slab pool maps each boundary handle to its
+current index and reference count. To resolve a cut, derive the prefix before
+the boundary node's right child. For index i, the contributor is
+`(i >> i.trailing_zeros()) - 1`. A zero result denotes an empty prefix.
+Otherwise the contributor is the left sibling of the closest node on the
+path reached by taking a right branch. Its entire subtree immediately precedes
+the target. Follow contributors back to the empty prefix and compose their
+local summaries in text order. For a scalar coordinate, the sizes alone can
+be added in either order. For example, index 7 resolves through contributors
+6 and 2, composing 2 before 6.
+
 A handle is valid only in its originating tree and only while its reference
 is live. Copying the Rust value does not retain it. The pool can reuse a
 released slot. A stale or foreign handle is outside the operation contract.
@@ -230,10 +238,8 @@ At the current subtree:
     If remaining equals the internal cut, return that cut.
     If the target lies strictly inside, descend within this subtree.
     If the target equals a subtree endpoint, climb to check for an ancestor cut.
-    Otherwise climb, or move to the neighboring index across the parent
-        boundary when the target lies in that direction.
-    If the neighboring slot is absent, climb to an occupied subtree.
-    Translate remaining by old_start - new_start.
+    Otherwise climb to the parent.
+    When climbing from the right child, add the parent's left subtree size.
 ~~~
 
 A subtree edge can coincide with an ancestor boundary. In particular, a local
@@ -242,7 +248,9 @@ search. The open-interval test lets the search distinguish that case from a
 target genuinely inside the leaf.
 
 A `BstSession` or `BstSessionMut` caches the focus index rather than looking it
-up for every operation. The mutable session exposes operations that preserve
+up for every operation. Requesting the full prefix summary computes it once per
+session, with mutation clearing that cache. The mutable session exposes
+operations that preserve
 the focused slot, such as insertion beside the focus and relative subdivision.
 It remains focused on the original boundary when a different cut is created.
 Releasing the focus consumes the session because the final release can remove
@@ -250,8 +258,9 @@ or relocate nodes. Creating a session does not acquire a boundary reference.
 
 A moving boundary cursor keeps the cuts bracketing the last query. It walks
 neighboring cuts when the target leaves that interval and returns the nearest
-position, using document edges as fallbacks. An immutable tree borrow keeps the
-cursor's cached positions valid.
+position, using document edges as fallbacks. Each step derives the next
+coordinate from the current coordinate and the intervening leaf's local size.
+An immutable tree borrow keeps the cursor's cached positions valid.
 
 Callers can also resolve anchor endpoints into a caller-owned buffer for a
 viewport pass, or visit consecutive row starts with shared descent. The anchor
@@ -286,29 +295,20 @@ one handle per input. It writes the first N output slots in input order. An
 empty batch changes nothing. Equal coordinates routed to the same cut
 produce a handle and a reference per occurrence.
 
-~~~text
-subdivide(node, positions, output):
-    if positions is empty: return
+The traversal partitions requests at existing cuts and reuses those cuts and
+their handles. At each affected leaf it groups equal requests, converts the
+distinct positions to local byte offsets, and reserves space for a complete
+subtree. The new subtree uses the earliest slots in its portion of the implicit
+topology. Its height depends on the number of distinct cuts. Duplicate requests
+add references and output entries without affecting the shape.
 
-    if node is a leaf:
-        split at the middle requested coordinate
-    else if all requests lie strictly on one side of the cut:
-        recurse on that child with the whole slice
-        refresh node
-        return
+The builder splits the original segment into its final pieces, summarizes
+each leaf once, and combines summaries while assembling the internal nodes.
+Rope segments scan successive coordinates in order and copy each final slice
+once. The 1D structural segment derives piece lengths from consecutive
+offsets. The 2D structural segment partitions its LF offsets in a single
+pass. Custom segments can use the default balanced split implementation.
 
-    partition positions into < cut, = cut, > cut
-    assign the cut to the equal outputs and acquire their references
-        (the initial reference from a new cut counts toward this total)
-    recurse on the left and right slices with their matching output ranges
-    refresh node
-~~~
-
-Sorted input lets the algorithm share the path through existing cuts and
-partition requests by binary search when branches diverge. When operating
-inside a single originally unsplit leaf, taking the median at each new cut
-gives logarithmic added depth in the number of requests there. The median
-is taken over input occurrences, so duplicates can affect the resulting shape.
 Existing cuts keep their topology. Batch creation does not rebalance the
 tree as a whole. At the anchor layer,
 `SortedAbsolutePositionBatch::from_sorted` checks the ordering and selects
@@ -325,9 +325,8 @@ Dropping just a leaf would leave a one-child node.
 Let A be the cut being removed. Let E be the rightmost leaf of A's left
 subtree and F be the leftmost leaf of its right subtree. These are the only
 two leaves adjacent to A. Merge E and F in that order and store the result
-at F's slot with E's former prefix. The path from F up to, but excluding,
-A starts earlier by the extent of E. Refresh that path's local summaries
-and heights, and repair its prefixes.
+at F's slot. Refresh local summaries and heights from F up to, but excluding,
+A. The earlier prefix follows from the resulting tree shape.
 
 - If E was A's immediate left child, there are no cuts remaining on that
   side. Promote A's right subtree into A's slot.
@@ -398,17 +397,24 @@ the left subtree while moving the predecessor identity to the root.
 ### 8.1 Insertion
 
 Inside a leaf, insertion replaces the segment with the ordered concatenation
-of its prefix, inserted segment, and suffix. At a cut, inserting on the left
-appends to the left subtree's last leaf and moves the cut after the insertion.
+of its prefix, inserted segment, and suffix. Rope leaves do a single local edit
+with `String::replace_range`, reusing their buffer when it has enough capacity.
+The 1D structural segment updates its length directly. The 2D structural
+segment edits its line offsets in place. Custom segments can use the default
+split and merge implementation. At a cut,
+inserting on the left appends to the left subtree's last leaf and moves the cut
+after the insertion.
 Inserting on the right prepends to the right subtree's first leaf and leaves
 the cut before the insertion. Raw absolute insertion uses the right side on
 an exact cut.
 
+One descent identifies the exact cut or returns the target leaf and its local
+coordinate. The anchor model uses that result to apply affinities and commits
+the insertion at the known location.
+
 After replacing the leaf, walk toward the root and refresh local summaries.
-Every time the walk comes from a left child, the right sibling subtree
-follows the insertion, so recursively rebuild its prefixes. A subtree wholly
-after the insertion keeps its own content and local summary. Its absolute
-prefixes can still change.
+A subtree after the insertion keeps its own local summary. Its new absolute
+position follows from the updated contributors.
 
 ### 8.2 Deletion
 
@@ -416,6 +422,10 @@ The model normalizes and resolves endpoints before editing. A nonempty
 deletion removes content in [a, b). Its old coordinates remain the reference
 for the reduction pass. Surviving content before a keeps its coordinate and
 content at or after b shifts left by b − a in that coordinate unit.
+
+The tree shares the descent for both endpoints until their paths diverge.
+It identifies any existing cuts and validates leaf-local byte boundaries
+before the anchor model removes any owners.
 
 AnchorBst first selects interior anchors, `After` anchors at a, and `Before`
 anchors at b. Selecting either endpoint of a pair destroys the pair and both
@@ -441,10 +451,10 @@ The internal node repair cases are:
 | Released | One | Promote the surviving child. |
 | Released | Both | Coalesce the adjacent fringe leaves and remove the cut. |
 
-If the root vanishes, install an empty root leaf. Recompute absolute prefixes
-for the affected tree in a separate pass. This batches prefix repair instead
-of shifting the suffix once per removed cut. Unchanged nonempty prefix
-subtrees can be skipped when they do not contain the seam.
+If the root vanishes, install an empty root leaf. During reduction, capture
+each right child's original start before mutating the left child. That keeps
+the remaining range checks in original document coordinates. The surviving
+tree's prefixes follow from its repaired local summaries.
 
 For example, suppose bytes [3, 7) are deleted. An `After` anchor at 3, any
 anchor at 5, and a `Before` anchor at 7 are selected. A surviving `Before`
@@ -454,9 +464,9 @@ otherwise outside endpoint through the ownership rule above.
 
 ### 8.3 Replacement and snapshot batches
 
-Replacement is deletion followed by insertion at the lower endpoint. Its
-length is checked before the mutation. Affinity at the seam is applied again
-when the replacement is inserted. A batch resolves its input positions
+Replacing across cuts uses deletion followed by insertion at the lower
+endpoint. Its length is checked before the mutation. Affinity at the seam is
+applied again when the replacement is inserted. A batch resolves its input positions
 against the original document before any edit can destroy their handles.
 The shared replacement path sorts the resulting ranges and checks the bounds,
 overlap rules, and intermediate lengths. Nonempty selections may touch and
@@ -465,14 +475,16 @@ duplicate empty insertions are accepted.
 When every edit fits inside a leaf, the tree can share descent to convert
 snapshot endpoints to leaf-local byte ranges. An edit may start at a cut if
 all its anchors have `Before` affinity and the selection stays inside the
-right-hand leaf. The tree rebuilds each edited segment once, recomputes local
-summaries along edited paths, and refreshes affected absolute prefixes in
-one pass. When the complete prefix matches the previous summary, the tree
-reuses the cached prefixes below it.
+right-hand leaf. A leaf with one edit can use the same local replacement path. For multiple
+edits in a leaf, the tree splits at the original byte endpoints from right
+to left, keeping the unchanged pieces. It merges those pieces with the
+replacements in document order. The tree recomputes local
+summaries along edited paths, and shares the refresh of common ancestors.
+Unedited subtrees keep their local summaries.
 
 Mixed batches still proceed from right to left. Edits that can move or remove
 cuts apply affinity and pair ownership rules individually. Between those
-edits, leaf-local runs share planning and one prefix refresh. Each run is
+edits, leaf-local runs share planning and ancestor refreshes. Each run is
 discovered against the current topology because removing a pair can also
 remove a distant cut.
 
@@ -506,15 +518,15 @@ summary clone and composition, and callbacks when they are material.
 
 | Operation | Tree work |
 | --- | --- |
-| Resolve a live cut | A fixed number of pool and node lookups plus a unit-size read. |
+| Resolve a live cut | One boundary pool lookup and at most O(h + 1) local summary reads. Each contributor consumes a right turn in the path. |
 | Compare two live cuts | A fixed number of pool lookups and topology key operations. |
 | Absolute descent or line-break selection | O(h + 1) node visits, plus leaf-specific work where applicable. |
 | Neighbor query | A search plus neighbor walks. Runs of coincident cuts can add work beyond the initial descent. |
 | Relative search | O(V) for the search itself. A session saves the focus lookup. Numeric distance alone does not bound the number of visited nodes. |
 | Single subdivision | A search, at most one split, up to O(h + 1) height work, and any storage growth G. |
-| Sorted subdivision | Shared traversal, slice partition searches, one output per request, and growth G. |
+| Sorted subdivision | Shared traversal through existing cuts, one new internal node per distinct new cut, one output per request, and growth G. |
 | Final release | Fringe walks and ancestor repair, one segment merge, and relocation and cleanup work. |
-| Insertion and range deletion | O(V + A + R) for node visits, summary writes, and relocation, counting repeat work and cleanup visits. Model ownership work is additional. Insertion near the front can rewrite prefixes for a linear number of occupied nodes. |
+| Insertion and range deletion | O(V + A + R) for node visits, summary writes, and relocation, counting repeat work and cleanup visits. Model ownership work is additional. A leaf-local insertion refreshes at most O(h + 1) nodes. |
 
 Calling `rebalance_tree()` on the BST or anchor model repacks the entire
 document into a complete shape in the same implicit topology. It preserves cut
@@ -534,9 +546,18 @@ able to represent and allocate both child indices.
 Coordinates and summary sizes have finite integer representations.
 A boundary can hold at most 255 simultaneous references, counting both
 standalone anchors and pair endpoints. Single and batch acquisitions check
-that limit. In a build that unwinds, a panic during topology repair makes
-the affected tree unusable. Later traversal panics and the tree can still
-be dropped.
+that limit. Checked operations on the concrete BST, anchor, and rope types
+return `EditError` for invalid positions, full reference counts, and other
+input errors. The model traits retain their existing signatures. Checked
+rope edits accept absolute coordinates. A checked batch validates coordinates,
+sizes, and overlap before editing. If a cut-changing edit in the batch hits
+a structural limit, edits to its right may already have been applied.
+
+Custom segment and summary implementations can still panic. If a caller
+catches a panic from a mutation in an unwind build, it should discard the
+affected tree and its handles. Unwind builds check node and pool accesses
+and node variants wherever an interrupted mutation could have invalidated
+them. Builds with `panic = "abort"` can use the internal unchecked paths.
 
 ## 10. Validation and empirical scope
 
@@ -547,11 +568,16 @@ locations, and in-order cut coordinates. The integration tests under
 ownership and segment lifetime. These checks exercise implementation
 properties alongside the local preservation arguments above.
 
-The [benchmark protocol](../BENCHMARKS.md) describes editor workflows and
-typed position and span operations compared with editor-core. Edit fixtures
-start with compact topology and carry state through each recorded action.
-Selection dragging uses a moving boundary cursor. Completion inserts at a
-retained cut and registers the known tab-stop boundaries with sorted batch
-subdivision. A separate clustered-creation case measures a whole-tree repack
-between two bursts of subdivision. The [crate README](../README.md#benchmarks)
-summarizes the benchmark results.
+The editor-session benchmarks measure the cost of using the BST through the
+anchor and rope models. The rope target includes text edits and line indexing.
+The anchor target uses supplied viewport row starts and compares the structural
+BST, editor-core, and chunked APL. Chunked APL maintains local absolute
+positions and derives chunk bases with a Fenwick index. [Benchmark protocol](../BENCHMARKS.md)
+
+Replays include edit maintenance, deferred position resolution, and viewport
+reuse. Setup and uncached feature resolution have their own measurements.
+The dense navigation results show how the BST's edit cost compares with
+models that update stored offsets, while the uncached measurements expose the
+cost of reading BST contributor summaries. The anchor-density sweep keeps
+the document and navigation schedule fixed as the number of retained anchors
+changes. [Local results](../README.md#benchmarks)

@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.2.0
+
+- Replaced per-node absolute prefixes with local subtree summaries. Leaf edits
+  refresh their ancestor path, and batches share that work across edited leaves.
+  Uncached boundary resolution follows the preceding subtrees that contribute to
+  its position. Row and range traversals carry offsets as they descend.
+- Absolute insertions reuse the first tree descent to locate the edit.
+  Deletions validate and locate both endpoints in one shared descent. Moving
+  boundary cursors advance by the size of the leaf between adjacent cuts.
+- Single-leaf edits reuse the rope's string buffer or update structural lengths
+  and line offsets directly. Batches group edits by leaf and share ancestor
+  summary updates.
+- Sorted subdivision builds final leaves once and installs complete subtrees
+  at affected leaves. Duplicate requests share cuts and keep their own
+  references.
+- Added checked `try_*` methods on the concrete BST, anchor, and rope types.
+  They return `EditError` for invalid inputs and structural limits. Deletions
+  check the surviving boundary's reference count before removing text, anchors,
+  or pairs. Existing model trait signatures are unchanged.
+- Removed the BST poison flag and repair guard. Unwind builds check topology
+  accesses where an interrupted mutation could leave gaps. Discard the tree
+  and its handles if you catch a panic during mutation. Abort builds can use
+  unchecked internal accesses.
+- Removed `resolve_anchor_frame`. Resolve positions in a caller-owned loop and
+  reuse the resulting offsets while they remain valid.
+- Added the flat `anchor::apl::Apl` model with packed absolute positions,
+  stable handles, per-anchor affinity, owned pairs, and batch edits.
+- Added `anchor::chunked::Chunked<M>` with fixed-identity child models, a
+  `SlabArray` Fenwick index, and cross-chunk anchor pairs. The wrapper applies
+  its own affinity rules at chunk seams. APL implements the public
+  `ChunkModel` contract.
+- Replaced the isolated workflow benchmark with `editor-session-rope` and
+  `editor-session-anchor`. The session targets share traces, cache policies,
+  frame-to-edit ratios, and anchor density sweeps. The anchor target measures
+  anchor maintenance and queries without text storage or line indexing and
+  includes chunked APL. Published results include replay, setup, and uncached
+  feature resolution measurements. [Benchmark results](README.md#benchmarks)
+
 ## 0.1.0
 
 Initial release.

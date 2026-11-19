@@ -184,6 +184,36 @@ impl TextSegment for StructuralSegment2D {
             Self::from_validated_offsets(self.summary.size - at, right),
         )
     }
+
+    fn replace_byte_range(mut self, range: Range<u32>, replacement: Option<Self>) -> Self {
+        self.mutate((range, replacement.unwrap_or_default()));
+        self
+    }
+
+    fn split_at_sorted_bytes(self, bytes: &[u32]) -> Vec<Self> {
+        let mut pieces = Vec::with_capacity(bytes.len() + 1);
+        let size = self.summary.size;
+        let mut offsets = self.line_breaks.into_iter().peekable();
+        let mut start = 0;
+        for end in bytes.iter().copied().chain(std::iter::once(size)) {
+            assert!(
+                start <= end && end <= size,
+                "split position is out of bounds"
+            );
+            let breaks = std::iter::from_fn(|| {
+                let &offset = offsets.peek()?;
+                if offset >= end {
+                    return None;
+                }
+                offsets.next();
+                Some(offset - start)
+            })
+            .collect();
+            pieces.push(Self::from_validated_offsets(end - start, breaks));
+            start = end;
+        }
+        pieces
+    }
 }
 
 impl AdditiveIdentity for StructuralSegmentSummary2D {
@@ -355,6 +385,38 @@ impl TextSegment for StructuralSegment1D {
                 },
             },
         )
+    }
+
+    fn replace_byte_range(mut self, range: Range<u32>, replacement: Option<Self>) -> Self {
+        let size = self.summary.size;
+        assert!(
+            range.start <= range.end && range.end <= size,
+            "mutation is out of bounds"
+        );
+        let inserted = replacement.map_or(0, |segment| segment.summary.size);
+        self.summary.size = (size - (range.end - range.start))
+            .checked_add(inserted)
+            .expect("text size overflow");
+        self
+    }
+
+    fn split_at_sorted_bytes(self, bytes: &[u32]) -> Vec<Self> {
+        let size = self.summary.size;
+        let mut start = 0;
+        bytes
+            .iter()
+            .copied()
+            .chain(std::iter::once(size))
+            .map(|end| {
+                assert!(
+                    start <= end && end <= size,
+                    "split position is out of bounds"
+                );
+                let segment = Self::new(end - start);
+                start = end;
+                segment
+            })
+            .collect()
     }
 
     /// Return the segment's current composable metadata.

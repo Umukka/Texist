@@ -700,7 +700,7 @@ fn mixed_batch_handles_pair_destruction_between_leaf_runs() {
 }
 
 #[test]
-fn viewport_rows_and_anchor_snapshot_resolve_in_caller_order() {
+fn viewport_rows_and_manual_anchor_snapshot_preserve_caller_order() {
     let mut rope = RopeBST2D::from_text("ab\n界🙂\n\n猫x\nz\n");
     let first = rope.create_anchor(pos(3), AnchorAffinity::After);
     let second = rope.create_anchor(pos(10), AnchorAffinity::After);
@@ -711,7 +711,9 @@ fn viewport_rows_and_anchor_snapshot_resolve_in_caller_order() {
     assert_eq!(starts, [3, 7, 8, 11, 13]);
     rope.visit_row_starts(6..6, |_: AbsolutePosition<Utf16Unit>| panic!("empty range"));
     let mut frame = vec![pos(42)];
-    rope.resolve_anchor_frame(&[second, first, second], &mut frame);
+    for anchor in [second, first, second] {
+        frame.push(rope.resolve_position(anchor));
+    }
     assert_eq!(frame, [pos(42), pos(10), pos(3), pos(10)]);
 }
 
@@ -735,4 +737,176 @@ fn leaf_replacements_keep_before_cut_pairs_and_refresh_changed_metadata() {
     rope.replace(span(2, 4), "é");
     assert_text(&rope, "abéefXY\niXYlm\nno");
     assert_eq!(rope.resolve_span(pair), span(2, 14));
+}
+
+#[test]
+fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
+    use texist::{bst::EditError, model::anchor::PairAnchors};
+
+    let mut rope = RopeBST2D::from_text("abcdef");
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    for _ in 0..128 {
+        left.push(
+            rope.try_create_anchor(pos(1), AnchorAffinity::Before)
+                .unwrap(),
+        );
+        right.push(
+            rope.try_create_anchor(pos(5), AnchorAffinity::After)
+                .unwrap(),
+        );
+    }
+    let interior = rope
+        .try_create_anchor(pos(3), AnchorAffinity::After)
+        .unwrap();
+    let pair = rope
+        .try_create_pair(span(2, 6), PairAffinity::Outer)
+        .unwrap();
+    assert_eq!(
+        rope.try_destroy_anchor(rope.pair_anchors(pair).start),
+        Err(EditError::PairOwnedAnchor)
+    );
+
+    assert_eq!(
+        rope.try_delete(span(1, 5)),
+        Err(EditError::ReferenceOverflow)
+    );
+    assert_eq!(text(&rope), "abcdef");
+    assert_eq!(rope.resolve_position(interior), pos(3));
+    assert_eq!(rope.resolve_span(pair), span(2, 6));
+    assert!(left.iter().all(|&a| rope.resolve_position(a) == pos(1)));
+    assert!(right.iter().all(|&a| rope.resolve_position(a) == pos(5)));
+
+    rope.try_destroy_anchor(left.pop().unwrap()).unwrap();
+    rope.try_delete(span(1, 5)).unwrap();
+    assert_eq!(text(&rope), "af");
+    assert!(
+        left.into_iter()
+            .chain(right)
+            .all(|a| rope.resolve_position(a) == pos(1))
+    );
+    assert_eq!(
+        rope.try_destroy_anchor(interior),
+        Err(EditError::InvalidHandle)
+    );
+    assert_eq!(rope.try_destroy_pair(pair), Err(EditError::InvalidHandle));
+}
+
+#[test]
+fn checked_creation_and_edits_report_unicode_and_batch_errors() {
+    use texist::{bst::EditError, model::SortedAbsolutePositionBatch};
+
+    let mut rope = RopeBST2D::from_text("a🙂bc");
+    let utf16 = AbsolutePosition::<Utf16Unit>::new;
+    let midpoint = utf16(2);
+    assert_eq!(rope.try_insert(midpoint, "x"), Err(EditError::InvalidSplit));
+    assert_eq!(
+        rope.try_delete(BoundsSpan::new(utf16(0), midpoint)),
+        Err(EditError::InvalidSplit)
+    );
+    assert_eq!(
+        rope.try_replace(span(0, 99), "x"),
+        Err(EditError::OutOfBounds)
+    );
+
+    let overlapping = SpanArrayBatch([span(0, 5), span(1, 6)].into());
+    assert_eq!(
+        rope.try_batch_replace(&overlapping, "x"),
+        Err(EditError::OverlappingEdits)
+    );
+
+    let original = rope
+        .try_create_anchor(pos(1), AnchorAffinity::Before)
+        .unwrap();
+    // The endpoint paths diverge at the retained cut. The invalid right
+    // endpoint must be detected before that interior anchor is destroyed.
+    assert_eq!(
+        rope.try_delete(BoundsSpan::new(utf16(0), midpoint)),
+        Err(EditError::InvalidSplit)
+    );
+    assert_eq!(rope.resolve_position(original), pos(1));
+    let batch = SortedAbsolutePositionBatch::from_sorted(vec![utf16(1), midpoint, utf16(4)].into());
+    let mut output = [Anchor::START_SENTINEL; 3];
+    assert_eq!(
+        rope.try_batch_create_anchors(&batch, &mut output, AnchorAffinity::After),
+        Err(EditError::InvalidSplit)
+    );
+    assert_eq!(output, [Anchor::START_SENTINEL; 3]);
+    assert_eq!(
+        rope.coincident_anchors(rope.coincident_anchors_of(original))
+            .len(),
+        1
+    );
+    assert_eq!(text(&rope), "a🙂bc");
+}
+
+#[test]
+fn bulk_subdivision_preserves_unicode_lines_duplicates_and_existing_cuts() {
+    use texist::{
+        anchor::bst::structural::StructuralAnchorBst2D, model::SortedAbsolutePositionBatch,
+    };
+
+    let original = "α\n🙂br\n\nTail";
+    let byte_cuts = [0, 2, 3, 3, 7, 8, 10, original.len()];
+    let mut rope = RopeBST2D::from_text(original);
+    let mut structural = StructuralAnchorBst2D::with_root(StructuralSegment2D::from(original));
+    let existing_rope = rope.create_anchor(pos(8), AnchorAffinity::After);
+    let existing_structural = structural.create_anchor(pos(8), AnchorAffinity::After);
+    let utf16_batch = SortedAbsolutePositionBatch::from_sorted(
+        byte_cuts
+            .iter()
+            .map(|&byte| {
+                AbsolutePosition::<Utf16Unit>::new(original[..byte].encode_utf16().count() as u32)
+            })
+            .collect(),
+    );
+    let byte_batch =
+        SortedAbsolutePositionBatch::from_sorted(byte_cuts.iter().copied().map(pos).collect());
+    let mut rope_anchors = [Anchor::START_SENTINEL; 8];
+    let mut structural_anchors = [Anchor::START_SENTINEL; 8];
+    rope.try_batch_create_anchors(&utf16_batch, &mut rope_anchors, AnchorAffinity::Before)
+        .unwrap();
+    structural
+        .try_batch_create_anchors(&byte_batch, &mut structural_anchors, AnchorAffinity::Before)
+        .unwrap();
+
+    for ((rope_anchor, structural_anchor), byte) in rope_anchors
+        .into_iter()
+        .zip(structural_anchors)
+        .zip(byte_cuts)
+    {
+        assert_eq!(rope.resolve_position(rope_anchor), pos(byte));
+        assert_eq!(structural.resolve_position(structural_anchor), pos(byte));
+    }
+    assert_eq!(
+        rope.coincident_anchors_of(rope_anchors[5]),
+        rope.coincident_anchors_of(existing_rope)
+    );
+    assert_eq!(
+        structural.coincident_anchors_of(structural_anchors[5]),
+        structural.coincident_anchors_of(existing_structural)
+    );
+    assert_ne!(rope_anchors[2], rope_anchors[3]);
+    assert_eq!(
+        rope.coincident_anchors_of(rope_anchors[2]),
+        rope.coincident_anchors_of(rope_anchors[3])
+    );
+    assert_text(&rope, original);
+
+    // Replace within the same leaf in both backends, introducing a new row
+    // and shifting the existing EOF anchor.
+    let mut expected = original.to_owned();
+    expected.replace_range(12..13, "\n界");
+    rope.try_replace(span(12, 13), "\n界").unwrap();
+    structural.replace(span(12, 13), StructuralSegment2D::from("\n界"));
+    assert_text(&rope, &expected);
+    for row in 0..expected.split('\n').count() as u32 {
+        let row = Row::new(row);
+        let actual: AbsolutePosition<ByteUnit> = structural.resolve_position(row.start());
+        assert_eq!(rope.resolve_position(row.start()), actual);
+    }
+    assert_eq!(
+        structural.resolve_position(structural_anchors[7]),
+        pos(expected.len())
+    );
 }
