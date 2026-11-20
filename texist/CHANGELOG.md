@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.6.0
+
+- Replaced `anchor::chunked::Chunked<M>` and `ChunkModel` with
+  `anchor::capl::ChunkedApl` (CAPL). CAPL stores pair ownership on each
+  endpoint and uses one document-wide pair pool.
+- Removed standalone `anchor::apl::Apl`. Use CAPL for packed anchors over
+  text stored elsewhere.
+- Added `rope::leaf_apl::LeafAplSumTreeRope`, which stores packed anchors in
+  each text leaf and caps leaves at 2 KiB. Public handles point directly to
+  packed entries and survive leaf splits and merges. Added it to
+  `editor-session-rope`.
+- Rope types are now imported from their implementation modules. Update
+  imports to `rope::bst::{RopeBst1D, RopeBst2D}` and
+  `rope::sumtree_rope::SumTreeRope`.
+- Removed `AnchoredSumTree<A>` and `ChunkedAplSumTreeRope`. Use
+  `LeafAplSumTreeRope` for text with packed anchors.
+- Import `TextMetadata` from `rope::text` and BST rope segments and their summaries from
+  `rope::bst::segment`.
+- Added typed utilities to shift absolute positions, measure distances,
+  collapse and normalize bounds, build extents, and convert point columns to
+  signed offsets with `Point::checked_as_extent`. Span lengths handle the
+  full coordinate range. `Point::end` rejects columns that do not fit in a
+  signed offset.
+- Deprecated `AbsolutePosition::offset` and `TextOffset::offset` in favor of
+  `AbsolutePosition::offset_from` and `TextOffset::checked_sub`. The checked
+  APIs return `None` for out-of-range results.
+- Replaced owned position and span batch wrappers with `PositionSliceBatch`
+  and `SpanSliceBatch`. `SortedAbsolutePositionBatch::from_sorted` also
+  takes a slice. Position and span types no longer prescribe a batch type.
+  Structural offset edits accept any compatible position batch.
+- Shared model operations that accept input have checked `try_*` methods.
+  The plain names are the strict forms. Reads, resolution, handle operations,
+  batch creation, and edits return errors for their own failure modes.
+- Sorted batches validate order at construction. Callers who have already
+  established order and length can use `from_sorted_unchecked`.
+- Replaced `StructuralSpanEdit::collapse_span` and `batch_collapse_spans`
+  with checked `try_replace_span` and `try_batch_replace_spans` and their
+  strict forms.
+- Use `TextSize<U>` for model lengths, anchor distances, and point columns.
+  Anchor model constructors use typed byte lengths.
+- `TextEdit` now selects text with a position and signed offset.
+  `TextEditBatch` shares one offset across snapshot positions. Use `replace`
+  or `batch_replace` for explicit bounds.
+- Made checked edit error enums exhaustive.
+- Added opt-in heap allocation profiling for all three benchmark targets.
+
 ## 0.5.0
 
 - Added `SumTreeRope` for standalone UTF-8 text storage and

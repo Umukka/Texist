@@ -1,13 +1,15 @@
-//! A length-only meta model over independent, fixed-identity anchor chunks.
+//! A length-only absolute position list partitioned into fixed-identity chunks.
 
 mod index;
+mod storage;
 
-use std::{cmp, collections::HashMap, num::NonZeroU32};
+use std::{cmp, num::NonZeroU32};
 use unyk::collections::SlabPool;
 
 use crate::model::{
-    AbsolutePosition, BoundsSpan, Extent, PositionArrayBatch, SpanArrayBatch, TextOffset,
-    TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
+    AbsolutePosition, AnchorCreationError, BatchStructuralOffsetEditError, BoundsSpan,
+    DestroyAnchorError, Extent, InvalidHandle, PositionError, StructuralOffsetEditError,
+    TextOffset, TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
     anchor::{
         AnchorAffinity, AnchorHandle, AnchorModel, BatchCreateAnchors, BatchCreatePairs,
         BatchStructuralEditError, CoincidentAnchorAccess, CoincidentAnchorsHandle, CreateAnchor,
@@ -18,87 +20,15 @@ use crate::model::{
     unit::ByteUnit,
 };
 
+use super::relocate::ChunkEdit;
 use index::Fenwick;
+use storage::{Entry, LocalAnchor, PackedAnchors};
 
 type Position = AbsolutePosition<ByteUnit>;
 type Size = TextSize<ByteUnit>;
 type Bounds = BoundsSpan<Position>;
 
-/// One chunk's part of a document edit, in its original local coordinates.
-///
-/// An endpoint inside the document selection can coincide with a physical
-/// chunk seam. On that seam both affinities are covered. At a selection's
-/// actual start only After is covered, and at its actual end only Before.
-#[derive(Clone, Copy, Debug)]
-pub struct ChunkEdit {
-    start: u32,
-    end: u32,
-    inserted: u32,
-    deleting: bool,
-    starts_here: bool,
-    ends_here: bool,
-}
-
-impl ChunkEdit {
-    /// Local interval whose length is removed. A deletion can have an empty
-    /// local interval and still cover anchors at that boundary.
-    pub fn range(self) -> std::ops::Range<u32> {
-        self.start..self.end
-    }
-
-    /// Length of the inserted text assigned to this chunk.
-    pub fn inserted(self) -> u32 {
-        self.inserted
-    }
-
-    /// New position of a retained anchor, or None if it must be destroyed.
-    #[inline]
-    pub fn relocate(self, position: u32, affinity: AnchorAffinity) -> Option<u32> {
-        let before = affinity == AnchorAffinity::Before;
-        if self.deleting
-            && (self.start..=self.end).contains(&position)
-            && !(self.starts_here && position == self.start && before)
-            && !(self.ends_here && position == self.end && !before)
-        {
-            return None;
-        }
-        if position < self.start || (position == self.start && before) {
-            Some(position)
-        } else {
-            Some(position - (self.end - self.start) + self.inserted)
-        }
-    }
-}
-
-/// Local storage contract for a child of [`Chunked`].
-///
-/// The wrapper creates standalone local anchors and owns document-wide pairs.
-/// Each child applies the wrapper's edit policy to its local coordinates,
-/// independently of the policy its own public editing API uses.
-pub trait ChunkModel: Sized {
-    /// An identity for a live local anchor.
-    type Anchor: AnchorHandle;
-
-    /// Create a child of the given size with no live anchors.
-    fn with_size(size: u32) -> Self;
-    /// Return the child's current length.
-    fn size(&self) -> u32;
-    /// Create a standalone anchor at a valid local coordinate.
-    fn create(&mut self, position: u32, affinity: AnchorAffinity) -> Self::Anchor;
-    /// Resolve a stored handle, returning None for a vacant handle.
-    fn resolve(&self, anchor: Self::Anchor) -> Option<u32>;
-    /// Destroy a live standalone anchor.
-    fn destroy(&mut self, anchor: Self::Anchor);
-    /// Visit each live local anchor at this coordinate once.
-    fn anchors_at(&self, position: u32, visit: impl FnMut(Self::Anchor));
-
-    /// Update the local size and apply [`ChunkEdit::relocate`] to every
-    /// affected anchor. Report each destroyed handle once, without
-    /// allocating new anchors during this call.
-    fn apply(&mut self, edit: ChunkEdit, removed: impl FnMut(Self::Anchor));
-}
-
-/// Document-wide anchor model with one independent `M` per initial chunk.
+/// Chunked Absolute Position List (CAPL) with fixed-identity chunks.
 ///
 /// The chunk count is fixed at construction. Each chunk retains its identity
 /// and can grow, shrink, or become empty.
@@ -107,35 +37,37 @@ pub trait ChunkModel: Sized {
 /// At a seam, Before anchors are stored on the left and After anchors on
 /// the right. Inserting at the seam grows the left chunk.
 /// Deletions destroy covered anchors and any pair owning a covered endpoint.
-pub struct Chunked<M: ChunkModel> {
-    chunks: Vec<M>,
+pub struct ChunkedApl {
+    chunks: Vec<Chunk>,
     offsets: Fenwick,
     size: u32,
-    pairs: SlabPool<BoundsSpan<Anchor<M::Anchor>>>,
-    owners: HashMap<Anchor<M::Anchor>, Pair>,
+    pairs: SlabPool<BoundsSpan<Anchor>>,
     removed_pairs: Vec<Pair>,
+}
+
+struct Chunk {
+    size: u32,
+    anchors: PackedAnchors,
 }
 
 /// A stable local handle and its owning chunk. Handles belong to the model
 /// that created them. A child may reuse a released local identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Anchor<A: AnchorHandle> {
-    chunk: usize,
-    local: A,
+pub struct Anchor {
+    chunk: u32,
+    local: LocalAnchor,
 }
 
-impl<A: AnchorHandle> TextPosition for Anchor<A> {
-    type Batch = PositionArrayBatch<Self>;
-}
+impl TextPosition for Anchor {}
 
-impl<A: AnchorHandle> AnchorHandle for Anchor<A> {
+impl AnchorHandle for Anchor {
     const START_SENTINEL: Self = Self {
         chunk: 0,
-        local: A::START_SENTINEL,
+        local: LocalAnchor::START_SENTINEL,
     };
     const END_SENTINEL: Self = Self {
         chunk: 0,
-        local: A::END_SENTINEL,
+        local: LocalAnchor::END_SENTINEL,
     };
 }
 
@@ -143,9 +75,7 @@ impl<A: AnchorHandle> AnchorHandle for Anchor<A> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Pair(NonZeroU32);
 
-impl TextSpan for Pair {
-    type Batch = SpanArrayBatch<Self>;
-}
+impl TextSpan for Pair {}
 
 impl PairHandle for Pair {}
 
@@ -157,7 +87,6 @@ impl CoincidentAnchorsHandle for CoincidentAnchors {}
 
 /// An input to a checked operation could not be applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum EditError {
     OutOfBounds,
     SizeOverflow,
@@ -192,19 +121,23 @@ impl From<EditError> for crate::bst::EditError {
     }
 }
 
-impl<M: ChunkModel> crate::model::TextLength<ByteUnit> for Chunked<M> {
-    fn size_in(&self) -> u32 {
+impl crate::model::TextLength<ByteUnit> for ChunkedApl {
+    fn size_in(&self) -> Size {
         self.size()
     }
 }
 
-impl<M: ChunkModel> StructuralSpanEdit<ByteUnit> for Chunked<M> {
-    fn collapse_span(&mut self, span: Bounds, inserted: Size) -> Result<(), StructuralEditError> {
+impl StructuralSpanEdit<ByteUnit> for ChunkedApl {
+    fn try_replace_span(
+        &mut self,
+        span: Bounds,
+        inserted: Size,
+    ) -> Result<(), StructuralEditError> {
         self.try_replace(span, inserted)
             .map_err(structural_edit_error)
     }
 
-    fn batch_collapse_spans(
+    fn try_batch_replace_spans(
         &mut self,
         spans: &impl TextSpanBatch<Member = Bounds>,
         inserted: Size,
@@ -225,14 +158,16 @@ fn structural_edit_error(error: EditError) -> StructuralEditError {
     }
 }
 
-impl<M: ChunkModel> Chunked<M> {
+impl ChunkedApl {
     /// Partition `size` bytes into chunks of at most `initial_chunk_size`.
     /// Even an empty document has one chunk.
     ///
     /// # Panics
     ///
     /// Panics if `initial_chunk_size` is zero.
-    pub fn with_size(size: u32, initial_chunk_size: u32) -> Self {
+    pub fn with_size(size: Size, initial_chunk_size: Size) -> Self {
+        let size = size.raw;
+        let initial_chunk_size = initial_chunk_size.raw;
         assert!(
             initial_chunk_size != 0,
             "initial chunk size must be nonzero"
@@ -242,22 +177,24 @@ impl<M: ChunkModel> Chunked<M> {
             (size - (i as u32 - 1) * initial_chunk_size).min(initial_chunk_size)
         });
         let chunks = (0..count)
-            .map(|i| M::with_size((size - i as u32 * initial_chunk_size).min(initial_chunk_size)))
+            .map(|i| Chunk {
+                size: (size - i as u32 * initial_chunk_size).min(initial_chunk_size),
+                anchors: PackedAnchors::new(),
+            })
             .collect();
         Self {
             chunks,
             offsets,
             size,
             pairs: SlabPool::new(),
-            owners: HashMap::new(),
             removed_pairs: Vec::new(),
         }
     }
 
     /// Document size in bytes.
     #[inline]
-    pub fn size(&self) -> u32 {
-        self.size
+    pub fn size(&self) -> Size {
+        Size::new(self.size)
     }
 
     /// The number of partitions, including empty ones.
@@ -269,47 +206,62 @@ impl<M: ChunkModel> Chunked<M> {
         &mut self,
         position: Position,
         affinity: AnchorAffinity,
-    ) -> Result<Anchor<M::Anchor>, EditError> {
+    ) -> Result<Anchor, EditError> {
         if position.raw > self.size {
             return Err(EditError::OutOfBounds);
         }
+        Ok(self.create_anchor_in_bounds(position, affinity))
+    }
+
+    fn create_anchor_in_bounds(&mut self, position: Position, affinity: AnchorAffinity) -> Anchor {
         let (chunk, base) = self
             .offsets
             .locate(position.raw, affinity == AnchorAffinity::After);
-        let local = self.chunks[chunk - 1].create(position.raw - base, affinity);
-        Ok(Anchor { chunk, local })
+        let local = self.chunks[chunk - 1]
+            .anchors
+            .allocate(position.raw - base, affinity);
+        Anchor {
+            chunk: chunk as u32,
+            local,
+        }
     }
 
     #[inline]
-    pub fn try_resolve_anchor(&self, anchor: Anchor<M::Anchor>) -> Result<Position, EditError> {
+    pub fn try_resolve_anchor(&self, anchor: Anchor) -> Result<Position, EditError> {
         if anchor.chunk == 0 {
             return match anchor.local {
-                local if local == M::Anchor::START_SENTINEL => Ok(Position::new(0)),
-                local if local == M::Anchor::END_SENTINEL => Ok(Position::new(self.size)),
+                local if local == LocalAnchor::START_SENTINEL => Ok(Position::new(0)),
+                local if local == LocalAnchor::END_SENTINEL => Ok(Position::new(self.size)),
                 _ => Err(EditError::InvalidHandle),
             };
         }
-        let local = self
-            .local_position(&anchor)
-            .ok_or(EditError::InvalidHandle)?;
-        Ok(Position::new(self.offsets.prefix(anchor.chunk - 1) + local))
+        let local = self.entry(anchor)?.position;
+        Ok(Position::new(
+            self.offsets.prefix((anchor.chunk - 1) as usize) + local,
+        ))
     }
 
     #[inline]
-    fn local_position(&self, anchor: &Anchor<M::Anchor>) -> Option<u32> {
+    fn entry(&self, anchor: Anchor) -> Result<&Entry, EditError> {
+        let index = anchor
+            .chunk
+            .checked_sub(1)
+            .ok_or(EditError::InvalidHandle)? as usize;
         self.chunks
-            .get(anchor.chunk.checked_sub(1)?)?
-            .resolve(anchor.local.clone())
+            .get(index)
+            .ok_or(EditError::InvalidHandle)?
+            .anchors
+            .entry(anchor.local)
+            .map_err(|_| EditError::InvalidHandle)
     }
 
-    pub fn try_destroy_anchor(&mut self, anchor: Anchor<M::Anchor>) -> Result<(), EditError> {
-        if self.local_position(&anchor).is_none() {
-            return Err(EditError::InvalidHandle);
-        }
-        if self.owners.contains_key(&anchor) {
+    pub fn try_destroy_anchor(&mut self, anchor: Anchor) -> Result<(), EditError> {
+        if self.entry(anchor)?.pair.is_some() {
             return Err(EditError::PairOwnedAnchor);
         }
-        self.chunks[anchor.chunk - 1].destroy(anchor.local);
+        self.chunks[(anchor.chunk - 1) as usize]
+            .anchors
+            .remove(anchor.local);
         Ok(())
     }
 
@@ -321,21 +273,26 @@ impl<M: ChunkModel> Chunked<M> {
         if bounds.start.raw.max(bounds.end.raw) > self.size {
             return Err(EditError::OutOfBounds);
         }
-        self.owners.reserve(2);
         let (a, b) = affinity.anchors();
-        let start = self.try_create_anchor(bounds.start, a)?;
-        let end = self.try_create_anchor(bounds.end, b)?;
-        let bounds = BoundsSpan::new(start, end);
-        let slot = self.pairs.acquire(bounds.clone());
+        let start = self.create_anchor_in_bounds(bounds.start, a);
+        let end = self.create_anchor_in_bounds(bounds.end, b);
+        let slot = self.pairs.acquire(BoundsSpan::new(start, end));
         let Some(id) = u32::try_from(slot).ok().and_then(NonZeroU32::new) else {
             self.pairs.release_strict(slot);
-            self.chunks[bounds.start.chunk - 1].destroy(bounds.start.local);
-            self.chunks[bounds.end.chunk - 1].destroy(bounds.end.local);
+            self.chunks[(start.chunk - 1) as usize]
+                .anchors
+                .remove(start.local);
+            self.chunks[(end.chunk - 1) as usize]
+                .anchors
+                .remove(end.local);
             panic!("pair ID exceeds the supported range");
         };
         let pair = Pair(id);
-        self.owners.insert(bounds.start, pair);
-        self.owners.insert(bounds.end, pair);
+        for anchor in [start, end] {
+            self.chunks[(anchor.chunk - 1) as usize]
+                .anchors
+                .set_pair(anchor.local, id);
+        }
         Ok(pair)
     }
 
@@ -348,12 +305,11 @@ impl<M: ChunkModel> Chunked<M> {
         Ok(())
     }
 
-    fn remove_endpoints(&mut self, endpoints: BoundsSpan<Anchor<M::Anchor>>) {
+    fn remove_endpoints(&mut self, endpoints: BoundsSpan<Anchor>) {
         for anchor in [endpoints.start, endpoints.end] {
-            self.owners.remove(&anchor);
-            let child = &mut self.chunks[anchor.chunk - 1];
-            if child.resolve(anchor.local.clone()).is_some() {
-                child.destroy(anchor.local);
+            let child = &mut self.chunks[(anchor.chunk - 1) as usize].anchors;
+            if child.entry(anchor.local).is_ok() {
+                child.remove(anchor.local);
             }
         }
     }
@@ -363,7 +319,7 @@ impl<M: ChunkModel> Chunked<M> {
         Self: PositionResolution<P, ByteUnit>,
     {
         let at = self.resolve_position(at);
-        self.try_replace(BoundsSpan::new(at, at), inserted)
+        self.try_replace(BoundsSpan::at(at), inserted)
             .unwrap_or_else(|error| panic!("{error}"));
     }
 
@@ -444,10 +400,10 @@ impl<M: ChunkModel> Chunked<M> {
             return;
         }
         let (first, first_base) = self.offsets.locate(start, false);
-        let first_end = first_base + self.chunks[first - 1].size();
+        let first_end = first_base + self.chunks[first - 1].size;
         let (last, mut chunk_end) = if deleting && end >= first_end {
             let (last, base) = self.offsets.locate(end, true);
-            (last, base + self.chunks[last - 1].size())
+            (last, base + self.chunks[last - 1].size)
         } else {
             (first, first_end)
         };
@@ -455,7 +411,7 @@ impl<M: ChunkModel> Chunked<M> {
         // first chunk, including when the document is near u32::MAX.
         for index in (first..=last).rev() {
             let child = &mut self.chunks[index - 1];
-            let old_size = child.size();
+            let old_size = child.size;
             let base = chunk_end - old_size;
             let local_start = start.max(base) - base;
             let local_end = end.min(chunk_end) - base;
@@ -467,21 +423,17 @@ impl<M: ChunkModel> Chunked<M> {
                 starts_here: start >= base,
                 ends_here: end <= chunk_end,
             };
-            let owners = &self.owners;
             let pairs = &mut self.removed_pairs;
-            child.apply(edit, |local| {
-                if let Some(&pair) = owners.get(&Anchor {
-                    chunk: index,
-                    local,
-                }) {
-                    pairs.push(pair);
-                }
-            });
-            self.offsets.update(
-                index,
-                old_size,
-                old_size - (local_end - local_start) + edit.inserted,
+            child.anchors.relocate(
+                |position, affinity| edit.relocate(position, affinity),
+                |entry| {
+                    if let Some(pair) = entry.pair {
+                        pairs.push(Pair(pair));
+                    }
+                },
             );
+            child.size = old_size - (local_end - local_start) + edit.inserted;
+            self.offsets.update(index, old_size, child.size);
             chunk_end = base;
         }
         while let Some(pair) = self.removed_pairs.pop() {
@@ -494,59 +446,84 @@ impl<M: ChunkModel> Chunked<M> {
 }
 
 fn normalized(bounds: Bounds) -> (u32, u32) {
-    let a = bounds.start.raw;
-    let b = bounds.end.raw;
-    (a.min(b), a.max(b))
+    let bounds = bounds.normalized();
+    (bounds.start.raw, bounds.end.raw)
 }
 
 fn offset_span(start: Position, offset: TextOffset<ByteUnit>) -> Bounds {
     let end = start
-        .raw
-        .checked_add_signed(offset.raw)
+        .checked_shift(offset)
         .expect("selection is out of bounds");
-    BoundsSpan::new(start, Position::new(end))
+    BoundsSpan::new(start, end)
 }
 
-impl<M: ChunkModel> AnchorModel for Chunked<M> {
-    type Anchor = Anchor<M::Anchor>;
+impl AnchorModel for ChunkedApl {
+    type Anchor = Anchor;
     type Pair = Pair;
     type CoincidentAnchors = CoincidentAnchors;
 }
 
-impl<M: ChunkModel> PositionResolution<Anchor<M::Anchor>, ByteUnit> for Chunked<M> {
+impl PositionResolution<Anchor, ByteUnit> for ChunkedApl {
     #[inline]
-    fn resolve_position(&self, anchor: Anchor<M::Anchor>) -> Position {
+    fn try_resolve_position(&self, anchor: Anchor) -> Result<Position, PositionError> {
+        self.try_resolve_anchor(anchor)
+            .map_err(|error| crate::bst::EditError::from(error).into())
+    }
+
+    fn resolve_position(&self, anchor: Anchor) -> Position {
         self.try_resolve_anchor(anchor)
             .unwrap_or_else(|error| panic!("{error}"))
     }
 }
 
-impl<M: ChunkModel> PositionResolution<Position, ByteUnit> for Chunked<M> {
+impl PositionResolution<Position, ByteUnit> for ChunkedApl {
+    fn try_resolve_position(&self, position: Position) -> Result<Position, PositionError> {
+        (position.raw <= self.size)
+            .then_some(position)
+            .ok_or(PositionError::OutOfBounds)
+    }
+
     fn resolve_position(&self, position: Position) -> Position {
         assert!(position.raw <= self.size, "position is out of bounds");
         position
     }
 }
 
-impl<M: ChunkModel, P: TextPosition> PositionResolution<Extent<P, ByteUnit>, ByteUnit>
-    for Chunked<M>
+impl<P: TextPosition> PositionResolution<Extent<P, ByteUnit>, ByteUnit> for ChunkedApl
 where
     Self: PositionResolution<P, ByteUnit>,
 {
+    fn try_resolve_position(
+        &self,
+        position: Extent<P, ByteUnit>,
+    ) -> Result<Position, PositionError> {
+        self.try_resolve_position(position.base)?
+            .checked_shift(position.offset)
+            .filter(|at| at.raw <= self.size)
+            .ok_or(PositionError::OutOfBounds)
+    }
+
     fn resolve_position(&self, position: Extent<P, ByteUnit>) -> Position {
-        let base = self.resolve_position(position.base).raw;
+        let base = self.resolve_position(position.base);
         let at = base
-            .checked_add_signed(position.offset.raw)
+            .checked_shift(position.offset)
             .expect("position is out of bounds");
-        assert!(at <= self.size, "position is out of bounds");
-        Position::new(at)
+        assert!(at.raw <= self.size, "position is out of bounds");
+        at
     }
 }
 
-impl<M: ChunkModel, P: TextPosition> PositionOperations<P> for Chunked<M>
+impl<P: TextPosition> PositionOperations<P> for ChunkedApl
 where
     Self: PositionResolution<P, ByteUnit>,
 {
+    fn try_compare_pos(&mut self, a: P, b: P) -> Result<cmp::Ordering, PositionError> {
+        Ok(self
+            .try_resolve_position(a)?
+            .raw
+            .cmp(&self.try_resolve_position(b)?.raw))
+    }
+
     fn compare_pos(&mut self, a: P, b: P) -> cmp::Ordering {
         self.resolve_position(a)
             .raw
@@ -554,81 +531,144 @@ where
     }
 }
 
-impl<M: ChunkModel, P: TextPosition> CreateAnchor<P> for Chunked<M>
+impl<P: TextPosition> CreateAnchor<P> for ChunkedApl
 where
     Self: PositionResolution<P, ByteUnit>,
 {
-    fn create_anchor(&mut self, position: P, affinity: AnchorAffinity) -> Anchor<M::Anchor> {
+    fn try_create_anchor(
+        &mut self,
+        position: P,
+        affinity: AnchorAffinity,
+    ) -> Result<Anchor, AnchorCreationError> {
+        let position = self.try_resolve_position(position)?;
+        self.try_create_anchor(position, affinity)
+            .map_err(|error| crate::bst::EditError::from(error).into())
+    }
+
+    fn create_anchor(&mut self, position: P, affinity: AnchorAffinity) -> Anchor {
         self.try_create_anchor(self.resolve_position(position), affinity)
             .unwrap_or_else(|error| panic!("{error}"))
     }
 }
 
-impl<M: ChunkModel, B: TextPositionBatch> BatchCreateAnchors<B> for Chunked<M> where
-    Self: CreateAnchor<B::Member>
-{
-}
+impl<B: TextPositionBatch> BatchCreateAnchors<B> for ChunkedApl where Self: CreateAnchor<B::Member> {}
 
-impl<M: ChunkModel> DestroyAnchor for Chunked<M> {
-    fn destroy_anchor(&mut self, anchor: Anchor<M::Anchor>) {
+impl DestroyAnchor for ChunkedApl {
+    fn try_destroy_anchor(&mut self, anchor: Anchor) -> Result<(), DestroyAnchorError> {
+        self.try_destroy_anchor(anchor)
+            .map_err(|error| crate::bst::EditError::from(error).into())
+    }
+
+    fn destroy_anchor(&mut self, anchor: Anchor) {
         self.try_destroy_anchor(anchor)
             .unwrap_or_else(|error| panic!("{error}"));
     }
 }
 
-impl<M: ChunkModel, P: TextPosition> SpanResolution<BoundsSpan<P>, ByteUnit> for Chunked<M>
+impl<P: TextPosition> SpanResolution<BoundsSpan<P>, ByteUnit> for ChunkedApl
 where
     Self: PositionResolution<P, ByteUnit>,
 {
+    fn try_resolve_span(&self, span: BoundsSpan<P>) -> Result<Bounds, PositionError> {
+        self.try_resolve_position_pair(span.start, span.end)
+    }
+
     fn resolve_span(&self, span: BoundsSpan<P>) -> Bounds {
         self.resolve_position_pair(span.start, span.end)
     }
 }
 
-impl<M: ChunkModel> SpanResolution<Pair, ByteUnit> for Chunked<M> {
+impl SpanResolution<Pair, ByteUnit> for ChunkedApl {
+    fn try_resolve_span(&self, pair: Pair) -> Result<Bounds, PositionError> {
+        let span = self.try_pair_anchors(pair)?;
+        self.try_resolve_position_pair(span.start, span.end)
+    }
+
     fn resolve_span(&self, pair: Pair) -> Bounds {
         self.resolve_span(self.pair_anchors(pair))
     }
 }
 
-impl<M: ChunkModel, S: TextSpan> CreatePair<S> for Chunked<M>
+impl<S: TextSpan> CreatePair<S> for ChunkedApl
 where
     Self: SpanResolution<S, ByteUnit> + AnchorModel<Pair = Pair>,
 {
+    fn try_create_pair(
+        &mut self,
+        span: S,
+        affinity: PairAffinity,
+    ) -> Result<Pair, AnchorCreationError> {
+        let span = self.try_resolve_span(span)?;
+        self.try_create_pair(span, affinity)
+            .map_err(|error| crate::bst::EditError::from(error).into())
+    }
+
     fn create_pair(&mut self, span: S, affinity: PairAffinity) -> Pair {
         self.try_create_pair(self.resolve_span(span), affinity)
             .unwrap_or_else(|error| panic!("{error}"))
     }
 }
 
-impl<M: ChunkModel, B: TextSpanBatch> BatchCreatePairs<B> for Chunked<M> where
-    Self: CreatePair<B::Member>
-{
-}
+impl<B: TextSpanBatch> BatchCreatePairs<B> for ChunkedApl where Self: CreatePair<B::Member> {}
 
-impl<M: ChunkModel> PairAnchors for Chunked<M> {
-    fn pair_anchors(&self, pair: Pair) -> BoundsSpan<Anchor<M::Anchor>> {
+impl PairAnchors for ChunkedApl {
+    fn try_pair_anchors(&self, pair: Pair) -> Result<BoundsSpan<Anchor>, InvalidHandle> {
+        self.pairs
+            .get(pair.0.get() as usize)
+            .cloned()
+            .ok_or(InvalidHandle)
+    }
+
+    fn pair_anchors(&self, pair: Pair) -> BoundsSpan<Anchor> {
         self.pairs[pair.0.get() as usize].clone()
     }
 }
 
-impl<M: ChunkModel> DestroyPair for Chunked<M> {
+impl DestroyPair for ChunkedApl {
+    fn try_destroy_pair(&mut self, pair: Pair) -> Result<(), InvalidHandle> {
+        self.try_destroy_pair(pair).map_err(|_| InvalidHandle)
+    }
+
     fn destroy_pair(&mut self, pair: Pair) {
         self.try_destroy_pair(pair)
             .unwrap_or_else(|error| panic!("{error}"));
     }
 }
 
-impl<M: ChunkModel> CoincidentAnchorAccess for Chunked<M> {
-    fn coincident_anchors_of(&self, anchor: Anchor<M::Anchor>) -> CoincidentAnchors {
+impl CoincidentAnchorAccess for ChunkedApl {
+    fn try_coincident_anchors_of(
+        &self,
+        anchor: Anchor,
+    ) -> Result<CoincidentAnchors, InvalidHandle> {
+        if anchor.chunk == 0 {
+            return Err(InvalidHandle);
+        }
+        Ok(CoincidentAnchors(
+            self.try_resolve_anchor(anchor)
+                .map_err(|_| InvalidHandle)?
+                .raw,
+        ))
+    }
+
+    fn coincident_anchors_of(&self, anchor: Anchor) -> CoincidentAnchors {
         assert!(anchor.chunk != 0, "expected a stored anchor");
         CoincidentAnchors(self.resolve_position(anchor).raw)
+    }
+
+    fn try_coincident_anchors(
+        &self,
+        group: CoincidentAnchors,
+    ) -> Result<impl ExactSizeIterator<Item = Anchor> + '_, InvalidHandle> {
+        if group.0 > self.size {
+            return Err(InvalidHandle);
+        }
+        Ok(self.coincident_anchors(group))
     }
 
     fn coincident_anchors(
         &self,
         group: CoincidentAnchors,
-    ) -> impl ExactSizeIterator<Item = Anchor<M::Anchor>> + '_ {
+    ) -> impl ExactSizeIterator<Item = Anchor> + '_ {
         let mut anchors = Vec::new();
         let at = group.0;
         if at <= self.size {
@@ -636,34 +676,76 @@ impl<M: ChunkModel> CoincidentAnchorAccess for Chunked<M> {
             let (last, _) = self.offsets.locate(at, true);
             for chunk in first..=last {
                 let child = &self.chunks[chunk - 1];
-                child.anchors_at(at - base, |local| anchors.push(Anchor { chunk, local }));
-                base += child.size();
+                for entry in child.anchors.entries() {
+                    if entry.position == at - base {
+                        anchors.push(Anchor {
+                            chunk: chunk as u32,
+                            local: entry.anchor,
+                        });
+                    }
+                }
+                base += child.size;
             }
         }
         anchors.into_iter()
     }
 
-    fn anchor_pair(&self, anchor: Anchor<M::Anchor>) -> Option<Pair> {
-        assert!(
-            self.local_position(&anchor).is_some(),
-            "expected a live stored anchor"
-        );
-        self.owners.get(&anchor).copied()
+    fn try_anchor_pair(&self, anchor: Anchor) -> Result<Option<Pair>, InvalidHandle> {
+        Ok(self
+            .entry(anchor)
+            .map_err(|_| InvalidHandle)?
+            .pair
+            .map(Pair))
+    }
+
+    fn anchor_pair(&self, anchor: Anchor) -> Option<Pair> {
+        self.entry(anchor)
+            .expect("expected a live stored anchor")
+            .pair
+            .map(Pair)
     }
 }
 
-impl<M: ChunkModel, P: TextPosition> StructuralEdit<P, ByteUnit> for Chunked<M>
+impl<P: TextPosition> StructuralEdit<P, ByteUnit> for ChunkedApl
 where
     Self: PositionResolution<P, ByteUnit>,
 {
+    fn try_apply_edit(
+        &mut self,
+        pos: P,
+        offset: TextOffset<ByteUnit>,
+        inserted: Size,
+    ) -> Result<(), StructuralOffsetEditError> {
+        let at = self.try_resolve_position(pos)?;
+        let end = at.checked_shift(offset).ok_or(PositionError::OutOfBounds)?;
+        self.try_replace(BoundsSpan::new(at, end), inserted)
+            .map_err(|error| crate::bst::EditError::from(error).into())
+    }
+
     fn apply_edit(&mut self, pos: P, offset: TextOffset<ByteUnit>, inserted: Size) {
         self.try_replace(offset_span(self.resolve_position(pos), offset), inserted)
             .unwrap_or_else(|error| panic!("{error}"));
     }
 
+    fn try_batch_apply_edit(
+        &mut self,
+        positions: &impl TextPositionBatch<Member = P>,
+        offset: TextOffset<ByteUnit>,
+        inserted: Size,
+    ) -> Result<(), BatchStructuralOffsetEditError> {
+        let mut edits = Vec::with_capacity(positions.len() as usize);
+        for i in 0..positions.len() {
+            let at = self.try_resolve_position(positions.get(i))?;
+            let end = at.checked_shift(offset).ok_or(PositionError::OutOfBounds)?;
+            edits.push(normalized(BoundsSpan::new(at, end)));
+        }
+        self.replace_batch(edits, inserted)
+            .map_err(|error| crate::bst::EditError::from(error).into())
+    }
+
     fn batch_apply_edit(
         &mut self,
-        positions: &P::Batch,
+        positions: &impl TextPositionBatch<Member = P>,
         offset: TextOffset<ByteUnit>,
         inserted: Size,
     ) {

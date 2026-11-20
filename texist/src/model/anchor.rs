@@ -5,9 +5,12 @@
 //! handles identify anchors on one boundary, rather than arbitrary collections.
 
 use super::{AbsolutePosition, BoundsSpan, TextOffset, TextPosition, TextSize, TextSpan, TextUnit};
-use crate::model::{TextPositionBatch, TextSpanBatch};
+use crate::model::{
+    AnchorCreationError, BatchAnchorCreationError, BatchStructuralOffsetEditError,
+    DestroyAnchorError, InvalidHandle, PositionError, StructuralOffsetEditError, TextPositionBatch,
+    TextSpanBatch,
+};
 use std::{cmp, collections::HashSet, hash::Hash};
-use unyk::marker::PhantomInvariant;
 
 /// Associated identity types used by an anchor-capable model.
 pub trait AnchorModel: Sized {
@@ -28,16 +31,36 @@ pub trait CoincidentAnchorsHandle: Copy + Eq + Hash {}
 /// Inspect coincident-group membership and pair ownership without copying anchors.
 pub trait CoincidentAnchorAccess: AnchorModel {
     /// Return the current reverse-group identity for a live stored anchor.
-    fn coincident_anchors_of(&self, anchor: Self::Anchor) -> Self::CoincidentAnchors;
+    fn try_coincident_anchors_of(
+        &self,
+        anchor: Self::Anchor,
+    ) -> Result<Self::CoincidentAnchors, InvalidHandle>;
+
+    fn coincident_anchors_of(&self, anchor: Self::Anchor) -> Self::CoincidentAnchors {
+        self.try_coincident_anchors_of(anchor)
+            .expect("coincident anchors of failed")
+    }
 
     /// Enumerates the group's current members. Enumeration order is unspecified.
+    fn try_coincident_anchors(
+        &self,
+        group: Self::CoincidentAnchors,
+    ) -> Result<impl ExactSizeIterator<Item = Self::Anchor> + '_, InvalidHandle>;
+
     fn coincident_anchors(
         &self,
         group: Self::CoincidentAnchors,
-    ) -> impl ExactSizeIterator<Item = Self::Anchor> + '_;
+    ) -> impl ExactSizeIterator<Item = Self::Anchor> + '_ {
+        self.try_coincident_anchors(group)
+            .expect("invalid coincident group")
+    }
 
     /// Return the pair owning this endpoint, or None for an independently owned anchor.
-    fn anchor_pair(&self, anchor: Self::Anchor) -> Option<Self::Pair>;
+    fn try_anchor_pair(&self, anchor: Self::Anchor) -> Result<Option<Self::Pair>, InvalidHandle>;
+
+    fn anchor_pair(&self, anchor: Self::Anchor) -> Option<Self::Pair> {
+        self.try_anchor_pair(anchor).expect("anchor pair failed")
+    }
 }
 
 /// Create an independently owned anchor from a position representation.
@@ -48,66 +71,136 @@ pub trait CreateAnchor<P: TextPosition>: AnchorModel {
     ///
     /// Inputs may be unit-bound coordinates or unit-independent identities. Cloning
     /// an identity must not require unit conversion merely to retain its boundary.
-    fn create_anchor(&mut self, pos: P, affinity: AnchorAffinity) -> Self::Anchor;
+    fn try_create_anchor(
+        &mut self,
+        pos: P,
+        affinity: AnchorAffinity,
+    ) -> Result<Self::Anchor, AnchorCreationError>;
+
+    fn create_anchor(&mut self, pos: P, affinity: AnchorAffinity) -> Self::Anchor {
+        self.try_create_anchor(pos, affinity)
+            .expect("create anchor failed")
+    }
 }
 
 /// Create one anchor per batch member, preserving input order in the output.
 pub trait BatchCreateAnchors<B: TextPositionBatch>: CreateAnchor<B::Member> {
     /// Write one newly owned anchor per input into out, preserving input order.
     ///
-    /// The output must have at least as many slots as the batch. This default performs
-    /// individual creation; a model may specialize batches with additional structure.
+    /// A short output buffer is rejected before writing. If creation fails during the
+    /// default per-member loop, earlier members remain owned by the caller in the output.
     #[inline]
+    fn try_batch_create_anchors(
+        &mut self,
+        batch: &B,
+        out: &mut [Self::Anchor],
+        affinity: AnchorAffinity,
+    ) -> Result<(), BatchAnchorCreationError> {
+        let count = batch.len() as usize;
+        let out = out
+            .get_mut(..count)
+            .ok_or(BatchAnchorCreationError::OutputTooShort)?;
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self
+                .try_create_anchor(batch.get(i as u32), affinity)
+                .map_err(|error| BatchAnchorCreationError::Create {
+                    completed: i as u32,
+                    error,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Create a batch, panicking on failure.
     fn batch_create_anchors(
         &mut self,
         batch: &B,
         out: &mut [Self::Anchor],
         affinity: AnchorAffinity,
-    ) -> () {
-        for i in 0..batch.len() {
-            out[i as usize] = self.create_anchor(batch.get(i), affinity);
-        }
+    ) {
+        self.try_batch_create_anchors(batch, out, affinity)
+            .expect("batch creation failed");
     }
 }
 
 /// Destroy an independently owned anchor and release its structural reference.
 pub trait DestroyAnchor: AnchorModel {
     /// Release an independently owned anchor; pair endpoints must instead be destroyed through their pair.
-    fn destroy_anchor(&mut self, anchor: Self::Anchor) -> ();
+    fn try_destroy_anchor(&mut self, anchor: Self::Anchor) -> Result<(), DestroyAnchorError>;
+
+    fn destroy_anchor(&mut self, anchor: Self::Anchor) -> () {
+        self.try_destroy_anchor(anchor)
+            .expect("destroy anchor failed")
+    }
 }
 
 /// Create a span identity owning two anchors with endpoint affinities.
 pub trait CreatePair<S: TextSpan>: AnchorModel {
     /// Create two owned endpoint anchors with the selected pair-affinity policy.
-    fn create_pair(&mut self, span: S, affinity: PairAffinity) -> Self::Pair;
+    fn try_create_pair(
+        &mut self,
+        span: S,
+        affinity: PairAffinity,
+    ) -> Result<Self::Pair, AnchorCreationError>;
+
+    fn create_pair(&mut self, span: S, affinity: PairAffinity) -> Self::Pair {
+        self.try_create_pair(span, affinity)
+            .expect("create pair failed")
+    }
 }
 
 /// Create one owned pair per batch span, preserving input order.
 pub trait BatchCreatePairs<B: TextSpanBatch>: CreatePair<B::Member> {
-    /// Write one newly owned pair per input span into out; the output must fit the complete batch.
+    /// A short output buffer is rejected before writing. If creation fails during the
+    /// default per-member loop, earlier members remain owned by the caller in the output.
     #[inline]
-    fn batch_create_pairs(
+    fn try_batch_create_pairs(
         &mut self,
         batch: &B,
         out: &mut [Self::Pair],
         affinity: PairAffinity,
-    ) -> () {
-        for i in 0..batch.len() {
-            out[i as usize] = self.create_pair(batch.get(i), affinity);
+    ) -> Result<(), BatchAnchorCreationError> {
+        let count = batch.len() as usize;
+        let out = out
+            .get_mut(..count)
+            .ok_or(BatchAnchorCreationError::OutputTooShort)?;
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self
+                .try_create_pair(batch.get(i as u32), affinity)
+                .map_err(|error| BatchAnchorCreationError::Create {
+                    completed: i as u32,
+                    error,
+                })?;
         }
+        Ok(())
+    }
+
+    /// Create a batch, panicking on failure.
+    fn batch_create_pairs(&mut self, batch: &B, out: &mut [Self::Pair], affinity: PairAffinity) {
+        self.try_batch_create_pairs(batch, out, affinity)
+            .expect("batch creation failed");
     }
 }
 
 /// Destroy a pair together with both owned endpoint anchors.
 pub trait DestroyPair: AnchorModel {
     /// Remove a live pair and release both owned endpoint anchors.
-    fn destroy_pair(&mut self, pair: Self::Pair) -> ();
+    fn try_destroy_pair(&mut self, pair: Self::Pair) -> Result<(), InvalidHandle>;
+
+    fn destroy_pair(&mut self, pair: Self::Pair) -> () {
+        self.try_destroy_pair(pair).expect("destroy pair failed")
+    }
 }
 
 /// Borrow the endpoint identities owned by a pair.
 pub trait PairAnchors: AnchorModel {
     /// Return the endpoint identities owned by a live pair without transferring ownership.
-    fn pair_anchors(&self, pair: Self::Pair) -> BoundsSpan<Self::Anchor>;
+    fn try_pair_anchors(&self, pair: Self::Pair)
+    -> Result<BoundsSpan<Self::Anchor>, InvalidHandle>;
+
+    fn pair_anchors(&self, pair: Self::Pair) -> BoundsSpan<Self::Anchor> {
+        self.try_pair_anchors(pair).expect("pair anchors failed")
+    }
 }
 
 /// Query exact groups, strict neighbors, and containing pairs around a position.
@@ -146,6 +239,71 @@ pub trait PositionQuery<P: TextPosition, U: TextUnit>: AnchorModel {
     #[inline]
     fn query_position_at(&mut self, pos: P) -> Option<AtRelation<Self>> {
         self.query_position(pos).at
+    }
+    /// Validate the position and return the requested relation.
+    fn try_query_position(&mut self, pos: P) -> Result<PositionQueryResult<Self, U>, PositionError>
+    where
+        Self: PositionResolution<P, U> + PositionQuery<AbsolutePosition<U>, U>,
+    {
+        let pos = self.try_resolve_position(pos)?;
+        Ok(<Self as PositionQuery<AbsolutePosition<U>, U>>::query_position(self, pos))
+    }
+
+    /// Validate the position and return the requested relation.
+    fn try_query_position_between(
+        &mut self,
+        pos: P,
+    ) -> Result<BetweenRelation<Self, U>, PositionError>
+    where
+        Self: PositionResolution<P, U> + PositionQuery<AbsolutePosition<U>, U>,
+    {
+        let pos = self.try_resolve_position(pos)?;
+        Ok(<Self as PositionQuery<AbsolutePosition<U>, U>>::query_position_between(self, pos))
+    }
+
+    /// Validate the position and return the requested relation.
+    fn try_query_position_surrounding(
+        &mut self,
+        pos: P,
+    ) -> Result<SurroundingAnchors<Self::CoincidentAnchors, U>, PositionError>
+    where
+        Self: PositionResolution<P, U> + PositionQuery<AbsolutePosition<U>, U>,
+    {
+        let pos = self.try_resolve_position(pos)?;
+        Ok(<Self as PositionQuery<AbsolutePosition<U>, U>>::query_position_surrounding(self, pos))
+    }
+
+    /// Validate the position and return the requested relation.
+    fn try_query_position_left(
+        &mut self,
+        pos: P,
+    ) -> Result<AnchorDistance<Self::CoincidentAnchors, U>, PositionError>
+    where
+        Self: PositionResolution<P, U> + PositionQuery<AbsolutePosition<U>, U>,
+    {
+        let pos = self.try_resolve_position(pos)?;
+        Ok(<Self as PositionQuery<AbsolutePosition<U>, U>>::query_position_left(self, pos))
+    }
+
+    /// Validate the position and return the requested relation.
+    fn try_query_position_right(
+        &mut self,
+        pos: P,
+    ) -> Result<AnchorDistance<Self::CoincidentAnchors, U>, PositionError>
+    where
+        Self: PositionResolution<P, U> + PositionQuery<AbsolutePosition<U>, U>,
+    {
+        let pos = self.try_resolve_position(pos)?;
+        Ok(<Self as PositionQuery<AbsolutePosition<U>, U>>::query_position_right(self, pos))
+    }
+
+    /// Validate the position and return the requested relation.
+    fn try_query_position_at(&mut self, pos: P) -> Result<Option<AtRelation<Self>>, PositionError>
+    where
+        Self: PositionResolution<P, U> + PositionQuery<AbsolutePosition<U>, U>,
+    {
+        let pos = self.try_resolve_position(pos)?;
+        Ok(<Self as PositionQuery<AbsolutePosition<U>, U>>::query_position_at(self, pos))
     }
 }
 
@@ -189,12 +347,111 @@ pub trait SpanQuery<S: TextSpan, U: TextUnit>: AnchorModel {
     ) -> SurroundingAnchors<Self::CoincidentAnchors, U> {
         self.query_span(span).between.surrounding_anchors
     }
+    /// Validate the span and return the requested relation.
+    fn try_query_span(&mut self, span: S) -> Result<SpanQueryResult<Self, U>, PositionError>
+    where
+        Self: SpanResolution<S, U> + SpanQuery<BoundsSpan<AbsolutePosition<U>>, U>,
+    {
+        let span = self.try_resolve_span(span)?;
+        Ok(<Self as SpanQuery<BoundsSpan<AbsolutePosition<U>>, U>>::query_span(self, span))
+    }
+
+    /// Validate the span and return the requested relation.
+    fn try_query_span_contains(&mut self, span: S) -> Result<ContainsRelation<Self>, PositionError>
+    where
+        Self: SpanResolution<S, U> + SpanQuery<BoundsSpan<AbsolutePosition<U>>, U>,
+    {
+        let span = self.try_resolve_span(span)?;
+        Ok(
+            <Self as SpanQuery<BoundsSpan<AbsolutePosition<U>>, U>>::query_span_contains(
+                self, span,
+            ),
+        )
+    }
+
+    /// Validate the span and return the requested relation.
+    fn try_query_span_contains_anchors(
+        &mut self,
+        span: S,
+    ) -> Result<AnchorContainsRelation<Self::Anchor>, PositionError>
+    where
+        Self: SpanResolution<S, U> + SpanQuery<BoundsSpan<AbsolutePosition<U>>, U>,
+    {
+        let span = self.try_resolve_span(span)?;
+        Ok(
+            <Self as SpanQuery<BoundsSpan<AbsolutePosition<U>>, U>>::query_span_contains_anchors(
+                self, span,
+            ),
+        )
+    }
+
+    /// Validate the span and return the requested relation.
+    fn try_query_span_contains_pairs(
+        &mut self,
+        span: S,
+    ) -> Result<PairContainsRelation<Self::Pair>, PositionError>
+    where
+        Self: SpanResolution<S, U> + SpanQuery<BoundsSpan<AbsolutePosition<U>>, U>,
+    {
+        let span = self.try_resolve_span(span)?;
+        Ok(
+            <Self as SpanQuery<BoundsSpan<AbsolutePosition<U>>, U>>::query_span_contains_pairs(
+                self, span,
+            ),
+        )
+    }
+
+    /// Validate the span and return the requested relation.
+    fn try_query_span_between(&mut self, span: S) -> Result<BetweenRelation<Self, U>, PositionError>
+    where
+        Self: SpanResolution<S, U> + SpanQuery<BoundsSpan<AbsolutePosition<U>>, U>,
+    {
+        let span = self.try_resolve_span(span)?;
+        Ok(<Self as SpanQuery<BoundsSpan<AbsolutePosition<U>>, U>>::query_span_between(self, span))
+    }
+
+    /// Validate the span and return the requested relation.
+    fn try_query_span_surrounding(
+        &mut self,
+        span: S,
+    ) -> Result<SurroundingAnchors<Self::CoincidentAnchors, U>, PositionError>
+    where
+        Self: SpanResolution<S, U> + SpanQuery<BoundsSpan<AbsolutePosition<U>>, U>,
+    {
+        let span = self.try_resolve_span(span)?;
+        Ok(
+            <Self as SpanQuery<BoundsSpan<AbsolutePosition<U>>, U>>::query_span_surrounding(
+                self, span,
+            ),
+        )
+    }
 }
 
 /// Resolve a position representation to an absolute coordinate in U.
 pub trait PositionResolution<P: TextPosition, U: TextUnit> {
     /// Resolve the supplied position to an absolute coordinate in U.
-    fn resolve_position(&self, pos: P) -> AbsolutePosition<U>;
+    fn try_resolve_position(&self, pos: P) -> Result<AbsolutePosition<U>, PositionError>;
+
+    fn resolve_position(&self, pos: P) -> AbsolutePosition<U> {
+        self.try_resolve_position(pos)
+            .expect("resolve position failed")
+    }
+
+    /// Resolve two positions in caller order.
+    fn try_resolve_position_pair(
+        &self,
+        first: P,
+        second: P,
+    ) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError> {
+        let same = first == second;
+        let start = self.try_resolve_position(first)?;
+        let end = if same {
+            start
+        } else {
+            self.try_resolve_position(second)?
+        };
+        Ok(BoundsSpan::new(start, end))
+    }
 
     /// Resolve two positions in caller order, sharing a lookup when supported.
     #[inline]
@@ -206,7 +463,11 @@ pub trait PositionResolution<P: TextPosition, U: TextUnit> {
 /// Compare positions in document order rather than by handle identity.
 pub trait PositionOperations<P: TextPosition>: AnchorModel {
     /// Compare document coordinates; handle identities must not be used as positional ordering.
-    fn compare_pos(&mut self, p1: P, p2: P) -> cmp::Ordering;
+    fn try_compare_pos(&mut self, p1: P, p2: P) -> Result<cmp::Ordering, PositionError>;
+
+    fn compare_pos(&mut self, p1: P, p2: P) -> cmp::Ordering {
+        self.try_compare_pos(p1, p2).expect("compare pos failed")
+    }
 
     /// Test whether the two positions compare equal in document order.
     #[inline]
@@ -249,6 +510,29 @@ pub trait PositionOperations<P: TextPosition>: AnchorModel {
             cmp::Ordering::Less | cmp::Ordering::Equal
         )
     }
+    fn try_is_eq_pos(&mut self, p1: P, p2: P) -> Result<bool, PositionError> {
+        Ok(self.try_compare_pos(p1, p2)? == cmp::Ordering::Equal)
+    }
+
+    fn try_is_ne_pos(&mut self, p1: P, p2: P) -> Result<bool, PositionError> {
+        Ok(self.try_compare_pos(p1, p2)? != cmp::Ordering::Equal)
+    }
+
+    fn try_is_lt_pos(&mut self, p1: P, p2: P) -> Result<bool, PositionError> {
+        Ok(self.try_compare_pos(p1, p2)? == cmp::Ordering::Less)
+    }
+
+    fn try_is_gt_pos(&mut self, p1: P, p2: P) -> Result<bool, PositionError> {
+        Ok(self.try_compare_pos(p1, p2)? == cmp::Ordering::Greater)
+    }
+
+    fn try_is_le_pos(&mut self, p1: P, p2: P) -> Result<bool, PositionError> {
+        Ok(self.try_compare_pos(p1, p2)? != cmp::Ordering::Greater)
+    }
+
+    fn try_is_ge_pos(&mut self, p1: P, p2: P) -> Result<bool, PositionError> {
+        Ok(self.try_compare_pos(p1, p2)? != cmp::Ordering::Less)
+    }
 }
 
 /// Resolve span endpoints and lengths in a chosen coordinate unit.
@@ -257,7 +541,16 @@ pub trait SpanResolution<S: TextSpan, U: TextUnit>: AnchorModel {
     ///
     /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
     /// Rows exclude LF, and Point spans cover the row prefix through the column.
-    fn resolve_span(&self, span: S) -> BoundsSpan<AbsolutePosition<U>>;
+    fn try_resolve_span(&self, span: S) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError>;
+
+    fn resolve_span(&self, span: S) -> BoundsSpan<AbsolutePosition<U>> {
+        self.try_resolve_span(span).expect("resolve span failed")
+    }
+
+    /// Return the length of a span whose endpoints can be resolved in the document.
+    fn try_resolve_span_size(&self, span: S) -> Result<TextSize<U>, PositionError> {
+        Ok(self.try_resolve_span(span)?.size())
+    }
 
     /// Return the unsigned span length in U. Offset-based forms can compute it without resolving their base.
     fn resolve_span_size(&self, span: S) -> TextSize<U> {
@@ -297,31 +590,101 @@ pub trait SpanOperations<S: TextSpan, U: TextUnit>: AnchorModel {
             TextSize::zero()
         }
     }
+    fn try_resolve_intersection(
+        &mut self,
+        s1: S,
+        s2: S,
+    ) -> Result<Option<BoundsSpan<AbsolutePosition<U>>>, PositionError>
+    where
+        Self: SpanResolution<S, U> + SpanOperations<BoundsSpan<AbsolutePosition<U>>, U>,
+    {
+        let s1 = self.try_resolve_span(s1)?;
+        let s2 = self.try_resolve_span(s2)?;
+        Ok(<Self as SpanOperations<
+            BoundsSpan<AbsolutePosition<U>>,
+            U,
+        >>::resolve_intersection(self, s1, s2))
+    }
+
+    fn try_intersection_size(&mut self, s1: S, s2: S) -> Result<TextSize<U>, PositionError>
+    where
+        Self: SpanResolution<S, U> + SpanOperations<BoundsSpan<AbsolutePosition<U>>, U>,
+    {
+        let s1 = self.try_resolve_span(s1)?;
+        let s2 = self.try_resolve_span(s2)?;
+        Ok(<Self as SpanOperations<
+            BoundsSpan<AbsolutePosition<U>>,
+            U,
+        >>::intersection_size(self, s1, s2))
+    }
+
+    fn try_resolve_union(
+        &mut self,
+        s1: S,
+        s2: S,
+    ) -> Result<Option<BoundsSpan<AbsolutePosition<U>>>, PositionError>
+    where
+        Self: SpanResolution<S, U> + SpanOperations<BoundsSpan<AbsolutePosition<U>>, U>,
+    {
+        let s1 = self.try_resolve_span(s1)?;
+        let s2 = self.try_resolve_span(s2)?;
+        Ok(<Self as SpanOperations<
+            BoundsSpan<AbsolutePosition<U>>,
+            U,
+        >>::resolve_union(self, s1, s2))
+    }
+
+    fn try_union_size(&mut self, s1: S, s2: S) -> Result<TextSize<U>, PositionError>
+    where
+        Self: SpanResolution<S, U> + SpanOperations<BoundsSpan<AbsolutePosition<U>>, U>,
+    {
+        let s1 = self.try_resolve_span(s1)?;
+        let s2 = self.try_resolve_span(s2)?;
+        Ok(<Self as SpanOperations<
+            BoundsSpan<AbsolutePosition<U>>,
+            U,
+        >>::union_size(self, s1, s2))
+    }
 }
 
 /// Replace a signed selection using length-only structural metadata.
 ///
 /// This capability does not supply replacement text or line-break metadata.
 pub trait StructuralEdit<P: TextPosition, U: TextUnit>: AnchorModel {
-    /// Replaces the range between pos and pos + selection_offset. A zero
-    /// selection inserts; replacement begins at the lower endpoint.
-    fn apply_edit(&mut self, pos: P, selection_offset: TextOffset<U>, new_size: TextSize<U>) -> ();
-
-    /// Resolves positions against the document before the batch. Selections
-    /// must not overlap, though they may touch. Repeated insertions at a single
-    /// position are allowed. Invalid bounds or overlapping selections panic
-    /// before mutation.
-    fn batch_apply_edit(
+    /// Replace the range from the position to the displaced position.
+    fn try_apply_edit(
         &mut self,
-        positions: &P::Batch,
+        pos: P,
         selection_offset: TextOffset<U>,
         new_size: TextSize<U>,
-    ) -> ();
+    ) -> Result<(), StructuralOffsetEditError>;
+
+    /// Resolve the batch against the original document and replace each selection.
+    fn try_batch_apply_edit(
+        &mut self,
+        positions: &impl TextPositionBatch<Member = P>,
+        selection_offset: TextOffset<U>,
+        new_size: TextSize<U>,
+    ) -> Result<(), BatchStructuralOffsetEditError>;
+
+    fn apply_edit(&mut self, pos: P, selection_offset: TextOffset<U>, new_size: TextSize<U>) {
+        self.try_apply_edit(pos, selection_offset, new_size)
+            .expect("structural edit failed");
+    }
+
+    fn batch_apply_edit(
+        &mut self,
+        positions: &impl TextPositionBatch<Member = P>,
+        selection_offset: TextOffset<U>,
+        new_size: TextSize<U>,
+    ) {
+        self.try_batch_apply_edit(positions, selection_offset, new_size)
+            .expect("structural edit batch failed");
+    }
 }
 
 /// A checked length-only replacement failed without changing anchors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum StructuralEditError {
     /// A coordinate is outside the document.
     OutOfBounds,
@@ -345,7 +708,6 @@ impl std::error::Error for StructuralEditError {}
 
 /// A checked batch of length-only edits failed without changing anchors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum BatchStructuralEditError {
     /// A replacement failed validation or hit a model limit.
     Edit(StructuralEditError),
@@ -386,7 +748,7 @@ impl std::error::Error for BatchStructuralEditError {
 /// text edit, apply the anchor edit, and then commit the planned text change.
 pub trait StructuralSpanEdit<U: TextUnit>: AnchorModel {
     /// Replace normalized bounds with the supplied length.
-    fn collapse_span(
+    fn try_replace_span(
         &mut self,
         span: BoundsSpan<AbsolutePosition<U>>,
         inserted: TextSize<U>,
@@ -394,11 +756,27 @@ pub trait StructuralSpanEdit<U: TextUnit>: AnchorModel {
 
     /// Replace disjoint spans in the original coordinate space. Touching
     /// spans and repeated insertions are allowed.
-    fn batch_collapse_spans(
+    fn try_batch_replace_spans(
         &mut self,
         spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
         inserted: TextSize<U>,
     ) -> Result<(), BatchStructuralEditError>;
+
+    /// Replace explicit bounds, panicking if the structural edit fails.
+    fn replace_span(&mut self, span: BoundsSpan<AbsolutePosition<U>>, inserted: TextSize<U>) {
+        self.try_replace_span(span, inserted)
+            .expect("structural replacement failed");
+    }
+
+    /// Replace explicit bounds in snapshot coordinates, panicking on failure.
+    fn batch_replace_spans(
+        &mut self,
+        spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
+        inserted: TextSize<U>,
+    ) {
+        self.try_batch_replace_spans(spans, inserted)
+            .expect("structural replacement batch failed");
+    }
 }
 
 /// An anchor identity supporting reserved document-start and document-end sentinels.
@@ -508,19 +886,13 @@ pub struct AnchorDistance<H: CoincidentAnchorsHandle, U: TextUnit> {
     /// None means document start on the left, or document end on the right.
     pub anchors: Option<H>,
     /// Nonnegative separation measured in U.
-    pub distance: u32,
-    /// Invariant marker keeping distance units distinct.
-    _unit: PhantomInvariant<U>,
+    pub distance: TextSize<U>,
 }
 
 impl<H: CoincidentAnchorsHandle, U: TextUnit> AnchorDistance<H, U> {
     /// Construct a typed distance to a group or document-edge fallback.
-    pub const fn new(anchors: Option<H>, distance: u32) -> Self {
-        Self {
-            anchors,
-            distance,
-            _unit: std::marker::PhantomData,
-        }
+    pub const fn new(anchors: Option<H>, distance: TextSize<U>) -> Self {
+        Self { anchors, distance }
     }
 }
 

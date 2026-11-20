@@ -1,5 +1,7 @@
 //! Text storage and queries with no application anchors or editor replay.
 
+mod memory;
+
 use std::{fmt::Write, hint::black_box, ops::Range, time::Duration};
 
 use criterion::{
@@ -10,7 +12,7 @@ use editor_core::LineIndex;
 use ropey::Rope;
 use texist::{
     model::{AbsolutePosition, BoundsSpan, ReadTextSpan, unit::CharUnit},
-    rope::{RopeBst2D, SumTreeRope},
+    rope::{bst::RopeBst2D, sumtree_rope::SumTreeRope},
 };
 
 trait Backend: Sized {
@@ -39,7 +41,7 @@ macro_rules! texist_backend {
             }
 
             fn replace(&mut self, range: Range<usize>, text: &str) {
-                <$rope>::replace(self, span(range), text);
+                <$rope>::replace_or_panic(self, span(range), text);
             }
 
             fn read(&self, range: Range<usize>) -> String {
@@ -249,6 +251,42 @@ macro_rules! bench_backends {
     };
 }
 
+fn profile_document<B: Backend>(source: &str, lines: usize, chars: usize) {
+    for (name, distributed) in [("local_edits", false), ("distributed_edits", true)] {
+        let trace = edit_trace(source, chars, distributed);
+        memory::profile(
+            &format!("rope-only/{name}/{lines}_lines"),
+            B::NAME,
+            || B::new(source),
+            |rope| replay(rope, &trace.edits),
+        );
+    }
+    memory::profile(
+        &format!("rope-only/row_starts/{lines}_lines"),
+        B::NAME,
+        || (B::new(source), Vec::with_capacity(60)),
+        |(rope, out)| {
+            for i in 0..32 {
+                let start = i * (lines + 1 - 60) / 31;
+                out.clear();
+                rope.row_starts(start..start + 60, out);
+                black_box(&out);
+            }
+        },
+    );
+    memory::profile(
+        &format!("rope-only/range_reads/{lines}_lines"),
+        B::NAME,
+        || B::new(source),
+        |rope| {
+            for i in 0..64 {
+                let start = i * (chars - 2048) / 63;
+                black_box(rope.read(start..start + [64, 256, 2048][i % 3]));
+            }
+        },
+    );
+}
+
 fn bench_document(c: &mut Criterion, source: &str, lines: usize) {
     let chars = source.chars().count();
     for (name, distributed) in [("local_edits", false), ("distributed_edits", true)] {
@@ -294,19 +332,29 @@ fn bench_document(c: &mut Criterion, source: &str, lines: usize) {
 }
 
 fn main() {
-    let mut criterion = Criterion::default()
-        .plotting_backend(PlottingBackend::Plotters)
-        .sample_size(10)
-        .warm_up_time(Duration::from_secs(1))
-        .measurement_time(Duration::from_secs(3))
-        .configure_from_args();
+    let memory_only = std::env::args().any(|arg| arg == "--profile-memory");
+    let mut criterion = (!memory_only).then(|| {
+        Criterion::default()
+            .plotting_backend(PlottingBackend::Plotters)
+            .sample_size(10)
+            .warm_up_time(Duration::from_secs(1))
+            .measurement_time(Duration::from_secs(3))
+            .configure_from_args()
+    });
 
     for lines in [10_000, 100_000] {
         let mut source = String::new();
         for line in 0..lines {
             writeln!(source, "    let value_{line} = \"café λ🙂\"; // row {line}").unwrap();
         }
-        bench_document(&mut criterion, &source, lines);
+        if let Some(criterion) = &mut criterion {
+            bench_document(criterion, &source, lines);
+        } else {
+            let chars = source.chars().count();
+            bench_backends!(profile_document(&source, lines, chars));
+        }
     }
-    criterion.final_summary();
+    if let Some(criterion) = criterion {
+        criterion.final_summary();
+    }
 }

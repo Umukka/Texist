@@ -7,15 +7,16 @@
 use std::ops::Range;
 use unyk::num::AdditiveIdentity;
 
-use super::AnchorBst;
+use super::{AnchorBst, LeafEdit, preserves_start_cut};
 
 use crate::{
     bst::{
-        BytePosition, DeltaSegment, LineLookup, LineSummary, SizeIn, TextSegment,
+        BytePosition, DeltaSegment, EditError, LineLookup, LineSummary, SizeIn, TextSegment,
         replacement_byte_len,
     },
     model::{
-        TextOffset, TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
+        BatchStructuralOffsetEditError, PositionError, StructuralOffsetEditError, TextOffset,
+        TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
         anchor::{PositionResolution, SpanResolution, StructuralEdit},
         unit::ByteUnit,
     },
@@ -490,7 +491,7 @@ impl StructuralSegment1D {
 
 impl StructuralAnchorBst2D {
     /// Return canonical byte length.
-    pub fn size(&self) -> u32 {
+    pub fn size(&self) -> TextSize<ByteUnit> {
         self.size_in::<ByteUnit>()
     }
 
@@ -575,14 +576,14 @@ impl StructuralAnchorBst2D {
 impl StructuralAnchorBst1D {
     /// Construct an empty-anchor model containing the supplied structural byte length.
     #[inline]
-    pub fn with_size(size: u32) -> Self {
-        Self::with_delta_root(StructuralSegment1D::new(size))
+    pub fn with_size(size: TextSize<ByteUnit>) -> Self {
+        Self::with_delta_root(StructuralSegment1D::new(size.raw))
     }
 
     /// Return canonical byte length.
     #[inline]
-    pub fn size(&self) -> u32 {
-        self.bst.size_in::<ByteUnit>()
+    pub fn size(&self) -> TextSize<ByteUnit> {
+        self.size_in::<ByteUnit>()
     }
 
     /// Inserts structural length, independently keeping Before anchors before
@@ -634,17 +635,105 @@ impl StructuralAnchorBst1D {
     {
         self.delete_span_content::<T, ByteUnit>(span, || StructuralSegment1D::new(0));
     }
+}
 
-    /// Reserved, unimplemented bounds-moving operation. Calling it currently panics.
-    fn move_bounds(&mut self, start: i32, end: i32) -> () {
-        unimplemented!()
+// Check the normalized upper endpoint before handing the range to edit planning.
+fn structural_offset_bounds(
+    base: u32,
+    offset: TextOffset<ByteUnit>,
+    size: u32,
+) -> Result<(u32, u32), PositionError> {
+    let end = base
+        .checked_add_signed(offset.raw)
+        .ok_or(PositionError::OutOfBounds)?;
+    let upper = base.max(end);
+    if upper > size {
+        return Err(PositionError::OutOfBounds);
     }
+    Ok((base.min(end), upper))
 }
 
 impl<P: TextPosition> StructuralEdit<P, ByteUnit> for StructuralAnchorBst1D
 where
     Self: PositionResolution<P, ByteUnit>,
 {
+    fn try_apply_edit(
+        &mut self,
+        pos: P,
+        offset: TextOffset<ByteUnit>,
+        new_size: TextSize<ByteUnit>,
+    ) -> Result<(), StructuralOffsetEditError> {
+        let base = self.try_resolve_position(pos)?.raw;
+        let size = self.bst.byte_len();
+        let (start, end) = structural_offset_bounds(base, offset, size)?;
+        let replacement = StructuralSegment1D::new(new_size.raw);
+        if start == end {
+            return self
+                .try_insert_segment_in_bounds::<ByteUnit, false>(start, replacement, size)
+                .map_err(Into::into);
+        }
+        (size - (end - start))
+            .checked_add(new_size.raw)
+            .ok_or(EditError::SizeOverflow)?;
+        let keep_start = preserves_start_cut(&self.anchors, &self.coincident_anchors);
+        if let Some((leaf, prefix)) =
+            self.bst
+                .leaf_for_replacement::<ByteUnit>(start, end, &keep_start)
+        {
+            // Structural positions are byte offsets and every byte is a split point.
+            let edit = LeafEdit {
+                leaf,
+                bytes: start - prefix..end - prefix,
+            };
+            self.bst
+                .replace_leaf_bytes(edit, (new_size.raw != 0).then_some(replacement));
+            return self.bst.normalize_storage().map_err(Into::into);
+        }
+        self.try_delete_segment_in_bounds::<ByteUnit, true>(start, end, size, || {
+            StructuralSegment1D::new(0)
+        })?;
+        self.try_insert_segment_in_bounds::<ByteUnit, true>(
+            start,
+            replacement,
+            size - (end - start),
+        )
+        .map_err(Into::into)
+    }
+
+    fn try_batch_apply_edit(
+        &mut self,
+        positions: &impl TextPositionBatch<Member = P>,
+        offset: TextOffset<ByteUnit>,
+        new_size: TextSize<ByteUnit>,
+    ) -> Result<(), BatchStructuralOffsetEditError> {
+        let original_size = self.bst.byte_len();
+        let mut ranges = Vec::with_capacity(positions.len() as usize);
+        for i in 0..positions.len() {
+            let base = self.try_resolve_position(positions.get(i))?.raw;
+            ranges.push(structural_offset_bounds(base, offset, original_size)?);
+        }
+        ranges.sort_unstable();
+        let mut size = original_size;
+        let mut after = original_size;
+        for &(start, end) in ranges.iter().rev() {
+            if end > after {
+                return Err(EditError::OverlappingEdits.into());
+            }
+            after = start;
+            size = (size - (end - start))
+                .checked_add(new_size.raw)
+                .ok_or(EditError::SizeOverflow)?;
+        }
+        self.apply_segment_ranges::<ByteUnit, true>(
+            &ranges,
+            StructuralSegment1D::new(new_size.raw),
+            new_size.raw != 0,
+            new_size.raw,
+            || StructuralSegment1D::new(0),
+        )
+        .map_err(Into::into)
+    }
+
     /// Replace the selection between pos and pos + selection_offset, inserting at its lower endpoint.
     fn apply_edit(
         &mut self,
@@ -664,11 +753,11 @@ where
     /// may touch but must not overlap; repeated insertions at one position are allowed.
     fn batch_apply_edit(
         &mut self,
-        positions: &P::Batch,
+        positions: &impl TextPositionBatch<Member = P>,
         selection_offset: TextOffset<ByteUnit>,
         new_size: TextSize<ByteUnit>,
     ) {
-        self.batch_apply_segment_edit::<P::Batch, ByteUnit>(
+        self.batch_apply_segment_edit::<_, ByteUnit>(
             positions,
             selection_offset,
             StructuralSegment1D::new(new_size.raw),

@@ -3,20 +3,22 @@ use std::ops::Range;
 use editor_core::{AnchorBias, LineIndex, TextAnchor};
 use texist::{
     anchor::{
-        apl::{Anchor as AplAnchor, Apl},
         bst::{Anchor, AnchorBst, structural::StructuralAnchorBst1D},
-        chunked::{Anchor as ChunkedAnchor, Chunked},
+        capl::{Anchor as ChunkedAplAnchor, ChunkedApl as Capl},
     },
     bst::{BytePosition, SizeIn},
     model::{
-        AbsolutePosition, BoundsSpan, Point, PositionArrayBatch, ReadTextSpan, Row,
-        SortedAbsolutePositionBatch, SpanArrayBatch, TextOffset, TextSize,
+        AbsolutePosition, BoundsSpan, Point, PositionSliceBatch, ReadTextSpan, Row,
+        SortedAbsolutePositionBatch, SpanSliceBatch, TextOffset, TextSize,
         anchor::{
             AnchorAffinity, AnchorHandle, BatchCreateAnchors, PositionResolution, StructuralEdit,
         },
         unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
     },
-    rope::{ChunkedAplSumTreeRope, RopeBst2D, SumTreeRope},
+    rope::{
+        bst::RopeBst2D,
+        leaf_apl::{Anchor as LocalAplAnchor, LeafAplSumTreeRope},
+    },
 };
 
 use super::trace::{Edit, Trace};
@@ -94,11 +96,11 @@ where
 {
     let mut ids: Vec<_> = (0..positions.len()).collect();
     ids.sort_unstable_by_key(|&id| positions[id]);
-    let batch = SortedAbsolutePositionBatch::from_sorted(
-        ids.iter()
-            .map(|&id| AbsolutePosition::<U>::new(positions[id] as u32))
-            .collect(),
-    );
+    let batch = ids
+        .iter()
+        .map(|&id| AbsolutePosition::<U>::new(positions[id] as u32))
+        .collect::<Box<[_]>>();
+    let batch = SortedAbsolutePositionBatch::from_sorted(&batch);
     let mut sorted = vec![Anchor::START_SENTINEL; ids.len()];
     model.batch_create_anchors(&batch, &mut sorted, AnchorAffinity::After);
     let mut anchors = vec![Anchor::START_SENTINEL; ids.len()];
@@ -133,7 +135,7 @@ impl Backend for TexistAnchor {
     const STORES_TEXT: bool = false;
 
     fn new(trace: &Trace) -> Self {
-        let mut model = StructuralAnchorBst1D::with_size(trace.chars as u32);
+        let mut model = StructuralAnchorBst1D::with_size(TextSize::new(trace.chars as u32));
         // A structural byte is one abstract position unit. These offsets count
         // Unicode scalars in the trace and do not address a UTF-8 buffer.
         let anchors = create_anchors::<ByteUnit, _, _>(&mut model, trace);
@@ -167,8 +169,11 @@ impl Backend for TexistAnchor {
             // A rename replaces multiple occurrences of the same spelling.
             let width = edits[0].chars.len();
             debug_assert!(edits.iter().all(|edit| edit.chars.len() == width));
-            let starts =
-                PositionArrayBatch(edits.iter().map(|edit| pos(edit.chars.start)).collect());
+            let starts = edits
+                .iter()
+                .map(|edit| pos(edit.chars.start))
+                .collect::<Box<[_]>>();
+            let starts = PositionSliceBatch::new(&starts);
             StructuralEdit::<AbsolutePosition<ByteUnit>, ByteUnit>::batch_apply_edit(
                 &mut self.model,
                 &starts,
@@ -184,17 +189,15 @@ impl Backend for TexistAnchor {
         pos.raw as usize
     }
     fn len(&self) -> usize {
-        self.model.size() as usize
+        self.model.size().raw as usize
     }
     fn line_count(&self) -> usize {
         self.line_count
     }
 }
 
-type ChunkedAplAnchor = ChunkedAnchor<AplAnchor>;
-
 pub struct ChunkedApl {
-    model: Chunked<Apl>,
+    model: Capl,
     anchors: Vec<ChunkedAplAnchor>,
     line_count: usize,
 }
@@ -205,14 +208,13 @@ impl Backend for ChunkedApl {
     const STORES_TEXT: bool = false;
 
     fn new(trace: &Trace) -> Self {
-        let mut model = Chunked::with_size(trace.chars as u32, 1024);
-        let positions = PositionArrayBatch(
-            trace
-                .anchors
-                .iter()
-                .map(|&at| AbsolutePosition::<ByteUnit>::new(at as u32))
-                .collect(),
-        );
+        let mut model = Capl::with_size(TextSize::new(trace.chars as u32), TextSize::new(1024));
+        let positions = trace
+            .anchors
+            .iter()
+            .map(|&at| AbsolutePosition::<ByteUnit>::new(at as u32))
+            .collect::<Box<[_]>>();
+        let positions = PositionSliceBatch::new(&positions);
         let mut anchors = vec![ChunkedAplAnchor::START_SENTINEL; trace.anchors.len()];
         model.batch_create_anchors(&positions, &mut anchors, AnchorAffinity::After);
         Self {
@@ -240,7 +242,8 @@ impl Backend for ChunkedApl {
         if let [edit] = edits {
             self.model.try_replace(bounds(edit), size).unwrap();
         } else {
-            let spans = SpanArrayBatch(edits.iter().map(bounds).collect());
+            let spans = edits.iter().map(bounds).collect::<Box<[_]>>();
+            let spans = SpanSliceBatch::new(&spans);
             self.model.try_batch_replace(&spans, size).unwrap();
         }
         self.anchors[retired].fill(ChunkedAplAnchor::START_SENTINEL);
@@ -252,7 +255,7 @@ impl Backend for ChunkedApl {
     }
 
     fn len(&self) -> usize {
-        self.model.size() as usize
+        self.model.size().raw as usize
     }
     fn line_count(&self) -> usize {
         self.line_count
@@ -301,20 +304,19 @@ impl Backend for Texist {
             let range = span(edit.chars.start, edit.chars.end);
             if edit.chars.is_empty() {
                 self.rope
-                    .insert(Position::new(edit.chars.start as u32), text);
+                    .insert_or_panic(Position::new(edit.chars.start as u32), text);
             } else if text.is_empty() {
-                self.rope.delete(range);
+                self.rope.delete_or_panic(range);
             } else {
-                self.rope.replace(range, text);
+                self.rope.replace_or_panic(range, text);
             }
         } else {
-            let spans = SpanArrayBatch(
-                edits
-                    .iter()
-                    .map(|e| span(e.chars.start, e.chars.end))
-                    .collect(),
-            );
-            self.rope.batch_replace(&spans, text);
+            let spans = edits
+                .iter()
+                .map(|e| span(e.chars.start, e.chars.end))
+                .collect::<Box<[_]>>();
+            let spans = SpanSliceBatch::new(&spans);
+            self.rope.batch_replace_or_panic(&spans, text);
         }
         self.anchors[retired].fill(Anchor::START_SENTINEL);
         self.line_count = updated_line_count(self.line_count, edits, added_lines);
@@ -332,7 +334,7 @@ impl Backend for Texist {
     }
 
     fn len(&self) -> usize {
-        self.rope.size_in::<CharUnit>() as usize
+        self.rope.size_in::<CharUnit>().raw as usize
     }
     fn text(&self, range: Range<usize>) -> String {
         self.rope.read_span(span(range.start, range.end))
@@ -340,14 +342,14 @@ impl Backend for Texist {
     fn point(&self, row: usize, column: usize) -> usize {
         let at: Position = self.rope.resolve_position(texist::model::Point::new(
             Row::new(row as u32),
-            column as u32,
+            TextSize::new(column as u32),
         ));
         at.raw as usize
     }
 
     fn utf16_point(&self, row: usize, column: usize) -> usize {
         let at: AbsolutePosition<Utf16Unit> = self.rope.resolve_position(
-            texist::model::Point::new(Row::new(row as u32), column as u32),
+            texist::model::Point::new(Row::new(row as u32), TextSize::new(column as u32)),
         );
         at.raw as usize
     }
@@ -357,38 +359,27 @@ impl Backend for Texist {
     }
 }
 
-pub struct TexistSumTreeRope {
-    rope: ChunkedAplSumTreeRope,
-    anchors: Vec<ChunkedAplAnchor>,
+pub struct TexistLocalAplRope {
+    rope: LeafAplSumTreeRope,
+    anchors: Vec<LocalAplAnchor>,
     line_count: usize,
 }
 
-impl TexistSumTreeRope {
-    pub fn resolve_byte(&self, id: usize) -> AbsolutePosition<ByteUnit> {
-        self.rope
-            .try_resolve_byte_anchor(self.anchors[id])
-            .expect("live anchor")
-    }
-}
-
-impl Backend for TexistSumTreeRope {
-    const NAME: &'static str = "texist_sumtree_chunked_apl";
+impl Backend for TexistLocalAplRope {
+    const NAME: &'static str = "texist_sumtree_local_apl";
     const HANDLE_LOOKUP: bool = true;
     const STORES_TEXT: bool = true;
 
     fn new(trace: &Trace) -> Self {
         let byte_anchors = char_positions_to_bytes(&trace.text, &trace.anchors);
-        let text = SumTreeRope::from_text(trace.text.clone());
-        let mut model = Chunked::<Apl>::with_size(trace.text.len() as u32, 1024);
-        let positions = PositionArrayBatch(
-            byte_anchors
-                .into_iter()
-                .map(|at| AbsolutePosition::<ByteUnit>::new(at as u32))
-                .collect(),
-        );
-        let mut anchors = vec![ChunkedAplAnchor::START_SENTINEL; trace.anchors.len()];
-        model.batch_create_anchors(&positions, &mut anchors, AnchorAffinity::After);
-        let rope = ChunkedAplSumTreeRope::with_anchors(text, model);
+        let mut rope = LeafAplSumTreeRope::from_text(trace.text.as_str());
+        let positions = byte_anchors
+            .into_iter()
+            .map(|at| AbsolutePosition::<ByteUnit>::new(at as u32))
+            .collect::<Box<[_]>>();
+        let positions = PositionSliceBatch::new(&positions);
+        let mut anchors = vec![LocalAplAnchor::START_SENTINEL; trace.anchors.len()];
+        rope.batch_create_anchors(&positions, &mut anchors, AnchorAffinity::After);
         Self {
             rope,
             anchors,
@@ -409,15 +400,14 @@ impl Backend for TexistSumTreeRope {
                 .try_replace(span(edit.chars.start, edit.chars.end), text)
                 .unwrap();
         } else {
-            let spans = SpanArrayBatch(
-                edits
-                    .iter()
-                    .map(|edit| span(edit.chars.start, edit.chars.end))
-                    .collect(),
-            );
+            let spans = edits
+                .iter()
+                .map(|edit| span(edit.chars.start, edit.chars.end))
+                .collect::<Box<[_]>>();
+            let spans = SpanSliceBatch::new(&spans);
             self.rope.try_batch_replace(&spans, text).unwrap();
         }
-        self.anchors[retired].fill(ChunkedAplAnchor::START_SENTINEL);
+        self.anchors[retired].fill(LocalAplAnchor::START_SENTINEL);
         self.line_count = updated_line_count(self.line_count, edits, added_lines);
     }
 
@@ -434,7 +424,7 @@ impl Backend for TexistSumTreeRope {
     }
 
     fn len(&self) -> usize {
-        self.rope.size_in::<CharUnit>() as usize
+        self.rope.size_in::<CharUnit>().raw as usize
     }
 
     fn text(&self, range: Range<usize>) -> String {
@@ -442,16 +432,18 @@ impl Backend for TexistSumTreeRope {
     }
 
     fn point(&self, row: usize, column: usize) -> usize {
-        let at: Position = self
-            .rope
-            .resolve_position(Point::new(Row::new(row as u32), column as u32));
+        let at: Position = self.rope.resolve_position(Point::new(
+            Row::new(row as u32),
+            TextSize::new(column as u32),
+        ));
         at.raw as usize
     }
 
     fn utf16_point(&self, row: usize, column: usize) -> usize {
-        let at: AbsolutePosition<Utf16Unit> = self
-            .rope
-            .resolve_position(Point::new(Row::new(row as u32), column as u32));
+        let at: AbsolutePosition<Utf16Unit> = self.rope.resolve_position(Point::new(
+            Row::new(row as u32),
+            TextSize::new(column as u32),
+        ));
         at.raw as usize
     }
 

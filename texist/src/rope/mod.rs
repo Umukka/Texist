@@ -1,16 +1,11 @@
-//! Rope model entry points. BST-specific storage and implementations live in bst.
+//! UTF-8 ropes and their shared text measurements.
 
-pub mod anchored_sumtree;
 pub mod bst;
+pub mod leaf_apl;
 pub mod sumtree_rope;
+pub mod text;
 
-pub use bst::{
-    RopeBst1D, RopeBst2D, RopeSegment1D, RopeSegment2D, RopeSegmentSummary1D, RopeSegmentSummary2D,
-    TextMetadata,
-};
-
-pub use anchored_sumtree::{AnchoredSumTree, ChunkedAplSumTreeRope};
-pub use sumtree_rope::SumTreeRope;
+mod sumtree_storage;
 
 fn replace_error(error: crate::bst::EditError) -> crate::model::ReplaceTextError {
     use crate::{bst::EditError, model::ReplaceTextError};

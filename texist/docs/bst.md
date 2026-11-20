@@ -1,6 +1,6 @@
 # Boundary Subdivision Tree
 
-*Design and implementation specification for Texist 0.5.0*
+*Design and implementation specification for Texist 0.6.0*
 
 ## Abstract
 

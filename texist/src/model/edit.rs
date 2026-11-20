@@ -1,118 +1,166 @@
-use super::{AbsolutePosition, BoundsSpan, TextOffset, TextSpan, TextSpanBatch, unit::TextUnit};
+use super::{
+    AbsolutePosition, BoundsSpan, Extent, SpanSliceBatch, TextOffset, TextPositionBatch,
+    TextSpanBatch, unit::TextUnit,
+};
 
-/// A replacement and the span it edits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TextEdit<'a, S: TextSpan> {
-    /// The original document selection.
-    pub selection: S,
+/// Replace the selection between an absolute position and its signed offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextEdit<'a, U: TextUnit> {
+    /// An extent in the original document.
+    pub selection: Extent<AbsolutePosition<U>, U>,
     /// UTF-8 text to replace the selection.
     pub replacement: &'a str,
 }
 
-impl<'a, S: TextSpan> TextEdit<'a, S> {
-    pub const fn new(selection: S, replacement: &'a str) -> Self {
+impl<'a, U: TextUnit> TextEdit<'a, U> {
+    /// Zero selects an insertion point. A negative offset selects text before the position.
+    pub const fn new(
+        position: AbsolutePosition<U>,
+        selection_offset: TextOffset<U>,
+        replacement: &'a str,
+    ) -> Self {
         Self {
-            selection,
+            selection: Extent::new(position, selection_offset),
             replacement,
         }
     }
 }
 
-impl<'a, U: TextUnit> TextEdit<'a, BoundsSpan<AbsolutePosition<U>>> {
-    /// Form a selection from a position and signed displacement. Zero selects
-    /// an insertion point. Negative distances select text before the position.
-    pub fn from_offset(
-        at: AbsolutePosition<U>,
-        offset: TextOffset<U>,
-        replacement: &'a str,
-    ) -> Result<Self, ReplaceTextError> {
-        let end = at
-            .raw
-            .checked_add_signed(offset.raw)
-            .ok_or(ReplaceTextError::OutOfBounds)?;
-        Ok(Self::new(
-            BoundsSpan::new(at, AbsolutePosition::new(end)),
-            replacement,
-        ))
-    }
-}
-
-/// Apply the same replacement to a batch of snapshot spans.
+/// Apply the same offset and replacement at each position in the original document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TextEditBatch<'a, B: TextSpanBatch> {
-    /// Selections in the original document.
-    pub selections: &'a B,
+pub struct TextEditBatch<'a, B: TextPositionBatch<Member = AbsolutePosition<U>>, U: TextUnit> {
+    /// Base positions in the original document.
+    pub positions: &'a B,
+    /// Signed displacement shared by all selections.
+    pub selection_offset: TextOffset<U>,
     /// UTF-8 text to replace each selection.
     pub replacement: &'a str,
 }
 
-impl<'a, B: TextSpanBatch> TextEditBatch<'a, B> {
-    pub const fn new(selections: &'a B, replacement: &'a str) -> Self {
+impl<'a, B: TextPositionBatch<Member = AbsolutePosition<U>>, U: TextUnit> TextEditBatch<'a, B, U> {
+    pub const fn new(
+        positions: &'a B,
+        selection_offset: TextOffset<U>,
+        replacement: &'a str,
+    ) -> Self {
         Self {
-            selections,
+            positions,
+            selection_offset,
             replacement,
         }
     }
 }
 
+fn checked_bounds<U: TextUnit>(
+    position: AbsolutePosition<U>,
+    selection_offset: TextOffset<U>,
+) -> Result<BoundsSpan<AbsolutePosition<U>>, ReplaceTextError> {
+    let end = position
+        .checked_shift(selection_offset)
+        .ok_or(ReplaceTextError::OutOfBounds)?;
+    Ok(BoundsSpan::new(position, end))
+}
+
 /// Checked text editing in absolute document coordinates.
 pub trait EditText<U: TextUnit> {
-    /// Apply an edit to normalized half-open bounds. Both endpoints must
-    /// identify Unicode scalar boundaries. Empty bounds insert, and an empty
-    /// replacement deletes the selection.
-    ///
-    /// Invalid coordinates, split points, and sizes are rejected before editing.
-    /// A storage limit found during mutation can leave part of the edit applied.
-    fn apply_edit(
-        &mut self,
-        edit: TextEdit<'_, BoundsSpan<AbsolutePosition<U>>>,
-    ) -> Result<(), ReplaceTextError>;
+    /// Replace the selection between the base and its displaced position.
+    /// A zero offset inserts. An empty replacement deletes the selection.
+    fn try_apply_edit(&mut self, edit: TextEdit<'_, U>) -> Result<(), ReplaceTextError> {
+        let bounds = checked_bounds(edit.selection.base, edit.selection.offset)?;
+        self.try_replace(bounds, edit.replacement)
+    }
 
-    /// Apply the replacement at each span using the original document's
-    /// coordinates. Touching spans and repeated insertions are allowed.
-    /// Nonempty spans cannot overlap or contain an insertion strictly inside
-    /// them. Input validation runs before mutation.
-    ///
-    /// A storage limit found during mutation can leave part of the batch applied.
-    fn apply_batch(
+    /// Apply a shared offset and replacement to each position in the snapshot.
+    /// Uses the same overlap and boundary rules as [Self::batch_replace].
+    fn try_apply_batch(
         &mut self,
-        edit: TextEditBatch<'_, impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>>,
-    ) -> Result<(), BatchTextEditError>;
+        edit: TextEditBatch<'_, impl TextPositionBatch<Member = AbsolutePosition<U>>, U>,
+    ) -> Result<(), BatchTextEditError> {
+        let count = edit.positions.len();
+        let mut spans = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let span = checked_bounds(edit.positions.get(i), edit.selection_offset)
+                .map_err(BatchTextEditError::Edit)?;
+            spans.push(span);
+        }
+        self.try_batch_replace(&SpanSliceBatch::new(&spans), edit.replacement)
+    }
 
-    /// Replace normalized half-open bounds with UTF-8 text.
-    fn replace(
+    /// Replace normalized half-open bounds with UTF-8 text. Both endpoints must
+    /// identify Unicode scalar boundaries. Invalid coordinates, split points,
+    /// and sizes are rejected before editing. A storage limit found during
+    /// mutation can leave part of the edit applied.
+    fn try_replace(
         &mut self,
         span: BoundsSpan<AbsolutePosition<U>>,
         text: &str,
-    ) -> Result<(), ReplaceTextError> {
-        self.apply_edit(TextEdit::new(span, text))
-    }
+    ) -> Result<(), ReplaceTextError>;
 
-    /// Apply the same replacement to a snapshot batch of spans.
-    fn batch_replace(
+    /// Apply the same replacement to each span in the original document.
+    /// Touching spans and repeated insertions are allowed. Nonempty spans
+    /// cannot overlap or contain an insertion strictly inside them.
+    /// Input validation runs before mutation. A storage limit found during
+    /// mutation can leave part of the batch applied.
+    fn try_batch_replace(
         &mut self,
         spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
         text: &str,
-    ) -> Result<(), BatchTextEditError> {
-        self.apply_batch(TextEditBatch::new(spans, text))
-    }
+    ) -> Result<(), BatchTextEditError>;
 
     /// Insert text at a scalar boundary.
-    fn insert(&mut self, at: AbsolutePosition<U>, text: &str) -> Result<(), InsertTextError> {
-        self.apply_edit(TextEdit::new(BoundsSpan::new(at, at), text))
+    fn try_insert(&mut self, at: AbsolutePosition<U>, text: &str) -> Result<(), InsertTextError> {
+        self.try_replace(BoundsSpan::at(at), text)
             .map_err(Into::into)
     }
 
     /// Delete normalized half-open bounds.
-    fn delete(&mut self, span: BoundsSpan<AbsolutePosition<U>>) -> Result<(), DeleteTextError> {
-        self.apply_edit(TextEdit::new(span, ""))
+    fn try_delete(&mut self, span: BoundsSpan<AbsolutePosition<U>>) -> Result<(), DeleteTextError> {
+        self.try_replace(span, "")
             .map_err(DeleteTextError::from_replace)
+    }
+
+    /// Apply an offset edit, panicking if it fails.
+    fn apply_edit(&mut self, edit: TextEdit<'_, U>) {
+        self.try_apply_edit(edit).expect("text edit failed");
+    }
+
+    /// Apply an offset batch, panicking if it fails.
+    fn apply_batch(
+        &mut self,
+        edit: TextEditBatch<'_, impl TextPositionBatch<Member = AbsolutePosition<U>>, U>,
+    ) {
+        self.try_apply_batch(edit).expect("text edit batch failed");
+    }
+
+    /// Replace explicit bounds, panicking if the replacement fails.
+    fn replace(&mut self, span: BoundsSpan<AbsolutePosition<U>>, text: &str) {
+        self.try_replace(span, text)
+            .expect("text replacement failed");
+    }
+
+    /// Replace a batch of explicit bounds, panicking if any edit fails.
+    fn batch_replace(
+        &mut self,
+        spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
+        text: &str,
+    ) {
+        self.try_batch_replace(spans, text)
+            .expect("text replacement batch failed");
+    }
+
+    /// Insert at a scalar boundary, panicking if the insertion fails.
+    fn insert(&mut self, at: AbsolutePosition<U>, text: &str) {
+        self.try_insert(at, text).expect("text insertion failed");
+    }
+
+    /// Delete explicit bounds, panicking if the deletion fails.
+    fn delete(&mut self, span: BoundsSpan<AbsolutePosition<U>>) {
+        self.try_delete(span).expect("text deletion failed");
     }
 }
 
 /// A checked text insertion failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum InsertTextError {
     /// A coordinate is outside the document.
     OutOfBounds,
@@ -151,7 +199,6 @@ impl std::error::Error for InsertTextError {}
 
 /// A checked text deletion failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum DeleteTextError {
     /// A coordinate is outside the document.
     OutOfBounds,
@@ -187,7 +234,6 @@ impl std::error::Error for DeleteTextError {}
 
 /// A checked text replacement failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum ReplaceTextError {
     /// A coordinate is outside the document.
     OutOfBounds,
@@ -214,7 +260,6 @@ impl std::error::Error for ReplaceTextError {}
 
 /// A checked snapshot batch failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum BatchTextEditError {
     /// A replacement failed validation or hit a storage limit.
     Edit(ReplaceTextError),

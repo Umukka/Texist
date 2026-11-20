@@ -9,7 +9,7 @@
 //!
 //! Callers can explicitly rebalance the whole tree.
 
-use crate::model::{anchor::AnchorAffinity, unit::TextUnit};
+use crate::model::unit::TextUnit;
 pub use crate::sumtree::{DeltaSummary, Summary as TextSummary};
 use crate::sumtree::{Segment, Summary};
 use std::{
@@ -18,7 +18,7 @@ use std::{
     marker::PhantomData,
     mem::ManuallyDrop,
     num::NonZeroU32,
-    ops::{AddAssign, Range, RangeInclusive},
+    ops::{AddAssign, Range},
     ptr,
 };
 use unyk::{
@@ -110,7 +110,6 @@ impl<T> ReleaseLiveSlot for SlabPool<T> {
 
 /// A rejected boundary or text operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum EditError {
     /// A supplied coordinate falls outside the document.
     OutOfBounds,
@@ -326,13 +325,23 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     where
         S::Summary: SizeIn<U>,
     {
-        assert!(position < self.size_in::<U>(), "position has no text unit");
+        self.try_segment_at_position::<U>(position)
+            .expect("position has no text unit")
+    }
+
+    pub(crate) fn try_segment_at_position<U: TextUnit>(&self, position: u32) -> Option<(&S, u32)>
+    where
+        S::Summary: SizeIn<U>,
+    {
+        if position >= self.size_in::<U>() {
+            return None;
+        }
         let mut index = NodeIndex::ROOT;
         let mut local = position;
         loop {
             let node = unsafe { self.get_node_unchecked(index) };
             if node.is_leaf() {
-                return (unsafe { node.leaf_unchecked() }, local);
+                return Some((unsafe { node.leaf_unchecked() }, local));
             }
             let left = index.left();
             let size = self.subtree_size::<U>(left);
@@ -360,26 +369,49 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         let (start, end) = (start.min(end), start.max(end));
         assert!(end <= self.size_in::<U>(), "span is out of bounds");
         if start != end {
-            self.visit_segments_under::<U>(NodeIndex::ROOT, 0, start, end, &mut visit);
+            self.visit_segments_under::<U, false>(NodeIndex::ROOT, 0, start, end, &mut visit)
+                .expect("invalid text span");
         }
     }
 
+    /// Visit checked byte ranges without performing a separate validation traversal.
+    pub(crate) fn try_visit_segments_in_span<U: TextUnit>(
+        &self,
+        start: u32,
+        end: u32,
+        mut visit: impl FnMut(&S, Range<u32>),
+    ) -> Result<(), EditError>
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        debug_assert!(start <= end);
+        if end > self.size_in::<U>() {
+            return Err(EditError::OutOfBounds);
+        }
+        if start != end {
+            self.visit_segments_under::<U, true>(NodeIndex::ROOT, 0, start, end, &mut visit)?;
+        }
+        Ok(())
+    }
+
     /// Visit intersecting leaves below an occupied node and convert only partial-leaf endpoints to bytes.
-    fn visit_segments_under<U: TextUnit>(
+    fn visit_segments_under<U: TextUnit, const CHECKED: bool>(
         &self,
         index: NodeIndex,
         offset: u32,
         start: u32,
         end: u32,
         visit: &mut impl FnMut(&S, Range<u32>),
-    ) where
+    ) -> Result<(), EditError>
+    where
         S: BytePosition<U>,
         S::Summary: SizeIn<U>,
     {
         let node = unsafe { self.get_node_unchecked(index) };
         let size = node.local_summary.size_in();
         if size == 0 || end <= offset || offset + size <= start {
-            return;
+            return Ok(());
         }
         if node.is_leaf() {
             let segment = unsafe { node.leaf_unchecked() };
@@ -387,11 +419,19 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             let end = end.min(offset + size) - offset;
             let byte_start = if start == 0 {
                 0
+            } else if CHECKED {
+                segment
+                    .try_byte_position(start)
+                    .ok_or(EditError::InvalidSplit)?
             } else {
                 segment.byte_position(start)
             };
             let byte_end = if end == size {
                 node.local_summary.size()
+            } else if CHECKED {
+                segment
+                    .try_byte_position(end)
+                    .ok_or(EditError::InvalidSplit)?
             } else {
                 segment.byte_position(end)
             };
@@ -399,12 +439,13 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         } else {
             let cut = offset + self.subtree_size::<U>(index.left());
             if start < cut {
-                self.visit_segments_under::<U>(index.left(), offset, start, end, visit);
+                self.visit_segments_under::<U, CHECKED>(index.left(), offset, start, end, visit)?;
             }
             if cut < end {
-                self.visit_segments_under::<U>(index.right(), cut, start, end, visit);
+                self.visit_segments_under::<U, CHECKED>(index.right(), cut, start, end, visit)?;
             }
         }
+        Ok(())
     }
 
     // Batch edits defer structural repair until the text range and all released
@@ -421,7 +462,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// The caller has destroyed interior handles and coalesced surviving edge
     /// handles onto `seam`; no other live cut may lie inside the deleted range.
     /// `released` may omit cuts the caller knows are strictly inside the range.
-    pub(crate) fn delete_range<U: TextUnit>(
+    pub(crate) fn delete_range<U: TextUnit, const VALIDATED_BYTES: bool>(
         &mut self,
         start: u32,
         end: u32,
@@ -459,7 +500,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             }
         }
         {
-            if !self.reduce_deleted_range::<U>(
+            if !self.reduce_deleted_range::<U, VALIDATED_BYTES>(
                 NodeIndex::ROOT,
                 0,
                 start..end,
@@ -478,7 +519,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     ///
     /// Return whether a subtree survives. Preserve the seam cut and released-cut
     /// repair paths; trim partial leaves, discard covered subtrees, and repair parents.
-    fn reduce_deleted_range<U: TextUnit>(
+    fn reduce_deleted_range<U: TextUnit, const VALIDATED_BYTES: bool>(
         &mut self,
         node: NodeIndex,
         first: u32,
@@ -505,9 +546,15 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         if entry.is_leaf() {
             let local_start = start.saturating_sub(first).min(last - first);
             let local_end = end.saturating_sub(first).min(last - first);
-            let segment = unsafe { entry.leaf_unchecked() };
-            let byte_start = segment.byte_position(local_start);
-            let byte_end = segment.byte_position(local_end);
+            let (byte_start, byte_end) = if VALIDATED_BYTES {
+                (local_start, local_end)
+            } else {
+                let segment = unsafe { entry.leaf_unchecked() };
+                (
+                    segment.byte_position(local_start),
+                    segment.byte_position(local_end),
+                )
+            };
             let entry = unsafe { self.take_node_unchecked(node) };
             let segment = entry
                 .into_leaf_segment()
@@ -519,9 +566,22 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         }
         let boundary = unsafe { entry.get_boundary_unchecked() };
         let cut = first + self.subtree_size::<U>(node.left());
-        let left =
-            self.reduce_deleted_range::<U>(node.left(), first, range.clone(), seam, dirty, empty);
-        let right = self.reduce_deleted_range::<U>(node.right(), cut, range, seam, dirty, empty);
+        let left = self.reduce_deleted_range::<U, VALIDATED_BYTES>(
+            node.left(),
+            first,
+            range.clone(),
+            seam,
+            dirty,
+            empty,
+        );
+        let right = self.reduce_deleted_range::<U, VALIDATED_BYTES>(
+            node.right(),
+            cut,
+            range,
+            seam,
+            dirty,
+            empty,
+        );
         // SAFETY: This node's cut survives both child reductions.
         let state = unsafe { self.boundaries.live_slot(boundary.as_usize()) }.ref_count;
         if state != 0 && state != STORAGE_CUT {
@@ -903,7 +963,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 
     /// Plan the rightmost run of sorted edits that can leave cuts in place.
     /// Store the plan in execution order, from right to left.
-    pub(crate) fn plan_leaf_edits<U: TextUnit>(
+    pub(crate) fn plan_leaf_edits<U: TextUnit, const VALIDATED_BYTES: bool>(
         &self,
         ranges: &[(u32, u32)],
         edits: &mut Vec<LeafEdit>,
@@ -913,11 +973,17 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         S::Summary: SizeIn<U>,
     {
         edits.clear();
-        self.collect_leaf_edits::<U>(NodeIndex::ROOT, 0, ranges, edits, keep_start);
+        self.collect_leaf_edits::<U, VALIDATED_BYTES>(
+            NodeIndex::ROOT,
+            0,
+            ranges,
+            edits,
+            keep_start,
+        );
     }
 
     /// Check canonical size in snapshot order, then apply the planned edits.
-    pub(crate) fn replace_leaf_edits(
+    pub(crate) fn replace_leaf_edits<const SIZE_CHECKED: bool>(
         &mut self,
         edits: &[LeafEdit],
         mut replacement: Option<S>,
@@ -926,11 +992,13 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     where
         S: Clone,
     {
-        let mut size = self.byte_len();
-        for edit in edits {
-            size = (size - (edit.bytes.end - edit.bytes.start))
-                .checked_add(replacement_bytes)
-                .ok_or(EditError::SizeOverflow)?;
+        if !SIZE_CHECKED {
+            let mut size = self.byte_len();
+            for edit in edits {
+                size = (size - (edit.bytes.end - edit.bytes.start))
+                    .checked_add(replacement_bytes)
+                    .ok_or(EditError::SizeOverflow)?;
+            }
         }
         if let [edit] = edits {
             self.replace_leaf_bytes(edit.clone(), replacement);
@@ -969,7 +1037,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     }
 
     /// Share descent, collecting edits right to left until a cut needs repair.
-    fn collect_leaf_edits<U: TextUnit>(
+    fn collect_leaf_edits<U: TextUnit, const VALIDATED_BYTES: bool>(
         &self,
         node: NodeIndex,
         prefix: u32,
@@ -987,13 +1055,17 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         let entry = unsafe { self.get_node_unchecked(node) };
         if entry.is_leaf() {
             let segment = unsafe { entry.leaf_unchecked() };
-            edits.extend(ranges.iter().rev().map(|&(start, end)| {
-                let first = segment.byte_position(start - prefix);
-                let last = if start == end {
-                    first
+            let byte = |position| {
+                let local = position - prefix;
+                if VALIDATED_BYTES {
+                    local
                 } else {
-                    segment.byte_position(end - prefix)
-                };
+                    segment.byte_position(local)
+                }
+            };
+            edits.extend(ranges.iter().rev().map(|&(start, end)| {
+                let first = byte(start);
+                let last = if start == end { first } else { byte(end) };
                 LeafEdit {
                     leaf: node,
                     bytes: first..last,
@@ -1017,13 +1089,18 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         } else {
             0
         };
-        if !self.collect_leaf_edits::<U>(node.right(), cut, &right[skip..], edits, keep_start)
-            || blocked_start
+        if !self.collect_leaf_edits::<U, VALIDATED_BYTES>(
+            node.right(),
+            cut,
+            &right[skip..],
+            edits,
+            keep_start,
+        ) || blocked_start
             || left.last().is_some_and(|&(_, end)| end >= cut)
         {
             return false;
         }
-        self.collect_leaf_edits::<U>(node.left(), prefix, left, edits, keep_start)
+        self.collect_leaf_edits::<U, VALIDATED_BYTES>(node.left(), prefix, left, edits, keep_start)
     }
 
     /// Apply edited leaves in document order and refresh their shared ancestors.
@@ -1140,7 +1217,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 
     /// Validate both split positions and locate the leaf or endpoint cuts in one descent.
     /// The caller supplies ordered endpoints within the document.
-    pub(crate) fn locate_deletion<U: TextUnit>(
+    pub(crate) fn locate_deletion<U: TextUnit, const VALIDATED_BYTES: bool>(
         &self,
         mut start: u32,
         mut end: u32,
@@ -1153,11 +1230,16 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         loop {
             let entry = unsafe { self.get_node_unchecked(node) };
             if entry.is_leaf() {
-                let leaf = unsafe { entry.leaf_unchecked() };
-                let first = leaf
-                    .try_byte_position(start)
-                    .ok_or(EditError::InvalidSplit)?;
-                let last = leaf.try_byte_position(end).ok_or(EditError::InvalidSplit)?;
+                let (first, last) = if VALIDATED_BYTES {
+                    (start, end)
+                } else {
+                    let leaf = unsafe { entry.leaf_unchecked() };
+                    (
+                        leaf.try_byte_position(start)
+                            .ok_or(EditError::InvalidSplit)?,
+                        leaf.try_byte_position(end).ok_or(EditError::InvalidSplit)?,
+                    )
+                };
                 return Ok(DeletionSite::Leaf(LeafEdit {
                     leaf: node,
                     bytes: first..last,
@@ -1175,12 +1257,12 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 let start_cut = if start == cut {
                     self.visible_cut_at_node::<U>(node)
                 } else {
-                    self.checked_endpoint_cut::<U>(left, start)?
+                    self.checked_endpoint_cut::<U, VALIDATED_BYTES>(left, start)?
                 };
                 let end_cut = if end == cut {
                     self.visible_cut_at_node::<U>(node)
                 } else {
-                    self.checked_endpoint_cut::<U>(node.right(), end - cut)?
+                    self.checked_endpoint_cut::<U, VALIDATED_BYTES>(node.right(), end - cut)?
                 };
                 return Ok(DeletionSite::Cuts(start_cut, end_cut));
             }
@@ -1188,7 +1270,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     }
 
     /// Validate one subtree-local endpoint after the two search paths diverge.
-    fn checked_endpoint_cut<U: TextUnit>(
+    fn checked_endpoint_cut<U: TextUnit, const VALIDATED_BYTES: bool>(
         &self,
         root: NodeIndex,
         position: u32,
@@ -1199,7 +1281,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     {
         let (node, local) = self.query_relative::<U>(position, root);
         let entry = unsafe { self.get_node_unchecked(node) };
-        if entry.is_leaf() {
+        if !VALIDATED_BYTES && entry.is_leaf() {
             let leaf = unsafe { entry.leaf_unchecked() };
             leaf.try_byte_position(local)
                 .ok_or(EditError::InvalidSplit)?;
@@ -1599,7 +1681,23 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         S: LineLookup<U>,
         S::Summary: SizeIn<U> + LineSummary,
     {
-        assert!(row <= self.line_breaks(), "row is out of bounds");
+        self.try_resolve_line_start::<U>(row)
+            .expect("row is out of bounds")
+    }
+
+    pub(crate) fn try_resolve_line_start<U: TextUnit>(&self, row: u32) -> Option<u32>
+    where
+        S: LineLookup<U>,
+        S::Summary: SizeIn<U> + LineSummary,
+    {
+        (row <= self.line_breaks()).then(|| self.line_start_in_bounds::<U>(row))
+    }
+
+    fn line_start_in_bounds<U: TextUnit>(&self, row: u32) -> u32
+    where
+        S: LineLookup<U>,
+        S::Summary: SizeIn<U> + LineSummary,
+    {
         if row == 0 {
             return 0;
         }
@@ -1613,13 +1711,24 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         S: LineLookup<U>,
         S::Summary: SizeIn<U> + LineSummary,
     {
+        self.try_resolve_line_end::<U>(row)
+            .expect("row is out of bounds")
+    }
+
+    pub(crate) fn try_resolve_line_end<U: TextUnit>(&self, row: u32) -> Option<u32>
+    where
+        S: LineLookup<U>,
+        S::Summary: SizeIn<U> + LineSummary,
+    {
         let breaks = self.line_breaks();
-        assert!(row <= breaks, "row is out of bounds");
+        if row > breaks {
+            return None;
+        }
         if row == breaks {
-            return self.size_in::<U>();
+            return Some(self.size_in::<U>());
         }
         let (leaf, local_break, prefix) = self.line_break_leaf::<U>(row);
-        prefix + unsafe { leaf.leaf_unchecked() }.line_end(local_break)
+        Some(prefix + unsafe { leaf.leaf_unchecked() }.line_end(local_break))
     }
 
     /// Resolve both endpoints of a row, sharing the lookup when both breaks are in one leaf.
@@ -1628,24 +1737,35 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         S: LineLookup<U>,
         S::Summary: SizeIn<U> + LineSummary,
     {
+        self.try_resolve_line_bounds::<U>(row)
+            .expect("row is out of bounds")
+    }
+
+    pub(crate) fn try_resolve_line_bounds<U: TextUnit>(&self, row: u32) -> Option<(u32, u32)>
+    where
+        S: LineLookup<U>,
+        S::Summary: SizeIn<U> + LineSummary,
+    {
         let breaks = self.line_breaks();
-        assert!(row <= breaks, "row is out of bounds");
+        if row > breaks {
+            return None;
+        }
         if row == breaks {
-            return (self.resolve_line_start::<U>(row), self.size_in::<U>());
+            return Some((self.line_start_in_bounds::<U>(row), self.size_in::<U>()));
         }
 
         let (leaf, local_break, prefix) = self.line_break_leaf::<U>(row);
         let segment = unsafe { leaf.leaf_unchecked() };
         if local_break != 0 {
             let (start, end) = segment.line_bounds(local_break);
-            return (prefix + start, prefix + end);
+            return Some((prefix + start, prefix + end));
         }
 
         // The previous break, if present, is in a different leaf.
-        (
-            self.resolve_line_start::<U>(row),
+        Some((
+            self.line_start_in_bounds::<U>(row),
             prefix + segment.line_end(local_break),
-        )
+        ))
     }
 
     /// Visit starts of consecutive rows in document order, sharing tree descent.
@@ -2159,6 +2279,17 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         if pos > self.size_in::<U>() {
             return Err(EditError::OutOfBounds);
         }
+        self.try_create_boundary_in_bounds::<U>(pos)
+    }
+
+    fn try_create_boundary_in_bounds<U: TextUnit>(
+        &mut self,
+        pos: u32,
+    ) -> Result<BoundaryHandle, EditError>
+    where
+        S::Summary: SizeIn<U>,
+        S: BytePosition<U>,
+    {
         let (node, local) = self.query_relative::<U>(pos, NodeIndex::ROOT);
         self.try_create_boundary_at_location::<U>(node, local)
     }
@@ -2196,6 +2327,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     }
 
     /// Check a canonical split position without editing the tree.
+    #[cfg(test)]
     pub(crate) fn checked_byte_position<U: TextUnit>(&self, pos: u32) -> Result<u32, EditError>
     where
         S: BytePosition<U>,
@@ -2204,6 +2336,15 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         if pos > self.size_in::<U>() {
             return Err(EditError::OutOfBounds);
         }
+        self.byte_position_in_bounds::<U>(pos)
+    }
+
+    /// Convert to bytes after the caller has checked the document bounds.
+    pub(crate) fn byte_position_in_bounds<U: TextUnit>(&self, pos: u32) -> Result<u32, EditError>
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
         let mut bytes = 0;
         let (_, local, entry) =
             self.query_relative_with::<U>(pos, NodeIndex::ROOT, |left| bytes += left.size());
@@ -2233,8 +2374,25 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         if let Some(&last) = positions.last() {
             assert!(last <= self.size_in::<U>(), "position is out of bounds");
         }
+        self.create_boundary_at_known_sorted_positions::<U>(positions, out);
+    }
+
+    pub(crate) fn create_boundary_at_known_sorted_positions<U: TextUnit>(
+        &mut self,
+        positions: &[u32],
+        out: OutputBuffer<'_, BoundaryHandle>,
+    ) where
+        S::Summary: SizeIn<U>,
+        S: BytePosition<U>,
+    {
         let (out, _) = out.split_at_mut(positions.len());
-        self.create_boundaries_under_at_sorted_positions::<U>(NodeIndex::ROOT, 0, positions, out);
+        self.create_boundaries_under_at_sorted_positions::<U>(
+            NodeIndex::ROOT,
+            0,
+            positions,
+            out,
+            None,
+        );
     }
 
     /// Validate an entire sorted batch before writing handles or changing the tree.
@@ -2253,14 +2411,37 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         if !positions.is_sorted() {
             return Err(EditError::UnsortedPositions);
         }
+        self.try_create_boundary_at_known_sorted_positions::<U>(positions, out)
+    }
+
+    /// The caller checks output capacity and guarantees sorted input.
+    pub(crate) fn try_create_boundary_at_known_sorted_positions<U: TextUnit>(
+        &mut self,
+        positions: &[u32],
+        out: OutputBuffer<'_, BoundaryHandle>,
+    ) -> Result<(), EditError>
+    where
+        S::Summary: SizeIn<U>,
+        S: BytePosition<U>,
+    {
         if positions
             .last()
             .is_some_and(|&pos| pos > self.size_in::<U>())
         {
             return Err(EditError::OutOfBounds);
         }
-        self.check_boundary_batch::<U>(NodeIndex::ROOT, 0, positions)?;
-        self.create_boundary_at_sorted_positions::<U>(positions, out);
+        let mut splits = Vec::new();
+        self.check_boundary_batch::<U>(NodeIndex::ROOT, 0, positions, &mut splits)?;
+        let mut splits = splits.as_slice();
+        let (out, _) = out.split_at_mut(positions.len());
+        self.create_boundaries_under_at_sorted_positions::<U>(
+            NodeIndex::ROOT,
+            0,
+            positions,
+            out,
+            Some(&mut splits),
+        );
+        debug_assert!(splits.is_empty());
         Ok(())
     }
 
@@ -2269,6 +2450,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         root: NodeIndex,
         prefix: u32,
         positions: &[u32],
+        splits: &mut Vec<u32>,
     ) -> Result<(), EditError>
     where
         S::Summary: SizeIn<U>,
@@ -2288,8 +2470,8 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                     return Err(EditError::ReferenceOverflow);
                 }
             }
-            self.check_boundary_batch::<U>(root.left(), prefix, &positions[..first])?;
-            self.check_boundary_batch::<U>(root.right(), cut, &positions[last..])
+            self.check_boundary_batch::<U>(root.left(), prefix, &positions[..first], splits)?;
+            self.check_boundary_batch::<U>(root.right(), cut, &positions[last..], splits)
         } else {
             let text = unsafe { node.leaf_unchecked() };
             let mut cuts = 0;
@@ -2298,10 +2480,13 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 cuts += 1;
             }
             root.complete_highest_slot(cuts)?;
-            if !text.split_positions_are_valid(positions.iter().map(|&position| position - prefix))
-            {
-                return Err(EditError::InvalidSplit);
-            }
+            text.append_sorted_byte_positions(
+                positions
+                    .chunk_by(|a, b| a == b)
+                    .map(|group| group[0] - prefix),
+                splits,
+            )
+            .ok_or(EditError::InvalidSplit)?;
             Ok(())
         }
     }
@@ -2364,7 +2549,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             return Err(EditError::OutOfBounds);
         }
         if position == 0 || position == size {
-            return self.try_create_boundary_at_absolute_position::<U>(position);
+            return self.try_create_boundary_in_bounds::<U>(position);
         }
         let (node, local) = self.query_offset::<U>(origin, offset);
         self.try_create_boundary_at_location::<U>(node, local)
@@ -2420,6 +2605,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         prefix: u32,
         positions: &[u32],
         out: OutputBuffer<'_, BoundaryHandle>,
+        mut splits: Option<&mut &[u32]>,
     ) where
         S::Summary: SizeIn<U>,
         S: BytePosition<U>,
@@ -2430,7 +2616,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 
         let node = unsafe { self.get_node_unchecked(root) };
         let Some(boundary) = node.get_boundary() else {
-            self.build_leaf_subdivision::<U>(root, prefix, positions, out);
+            self.build_leaf_subdivision::<U>(root, prefix, positions, out, splits);
             return;
         };
         let position = prefix + self.subtree_size::<U>(root.left());
@@ -2440,6 +2626,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 prefix,
                 positions,
                 out,
+                splits,
             );
         } else if positions[0] > position {
             self.create_boundaries_under_at_sorted_positions::<U>(
@@ -2447,6 +2634,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 position,
                 positions,
                 out,
+                splits,
             );
         } else {
             let first = positions.partition_point(|&pos| pos < position);
@@ -2472,12 +2660,14 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 prefix,
                 &positions[..first],
                 left,
+                splits.as_deref_mut(),
             );
             self.create_boundaries_under_at_sorted_positions::<U>(
                 root.right(),
                 position,
                 &positions[last..],
                 right,
+                splits,
             );
         }
         self.refresh_height(root);
@@ -2489,6 +2679,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         prefix: u32,
         positions: &[u32],
         mut out: OutputBuffer<'_, BoundaryHandle>,
+        splits: Option<&mut &[u32]>,
     ) where
         S: BytePosition<U>,
     {
@@ -2496,7 +2687,13 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         if positions[0] == positions[positions.len() - 1] {
             let count =
                 checked_boundary_count(positions.len()).expect("boundary reference count overflow");
-            let handle = self.make_boundary::<U>(root, positions[0] - prefix);
+            let handle = if let Some(splits) = splits {
+                let (byte, rest) = splits.split_first().expect("planned split");
+                *splits = rest;
+                self.make_boundary_at_byte(root, *byte)
+            } else {
+                self.make_boundary::<U>(root, positions[0] - prefix)
+            };
             // This operation just acquired the handle and hasn't released it.
             unsafe { self.boundaries.get_unchecked_mut(handle.as_usize()) }.ref_count = count;
             for slot in 0..positions.len() {
@@ -2515,17 +2712,28 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         let highest = root
             .complete_highest_slot(counts.len())
             .unwrap_or_else(|error| panic!("{error}"));
-        let segment = unsafe { self.get_node_unchecked(root).leaf_unchecked() };
-        let mut bytes = Vec::with_capacity(counts.len());
-        segment
-            .append_sorted_byte_positions(groups.map(|group| group[0] - prefix), &mut bytes)
-            .expect("invalid text split position");
+        let mut computed_bytes = Vec::new();
+        let bytes = if let Some(splits) = splits {
+            let (bytes, rest) = splits.split_at(counts.len());
+            *splits = rest;
+            bytes
+        } else {
+            let segment = unsafe { self.get_node_unchecked(root).leaf_unchecked() };
+            computed_bytes.reserve_exact(counts.len());
+            segment
+                .append_sorted_byte_positions(
+                    groups.map(|group| group[0] - prefix),
+                    &mut computed_bytes,
+                )
+                .expect("invalid text split position");
+            &computed_bytes
+        };
 
         while self.nodes.len() < highest {
             self.nodes.grow_with(|_| None);
         }
         let segment = unsafe { self.take_node_unchecked(root) }.into_leaf_segment();
-        let pieces = segment.split_at_sorted_bytes(&bytes);
+        let pieces = segment.split_at_sorted_bytes(bytes);
         assert_eq!(
             pieces.len(),
             counts.len() + 1,
@@ -2740,6 +2948,13 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 
     /// Create a document-edge cut without requiring a unit-specific capability.
     pub(crate) fn create_endpoint_boundary<B: Branch>(&mut self) -> BoundaryHandle {
+        self.try_create_endpoint_boundary::<B>()
+            .expect("cannot create endpoint boundary")
+    }
+
+    pub(crate) fn try_create_endpoint_boundary<B: Branch>(
+        &mut self,
+    ) -> Result<BoundaryHandle, EditError> {
         let mut position = if B::SIBLING_OFFSET == 0 {
             0
         } else {
@@ -2751,9 +2966,12 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         loop {
             let node = unsafe { self.get_node_unchecked(index) };
             if node.is_leaf() {
+                if index.get() > u32::MAX / 2 {
+                    return Err(EditError::NodeIndexOverflow);
+                }
                 let boundary = self.make_boundary_at_byte(index, position);
                 self.refresh_ancestor_heights(index);
-                return boundary;
+                return Ok(boundary);
             }
             let cut = unsafe { self.get_node_unchecked(index.left()) }
                 .local_summary
@@ -2761,9 +2979,8 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             match position.cmp(&cut) {
                 cmp::Ordering::Equal => {
                     let boundary = unsafe { node.get_boundary_unchecked() };
-                    self.acquire_cut_refs(boundary, 1)
-                        .expect("boundary reference count overflow");
-                    return boundary;
+                    self.acquire_cut_refs(boundary, 1)?;
+                    return Ok(boundary);
                 }
                 cmp::Ordering::Less => index = index.left(),
                 cmp::Ordering::Greater => {
@@ -3063,12 +3280,6 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         unsafe {
             node.unwrap_unchecked()
         }
-    }
-
-    /// Check whether an index falls within allocated storage and contains a node.
-    #[inline]
-    fn is_occupied(&self, idx: NodeIndex) -> bool {
-        unsafe { self.nodes.live_slot(idx.as_usize()) }.is_some()
     }
 }
 
@@ -3411,12 +3622,6 @@ impl NodeIndex {
         self.get() as usize
     }
 
-    /// Test whether this index is the distinguished root index 1.
-    #[inline]
-    fn is_root(self) -> bool {
-        self == Self::ROOT
-    }
-
     /// Return the parent index, or None for the root.
     #[inline]
     pub(crate) fn parent(self) -> Option<Self> {
@@ -3456,12 +3661,6 @@ impl NodeIndex {
         self.get() % 2 == 0
     }
 
-    /// Test the encoded right-child parity; callers distinguish the root separately.
-    #[inline]
-    const fn is_right(self) -> bool {
-        self.get() % 2 != 0
-    }
-
     /// Compute the child chosen by B; the caller must keep its index representable in u32.
     #[inline]
     pub(crate) const fn branch<B: Branch>(self) -> Self {
@@ -3476,147 +3675,10 @@ impl NodeIndex {
         self.get() % 2 == B::SIBLING_OFFSET
     }
 
-    /// Choose the left child for Before or the right child for After.
-    #[inline]
-    const fn branch_from_affinity(self, affinity: AnchorAffinity) -> Self {
-        match affinity {
-            AnchorAffinity::After => self.right(),
-            AnchorAffinity::Before => self.left(),
-        }
-    }
-
-    /// Compute the other child of the same parent; the caller must not pass the root.
-    #[inline]
-    fn sibling(self) -> Self {
-        debug_assert!(
-            !self.is_root(),
-            "Cant call `sibling` on root. Root has no sibling."
-        );
-        unsafe { Self::new_unchecked(self.get() ^ 1) }
-    }
-
-    /// Return the neighboring same-depth index across the parent boundary, or None at a layer edge.
-    #[inline]
-    const fn cousin(self) -> Option<Self> {
-        let n = self.get();
-        if n == u32::MAX || n.is_power_of_two() || (n + 1).is_power_of_two() {
-            None
-        } else {
-            Some(unsafe { self.cousin_unchecked() })
-        }
-    }
-
-    /// Compute the neighboring same-depth index across the parent boundary.
-    ///
-    /// # Safety
-    /// A same-depth cousin must exist, and the resulting arithmetic must stay nonzero
-    /// and representable in u32.
-    #[inline]
-    const unsafe fn cousin_unchecked(self) -> Self {
-        let n = self.get();
-        let c = if n % 2 == 0 { n - 1 } else { n + 1 };
-        unsafe { Self::new_unchecked(c) }
-    }
-
-    /// Return the first raw index at this index's depth.
-    #[inline]
-    const fn layer_start_raw(self) -> u32 {
-        1 << self.get().ilog2()
-    }
-
-    /// Return the first index at this depth.
-    #[inline]
-    const fn layer_start(self) -> Self {
-        unsafe { Self::new_unchecked(self.layer_start_raw()) }
-    }
-
-    /// Return the inclusive raw-index interval for this depth; its upper bound must be representable.
-    #[inline]
-    const fn layer_range(self) -> RangeInclusive<u32> {
-        let (start, end) = self.layer_bounds_raw();
-        start..=end - 1
-    }
-
-    /// Return the inclusive start and exclusive end of this depth's index layer.
-    ///
-    /// The caller must use a depth whose exclusive upper bound is representable.
-    #[inline]
-    const fn layer_bounds_raw(self) -> (u32, u32) {
-        let start = self.layer_start_raw();
-        let end = start * 2;
-        (start, end)
-    }
-
-    /// Return index wrappers for the layer's inclusive start and exclusive end.
-    #[inline]
-    const fn layer_bounds(self) -> (Self, Self) {
-        let (start, end) = self.layer_bounds_raw();
-        unsafe { (Self::new_unchecked(start), Self::new_unchecked(end)) }
-    }
-
-    /// Return the zero-based depth and horizontal offset within that layer.
-    #[inline]
-    const fn depth_and_offset(self) -> (u8, u32) {
-        let depth = self.depth();
-        let offset = self.get() ^ (1u32 << depth);
-        (depth, offset)
-    }
-
     /// Return the number of encoded edges from the root.
     #[inline]
     const fn depth(self) -> u8 {
         self.get().ilog2() as u8
-    }
-
-    /// Apply a signed horizontal offset with wrapping integer arithmetic.
-    ///
-    /// # Safety
-    /// The result must be nonzero and remain in the intended topology layer; debug
-    /// assertions do not validate all of those requirements.
-    #[inline]
-    unsafe fn unchecked_offset(self, x: i32) -> Self {
-        let n = self.get();
-        let wrap_n = n.wrapping_add_signed(x);
-        debug_assert_ne!(wrap_n, 0);
-        debug_assert_eq!(wrap_n.ilog2(), wrap_n.ilog2());
-        unsafe { Self::new_unchecked(wrap_n) }
-    }
-
-    /// Clamp a signed horizontal displacement to this index layer.
-    ///
-    /// The boolean reports whether the layer clamp left the arithmetically saturated
-    /// raw candidate unchanged.
-    #[inline]
-    fn saturating_offset(self, x: i32) -> (Self, bool) {
-        let n = self.get().saturating_add_signed(x);
-        let range = self.layer_range();
-        let sat_n = n.clamp(*range.start(), *range.end());
-        (unsafe { Self::new_unchecked(sat_n) }, n == sat_n)
-    }
-
-    /// Apply a horizontal offset only when it remains in this layer and does not overflow.
-    #[inline]
-    fn checked_offset(self, x: i32) -> Option<Self> {
-        let Some(n) = self.get().checked_add_signed(x) else {
-            return None;
-        };
-        debug_assert_ne!(n, 0);
-        if self.layer_range().contains(&n) {
-            Some(unsafe { Self::new_unchecked(n) })
-        } else {
-            None
-        }
-    }
-
-    /// Wrap a signed horizontal displacement within this topology layer.
-    #[inline]
-    const fn wrapping_offset(self, x: i32) -> Self {
-        let (start, end) = self.layer_bounds_raw();
-        let start = start as i64;
-        let end = end as i64;
-        let span = end - start;
-        let n = start + (self.get() as i64 + x as i64 - start).rem_euclid(span);
-        unsafe { Self::new_unchecked(n as u32) }
     }
 
     /// Return the left sibling of the closest right-branch ancestor, including
@@ -3872,7 +3934,8 @@ impl Branch for Left {
 mod tests {
     use super::{BoundaryHandle, Bst, Left, NodeIndex, Right, Segment, Summary};
     use crate::{
-        anchor::bst::structural::StructuralSegment1D, model::unit::ByteUnit, rope::RopeSegment1D,
+        anchor::bst::structural::StructuralSegment1D, model::unit::ByteUnit,
+        rope::bst::segment::RopeSegment1D,
     };
     use std::{
         collections::{HashMap, HashSet},
@@ -4247,7 +4310,7 @@ mod tests {
     fn boundary_resolves_in_each_unit_after_an_earlier_edit() {
         use crate::{
             model::unit::{CharUnit, Utf16Unit},
-            rope::RopeSegment2D,
+            rope::bst::segment::RopeSegment2D,
         };
 
         let parts = ["a🙂", "b\n", "猫c", "d\n", "é", "😀f", "g", "h"];

@@ -7,6 +7,7 @@
 
 pub mod anchor;
 mod edit;
+mod error;
 pub mod unit;
 
 pub use edit::{
@@ -14,46 +15,75 @@ pub use edit::{
     TextEditBatch,
 };
 
-use std::{marker::PhantomData, ops::Range, slice};
+pub use error::{
+    AnchorCreationError, BatchAnchorCreationError, BatchStructuralOffsetEditError,
+    DestroyAnchorError, InvalidHandle, PositionError, SortedBatchError, StructuralOffsetEditError,
+};
+
+use std::{cmp::Ordering, marker::PhantomData, ops::Range, slice};
 use unit::TextUnit;
 use unyk::marker::PhantomInvariant;
 
 /// Extract UTF-8 text for a model-resolvable span.
 pub trait ReadTextSpan<S: TextSpan> {
-    /// Read normalized, half-open bounds. A nonempty span must have endpoints
-    /// on Unicode scalar boundaries so the result is valid UTF-8.
-    fn read_span(&self, span: S) -> String;
-    /// Append the selected text to out, preserving its existing contents.
-    fn read_span_into(&self, span: S, out: &mut String) -> ();
+    /// Read normalized bounds, requiring valid UTF-8 split points for nonempty spans.
+    fn try_read_span(&self, span: S) -> Result<String, PositionError> {
+        let mut out = String::new();
+        self.try_read_span_into(span, &mut out)?;
+        Ok(out)
+    }
+
+    /// Append the text for a valid span. Rejected input leaves the output unchanged.
+    fn try_read_span_into(&self, span: S, out: &mut String) -> Result<(), PositionError>;
+
+    fn read_span(&self, span: S) -> String {
+        self.try_read_span(span).expect("text span read failed")
+    }
+
+    fn read_span_into(&self, span: S, out: &mut String) {
+        self.try_read_span_into(span, out)
+            .expect("text span read failed");
+    }
 }
 
 /// Read a unit value at a model-resolvable position in the requested unit.
 pub trait ReadTextPosition<P: TextPosition, U: TextUnit> {
     /// Resolve pos in U and read the unit beginning there. EOF has no unit
     /// to read. UTF-16 reads can select either surrogate of a scalar value.
-    fn read_position(&self, pos: P) -> U;
+    fn try_read_position(&self, pos: P) -> Result<U, PositionError>;
+
+    fn read_position(&self, pos: P) -> U {
+        self.try_read_position(pos)
+            .expect("text position read failed")
+    }
 }
 
 /// Measure document length in the selected coordinate unit.
 pub trait TextLength<U: TextUnit> {
-    fn size_in(&self) -> u32;
+    fn size_in(&self) -> TextSize<U>;
 }
 
 /// Visit the starts of consecutive LF-delimited rows in the selected unit.
 pub trait VisitRowStarts<U: TextUnit> {
     /// Visit a valid half-open range of zero-based rows in document order.
     /// Row zero starts at zero. A final LF is followed by an empty row.
-    fn visit_row_starts(&self, rows: Range<u32>, visit: impl FnMut(AbsolutePosition<U>));
+    fn try_visit_row_starts(
+        &self,
+        rows: Range<u32>,
+        visit: impl FnMut(AbsolutePosition<U>),
+    ) -> Result<(), PositionError>;
+
+    fn visit_row_starts(&self, rows: Range<u32>, visit: impl FnMut(AbsolutePosition<U>)) {
+        self.try_visit_row_starts(rows, visit)
+            .expect("invalid row range");
+    }
 }
 
-/// A position representation with a corresponding batch representation.
+/// A position representation.
 ///
 /// Equality compares the representation; resolving equal document positions from
 /// different representations or handles is a model operation.
-pub trait TextPosition: Clone + Eq {
-    /// The batch representation for values of this position or span type.
-    type Batch: TextPositionBatch<Member = Self>;
-}
+pub trait TextPosition: Clone + Eq {}
 
 /// An indexed, ordered collection of position representations.
 pub trait TextPositionBatch: Sized {
@@ -63,15 +93,17 @@ pub trait TextPositionBatch: Sized {
     /// Return the batch member at idx; panic if the index is out of bounds.
     fn get(&self, idx: u32) -> Self::Member;
 
+    /// Read a batch member if its index is in range.
+    fn try_get(&self, idx: u32) -> Option<Self::Member> {
+        (idx < self.len()).then(|| self.get(idx))
+    }
+
     /// Return the batch member count as a u32 coordinate-sized value.
     fn len(&self) -> u32;
 }
 
-/// A span representation with a corresponding batch representation.
-pub trait TextSpan: Clone + Eq {
-    /// The batch representation for values of this position or span type.
-    type Batch: TextSpanBatch<Member = Self>;
-}
+/// A span representation.
+pub trait TextSpan: Clone + Eq {}
 
 /// An indexed, ordered collection of span representations.
 pub trait TextSpanBatch: Sized {
@@ -81,18 +113,37 @@ pub trait TextSpanBatch: Sized {
     /// Return the batch member at idx; panic if the index is out of bounds.
     fn get(&self, idx: u32) -> Self::Member;
 
+    /// Read a batch member if its index is in range.
+    fn try_get(&self, idx: u32) -> Option<Self::Member> {
+        (idx < self.len()).then(|| self.get(idx))
+    }
+
     /// Return the batch member count as a u32 coordinate-sized value.
     fn len(&self) -> u32;
 }
 
 /// An unsigned length measured in U, independent of a document location.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct TextSize<U: TextUnit> {
     /// Unsigned length in U.
     pub raw: u32,
     /// Invariant marker keeping different coordinate units distinct.
     _unit: PhantomInvariant<U>,
+}
+
+impl<U: TextUnit> PartialOrd for TextSize<U> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<U: TextUnit> Ord for TextSize<U> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.raw.cmp(&other.raw)
+    }
 }
 
 impl<U: TextUnit> TextSize<U> {
@@ -132,10 +183,23 @@ impl<U: TextUnit> TextOffset<U> {
         }
     }
 
-    /// Return self minus other in the associated coordinate unit; this is subtraction, not displacement addition.
+    /// Subtract `other` from this displacement.
+    ///
+    /// Panics if the result cannot be represented as an `i32`.
+    #[deprecated(since = "0.6.0", note = "use TextOffset::checked_sub")]
     #[inline]
     pub const fn offset(self, other: Self) -> Self {
-        Self::new(self.raw - other.raw)
+        self.checked_sub(other)
+            .expect("offset difference does not fit in a signed offset")
+    }
+
+    /// Subtract `other` from this displacement, returning `None` on overflow.
+    #[inline]
+    pub const fn checked_sub(self, other: Self) -> Option<Self> {
+        match self.raw.checked_sub(other.raw) {
+            Some(raw) => Some(Self::new(raw)),
+            None => None,
+        }
     }
 
     /// Construct the raw signed range self.raw..other.raw without normalizing its endpoints.
@@ -170,18 +234,34 @@ pub struct AbsolutePosition<U: TextUnit> {
 /// Its order is the precondition used by the BST's shared-descent creation path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct SortedAbsolutePositionBatch<U: TextUnit>(Box<[AbsolutePosition<U>]>);
+pub struct SortedAbsolutePositionBatch<'a, U: TextUnit>(&'a [AbsolutePosition<U>]);
 
-impl<U: TextUnit> SortedAbsolutePositionBatch<U> {
-    /// Wrap absolute positions already in nondecreasing order, including duplicates.
+impl<'a, U: TextUnit> SortedAbsolutePositionBatch<'a, U> {
+    /// Borrow absolute positions already in nondecreasing order, including duplicates.
     ///
     /// Panics if the positions are out of order. Use this batch with shared-descent
     /// anchor creation when an editor already has all target positions.
-    pub fn from_sorted(positions: Box<[AbsolutePosition<U>]>) -> Self {
-        assert!(
-            positions.is_sorted_by(|a, b| a.raw <= b.raw),
-            "positions must be nondecreasing"
-        );
+    pub fn from_sorted(positions: &'a [AbsolutePosition<U>]) -> Self {
+        Self::try_from_sorted(positions).expect("invalid sorted position batch")
+    }
+
+    /// Check that the positions are nondecreasing and fit in a batch.
+    pub fn try_from_sorted(positions: &'a [AbsolutePosition<U>]) -> Result<Self, SortedBatchError> {
+        if positions.len() > u32::MAX as usize {
+            return Err(SortedBatchError::TooLong);
+        }
+        if !positions.is_sorted_by(|a, b| a.raw <= b.raw) {
+            return Err(SortedBatchError::Unsorted);
+        }
+        Ok(Self(positions))
+    }
+
+    /// Borrow a batch whose order the caller already established.
+    ///
+    /// # Safety
+    /// Positions must be nondecreasing, including duplicates, and the slice
+    /// length must fit in a `u32`.
+    pub const unsafe fn from_sorted_unchecked(positions: &'a [AbsolutePosition<U>]) -> Self {
         Self(positions)
     }
 
@@ -193,7 +273,7 @@ impl<U: TextUnit> SortedAbsolutePositionBatch<U> {
     }
 }
 
-impl<U: TextUnit> TextPositionBatch for SortedAbsolutePositionBatch<U> {
+impl<U: TextUnit> TextPositionBatch for SortedAbsolutePositionBatch<'_, U> {
     /// The representation returned for each indexed batch member.
     type Member = AbsolutePosition<U>;
 
@@ -220,17 +300,50 @@ impl<U: TextUnit> AbsolutePosition<U> {
         }
     }
 
-    /// Return self minus other in the associated coordinate unit; this is subtraction, not displacement addition.
+    /// Return this position minus `other` as a signed displacement.
+    #[deprecated(since = "0.6.0", note = "use AbsolutePosition::offset_from")]
     #[inline]
     pub const fn offset(self, other: Self) -> TextOffset<U> {
-        TextOffset::new(self.raw as i32 - other.raw as i32)
+        self.offset_from(other)
+    }
+
+    /// Return this position minus `other` as a signed displacement.
+    ///
+    /// Panics if the difference does not fit in a `TextOffset<U>`.
+    #[inline]
+    pub const fn offset_from(self, other: Self) -> TextOffset<U> {
+        self.checked_offset_from(other)
+            .expect("position difference does not fit in a signed offset")
+    }
+
+    /// Shift by a signed displacement, returning `None` if the result is outside
+    /// the coordinate's `u32` range. Document bounds are checked separately.
+    #[inline]
+    pub const fn checked_shift(self, by: TextOffset<U>) -> Option<Self> {
+        match self.raw.checked_add_signed(by.raw) {
+            Some(raw) => Some(Self::new(raw)),
+            None => None,
+        }
+    }
+
+    /// Return this position minus `other`, or `None` if the difference cannot
+    /// be represented by a signed displacement.
+    #[inline]
+    pub const fn checked_offset_from(self, other: Self) -> Option<TextOffset<U>> {
+        match self.raw.checked_signed_diff(other.raw) {
+            Some(raw) => Some(TextOffset::new(raw)),
+            None => None,
+        }
+    }
+
+    /// Return the unsigned distance between two positions in the same unit.
+    #[inline]
+    pub const fn distance_to(self, other: Self) -> TextSize<U> {
+        TextSize::new(self.raw.abs_diff(other.raw))
     }
 }
 
-impl<U: TextUnit> TextPosition for AbsolutePosition<U> {
-    /// The batch representation for values of this position or span type.
-    type Batch = PositionArrayBatch<Self>;
-}
+impl<U: TextUnit> TextPosition for AbsolutePosition<U> {}
 
 /// Two positions of the same representation.
 ///
@@ -247,7 +360,23 @@ impl<U: TextUnit> BoundsSpan<AbsolutePosition<U>> {
     /// Return the unsigned endpoint distance in U without resolving any base position.
     #[inline]
     pub const fn size(&self) -> TextSize<U> {
-        TextSize::new(self.start.raw.abs_diff(self.end.raw))
+        self.start.distance_to(self.end)
+    }
+
+    /// Return the same bounds with the earlier position first.
+    #[inline]
+    pub const fn normalized(&self) -> Self {
+        if self.start.raw <= self.end.raw {
+            Self::new(self.start, self.end)
+        } else {
+            Self::new(self.end, self.start)
+        }
+    }
+
+    /// Return whether both endpoints have the same absolute coordinate.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.start.raw == self.end.raw
     }
 }
 
@@ -257,12 +386,15 @@ impl<P: TextPosition> BoundsSpan<P> {
     pub const fn new(start: P, end: P) -> Self {
         Self { start, end }
     }
+
+    /// Construct a collapsed selection at one position.
+    #[inline]
+    pub fn at(position: P) -> Self {
+        Self::new(position.clone(), position)
+    }
 }
 
-impl<P: TextPosition> TextSpan for BoundsSpan<P> {
-    /// The batch representation for values of this position or span type.
-    type Batch = SpanArrayBatch<Self>;
-}
+impl<P: TextPosition> TextSpan for BoundsSpan<P> {}
 
 /// Two signed offsets from one common base position.
 ///
@@ -288,7 +420,7 @@ impl<P: TextPosition, U: TextUnit> OffsetSpan<P, U> {
     /// Return the unsigned endpoint distance in U without resolving any base position.
     #[inline]
     pub const fn size(&self) -> TextSize<U> {
-        TextSize::new((self.start.raw - self.end.raw).unsigned_abs())
+        TextSize::new(self.start.raw.abs_diff(self.end.raw))
     }
 
     /// Return the start as an extent from a cloned base.
@@ -310,25 +442,22 @@ impl<P: TextPosition, U: TextUnit> OffsetSpan<P, U> {
     }
 }
 
-impl<P: TextPosition, U: TextUnit> TextSpan for OffsetSpan<P, U> {
-    /// The batch representation for values of this position or span type.
-    type Batch = OffsetSpanBatch<P, U>;
-}
+impl<P: TextPosition, U: TextUnit> TextSpan for OffsetSpan<P, U> {}
 
 /// Position bases sharing the same start and end displacements.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OffsetSpanBatch<P: TextPosition, U: TextUnit> {
+pub struct OffsetSpanBatch<B: TextPositionBatch, U: TextUnit> {
     /// Indexed position bases; each member reuses the same two offsets.
-    pub bases: P::Batch,
+    pub bases: B,
     /// Start displacement shared by every member.
     pub start: TextOffset<U>,
     /// End displacement shared by every member.
     pub end: TextOffset<U>,
 }
 
-impl<P: TextPosition, U: TextUnit> TextSpanBatch for OffsetSpanBatch<P, U> {
+impl<B: TextPositionBatch, U: TextUnit> TextSpanBatch for OffsetSpanBatch<B, U> {
     /// The representation returned for each indexed batch member.
-    type Member = OffsetSpan<P, U>;
+    type Member = OffsetSpan<B::Member, U>;
 
     /// Return the batch member at idx; panic if the index is out of bounds.
     fn get(&self, idx: u32) -> Self::Member {
@@ -341,7 +470,7 @@ impl<P: TextPosition, U: TextUnit> TextSpanBatch for OffsetSpanBatch<P, U> {
 
     /// Return the batch member count as a u32 coordinate-sized value.
     fn len(&self) -> u32 {
-        self.bases.len() as u32
+        self.bases.len()
     }
 }
 
@@ -353,10 +482,7 @@ impl<P: TextPosition, U: TextUnit> TextSpanBatch for OffsetSpanBatch<P, U> {
 #[repr(transparent)]
 pub struct Row(u32);
 
-impl TextSpan for Row {
-    /// The batch representation for values of this position or span type.
-    type Batch = SpanArrayBatch<Self>;
-}
+impl TextSpan for Row {}
 
 impl Row {
     /// Construct a zero-based logical row number without validating document bounds.
@@ -396,10 +522,7 @@ impl LineStart {
     }
 }
 
-impl TextPosition for LineStart {
-    /// The batch representation for values of this position or span type.
-    type Batch = PositionArrayBatch<Self>;
-}
+impl TextPosition for LineStart {}
 
 /// The content end of a logical row, excluding its terminator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -413,43 +536,28 @@ impl LineEnd {
     }
 }
 
-impl TextPosition for LineEnd {
-    /// The batch representation for values of this position or span type.
-    type Batch = PositionArrayBatch<Self>;
-}
+impl TextPosition for LineEnd {}
 
 /// A zero-based row and a column measured in U.
 ///
-/// As a position it denotes row start plus column. As a span it denotes the
-/// prefix from row start to that column, excluding any line terminator.
+/// Resolving this position yields the coordinate at the column. Reading it as
+/// a span yields the row prefix ending at the column, excluding the line terminator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Point<U: TextUnit> {
     /// Zero-based logical row.
     pub row: Row,
     /// Column measured in U from the row start.
-    pub col: u32,
-    /// Invariant marker distinguishing column units.
-    _unit: PhantomInvariant<U>,
+    pub col: TextSize<U>,
 }
 
-impl<U: TextUnit> TextPosition for Point<U> {
-    /// The batch representation for values of this position or span type.
-    type Batch = PositionArrayBatch<Self>;
-}
+impl<U: TextUnit> TextPosition for Point<U> {}
 
-impl<U: TextUnit> TextSpan for Point<U> {
-    /// The batch representation for values of this position or span type.
-    type Batch = SpanArrayBatch<Self>;
-}
+impl<U: TextUnit> TextSpan for Point<U> {}
 
 impl<U: TextUnit> Point<U> {
     /// Store a zero-based row and a column in U without validating the row or line width.
-    pub const fn new(row: Row, col: u32) -> Self {
-        Self {
-            row,
-            col,
-            _unit: PhantomData,
-        }
+    pub const fn new(row: Row, col: TextSize<U>) -> Self {
+        Self { row, col }
     }
 
     /// Return the row-start position of this point's prefix span.
@@ -458,15 +566,26 @@ impl<U: TextUnit> Point<U> {
         LineStart(self.row)
     }
 
-    /// Express the point as an extent from row start.
+    /// Return the end of the row prefix as an extent from row start.
     ///
-    /// The column is cast to i32; callers requiring the same nonnegative coordinate
-    /// must keep it within the representable signed-offset range.
+    /// Panics if the column does not fit in a signed displacement.
     #[inline]
     pub const fn end(&self) -> Extent<LineStart, U> {
-        Extent {
-            base: LineStart(self.row),
-            offset: TextOffset::new(self.col as i32),
+        self.checked_as_extent()
+            .expect("column does not fit in a signed offset")
+    }
+
+    /// Express the point as an extent from row start, returning `None` if
+    /// the column does not fit in a signed displacement.
+    #[inline]
+    pub const fn checked_as_extent(&self) -> Option<Extent<LineStart, U>> {
+        if self.col.raw <= i32::MAX as u32 {
+            Some(Extent::new(
+                self.start(),
+                TextOffset::new(self.col.raw as i32),
+            ))
+        } else {
+            None
         }
     }
 }
@@ -483,17 +602,23 @@ pub struct Extent<P: TextPosition, U: TextUnit> {
     pub offset: TextOffset<U>,
 }
 
-impl<P: TextPosition, U: TextUnit> TextPosition for Extent<P, U> {
-    /// The batch representation for values of this position or span type.
-    type Batch = ExtentBatch<P, U>;
-}
+impl<P: TextPosition, U: TextUnit> TextPosition for Extent<P, U> {}
 
-impl<P: TextPosition, U: TextUnit> TextSpan for Extent<P, U> {
-    /// The batch representation for values of this position or span type.
-    type Batch = ExtentBatch<P, U>;
-}
+impl<P: TextPosition, U: TextUnit> TextSpan for Extent<P, U> {}
 
 impl<P: TextPosition, U: TextUnit> Extent<P, U> {
+    /// Construct a displacement from a base position without resolving it.
+    #[inline]
+    pub const fn new(base: P, offset: TextOffset<U>) -> Self {
+        Self { base, offset }
+    }
+
+    /// Return the unsigned length from the base to the displaced position.
+    #[inline]
+    pub const fn size(&self) -> TextSize<U> {
+        TextSize::new(self.offset.raw.unsigned_abs())
+    }
+
     /// Clone the undisplaced base, the start endpoint of the extent span.
     #[inline]
     pub fn start(&self) -> P {
@@ -507,18 +632,26 @@ impl<P: TextPosition, U: TextUnit> Extent<P, U> {
     }
 }
 
+impl<P: TextPosition, U: TextUnit> From<Extent<P, U>> for OffsetSpan<P, U> {
+    /// Keep the base and express the extent as a span from zero to its displacement.
+    #[inline]
+    fn from(extent: Extent<P, U>) -> Self {
+        Self::new(extent.base, TextOffset::new(0), extent.offset)
+    }
+}
+
 /// Position bases sharing one signed displacement, usable as positions or spans.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtentBatch<P: TextPosition, U: TextUnit> {
+pub struct ExtentBatch<B: TextPositionBatch, U: TextUnit> {
     /// Indexed bases, preserving caller order.
-    pub bases: P::Batch,
+    pub bases: B,
     /// Signed displacement reused for every member.
     pub offset: TextOffset<U>,
 }
 
-impl<P: TextPosition, U: TextUnit> TextPositionBatch for ExtentBatch<P, U> {
+impl<B: TextPositionBatch, U: TextUnit> TextPositionBatch for ExtentBatch<B, U> {
     /// The representation returned for each indexed batch member.
-    type Member = Extent<P, U>;
+    type Member = Extent<B::Member, U>;
 
     /// Return the batch member at idx; panic if the index is out of bounds.
     fn get(&self, idx: u32) -> Self::Member {
@@ -530,13 +663,13 @@ impl<P: TextPosition, U: TextUnit> TextPositionBatch for ExtentBatch<P, U> {
 
     /// Return the batch member count as a u32 coordinate-sized value.
     fn len(&self) -> u32 {
-        self.bases.len() as u32
+        self.bases.len()
     }
 }
 
-impl<P: TextPosition, U: TextUnit> TextSpanBatch for ExtentBatch<P, U> {
+impl<B: TextPositionBatch, U: TextUnit> TextSpanBatch for ExtentBatch<B, U> {
     /// The representation returned for each indexed batch member.
-    type Member = Extent<P, U>;
+    type Member = Extent<B::Member, U>;
 
     /// Return the batch member at idx; panic if the index is out of bounds.
     fn get(&self, idx: u32) -> Self::Member {
@@ -548,62 +681,65 @@ impl<P: TextPosition, U: TextUnit> TextSpanBatch for ExtentBatch<P, U> {
 
     /// Return the batch member count as a u32 coordinate-sized value.
     fn len(&self) -> u32 {
-        self.bases.len() as u32
+        self.bases.len()
     }
 }
 
-/// An owned array of position representations, in caller-supplied order.
+/// A borrowed batch of positions in caller-supplied order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct PositionArrayBatch<P: TextPosition>(pub Box<[P]>);
+pub struct PositionSliceBatch<'a, P: TextPosition>(&'a [P]);
 
-impl<P: TextPosition> From<Box<[P]>> for PositionArrayBatch<P> {
-    /// Transfer the supplied representation into its wrapper without changing member order.
-    fn from(value: Box<[P]>) -> Self {
-        Self(value)
+impl<'a, P: TextPosition> PositionSliceBatch<'a, P> {
+    /// Borrow positions without allocating a batch buffer.
+    ///
+    /// Panics if the slice length exceeds `u32::MAX`.
+    #[inline]
+    pub const fn new(positions: &'a [P]) -> Self {
+        assert!(
+            positions.len() <= u32::MAX as usize,
+            "position batch is too long"
+        );
+        Self(positions)
     }
 }
 
-impl<P: TextPosition> TextPositionBatch for PositionArrayBatch<P> {
-    /// The representation returned for each indexed batch member.
+impl<P: TextPosition> TextPositionBatch for PositionSliceBatch<'_, P> {
     type Member = P;
 
-    /// Return the batch member at idx; panic if the index is out of bounds.
     #[inline]
-    fn get(&self, idx: u32) -> Self::Member {
+    fn get(&self, idx: u32) -> P {
         self.0[idx as usize].clone()
     }
 
-    /// Return the batch member count as a u32 coordinate-sized value.
     #[inline]
     fn len(&self) -> u32 {
         self.0.len() as u32
     }
 }
 
-/// An owned array of span representations, in caller-supplied order.
+/// A borrowed batch of spans in caller-supplied order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct SpanArrayBatch<S: TextSpan>(pub Box<[S]>);
+pub struct SpanSliceBatch<'a, S: TextSpan>(&'a [S]);
 
-impl<S: TextSpan> From<Box<[S]>> for SpanArrayBatch<S> {
-    /// Transfer the supplied representation into its wrapper without changing member order.
-    fn from(value: Box<[S]>) -> Self {
-        Self(value)
+impl<'a, S: TextSpan> SpanSliceBatch<'a, S> {
+    /// Borrow spans without allocating a batch buffer.
+    ///
+    /// Panics if the slice length exceeds `u32::MAX`.
+    #[inline]
+    pub const fn new(spans: &'a [S]) -> Self {
+        assert!(spans.len() <= u32::MAX as usize, "span batch is too long");
+        Self(spans)
     }
 }
 
-impl<S: TextSpan> TextSpanBatch for SpanArrayBatch<S> {
-    /// The representation returned for each indexed batch member.
+impl<S: TextSpan> TextSpanBatch for SpanSliceBatch<'_, S> {
     type Member = S;
 
-    /// Return the batch member at idx; panic if the index is out of bounds.
     #[inline]
-    fn get(&self, idx: u32) -> Self::Member {
+    fn get(&self, idx: u32) -> S {
         self.0[idx as usize].clone()
     }
 
-    /// Return the batch member count as a u32 coordinate-sized value.
     #[inline]
     fn len(&self) -> u32 {
         self.0.len() as u32
@@ -613,31 +749,212 @@ impl<S: TextSpan> TextSpanBatch for SpanArrayBatch<S> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AbsolutePosition, BoundsSpan, ExtentBatch, OffsetSpanBatch, PositionArrayBatch,
-        SortedAbsolutePositionBatch, TextOffset,
+        AbsolutePosition, AnchorCreationError, BatchAnchorCreationError, BoundsSpan, Extent,
+        ExtentBatch, InvalidHandle, OffsetSpan, OffsetSpanBatch, Point, PositionError,
+        PositionSliceBatch, Row, SortedAbsolutePositionBatch, SortedBatchError, SpanSliceBatch,
+        TextOffset, TextSize,
     };
     use crate::{
         anchor::bst::{Anchor, structural::StructuralAnchorBst1D},
         model::{
-            ReadTextSpan,
+            EditText, ReadTextPosition, ReadTextSpan, VisitRowStarts,
             anchor::{
                 AnchorAffinity, AnchorHandle, BatchCreateAnchors, BatchCreatePairs,
                 CoincidentAnchorAccess, CreateAnchor, CreatePair, DestroyAnchor, DestroyPair,
-                PairAffinity, PositionQuery, PositionResolution, SpanResolution,
+                PairAffinity, PositionQuery, PositionResolution, SpanResolution, StructuralEdit,
             },
             unit::{ByteUnit, CharUnit, Utf16Unit},
         },
-        rope::RopeBst2D,
+        rope::bst::RopeBst2D,
     };
+
+    #[test]
+    fn checked_reads_preserve_the_output_on_invalid_input() {
+        let rope = RopeBst2D::from_text("a".repeat(2048) + "é");
+        let at = AbsolutePosition::<ByteUnit>::new;
+        let mut out = String::from("existing");
+        assert_eq!(
+            rope.try_read_span_into(BoundsSpan::new(at(0), at(2049)), &mut out),
+            Err(PositionError::InvalidSplit)
+        );
+        assert_eq!(out, "existing");
+        assert_eq!(
+            rope.try_read_position(at(2050)),
+            Err(PositionError::OutOfBounds)
+        );
+        assert_eq!(
+            VisitRowStarts::<ByteUnit>::try_visit_row_starts(&rope, 0..2, |_| panic!(
+                "invalid range"
+            )),
+            Err(PositionError::OutOfBounds)
+        );
+    }
+
+    #[test]
+    fn checked_anchor_batches_validate_buffers_and_report_completed_entries() {
+        let mut model = StructuralAnchorBst1D::with_size(TextSize::new(4));
+        let at = AbsolutePosition::<ByteUnit>::new;
+        let positions = [at(2), at(1)];
+        assert_eq!(
+            SortedAbsolutePositionBatch::try_from_sorted(&positions),
+            Err(SortedBatchError::Unsorted)
+        );
+        let positions = [at(2), at(2)];
+        // SAFETY: These coordinates are nondecreasing and there are two entries.
+        let sorted = unsafe { SortedAbsolutePositionBatch::from_sorted_unchecked(&positions) };
+        let mut out = [Anchor::START_SENTINEL; 2];
+        assert_eq!(
+            BatchCreateAnchors::try_batch_create_anchors(
+                &mut model,
+                &sorted,
+                &mut out[..1],
+                AnchorAffinity::After
+            ),
+            Err(BatchAnchorCreationError::OutputTooShort)
+        );
+        assert_eq!(out, [Anchor::START_SENTINEL; 2]);
+        BatchCreateAnchors::try_batch_create_anchors(
+            &mut model,
+            &sorted,
+            &mut out,
+            AnchorAffinity::After,
+        )
+        .unwrap();
+        for anchor in out {
+            assert_eq!(model.try_resolve_position(anchor), Ok(at(2)));
+        }
+
+        let positions = [at(1), at(5)];
+        let batch = PositionSliceBatch::new(&positions);
+        assert_eq!(
+            BatchCreateAnchors::try_batch_create_anchors(
+                &mut model,
+                &batch,
+                &mut out,
+                AnchorAffinity::After
+            ),
+            Err(BatchAnchorCreationError::Create {
+                completed: 1,
+                error: AnchorCreationError::Position(PositionError::OutOfBounds)
+            })
+        );
+        let released = out[0];
+        model.destroy_anchor(released);
+        assert_eq!(model.try_anchor_pair(released), Err(InvalidHandle));
+        assert!(matches!(
+            model.try_query_position_at(at(5)),
+            Err(PositionError::OutOfBounds)
+        ));
+    }
+
+    #[test]
+    fn absolute_position_arithmetic_checks_coordinate_and_offset_ranges() {
+        let at = AbsolutePosition::<ByteUnit>::new;
+        let offset = TextOffset::<ByteUnit>::new;
+        let high = at(i32::MAX as u32 + 1);
+        let low = at(i32::MAX as u32);
+        assert_eq!(low.checked_shift(offset(1)), Some(high));
+        assert_eq!(high.checked_shift(offset(-1)), Some(low));
+        assert_eq!(at(0).checked_shift(offset(-1)), None);
+        assert_eq!(at(u32::MAX).checked_shift(offset(1)), None);
+        assert_eq!(high.offset_from(low), offset(1));
+        assert_eq!(low.offset_from(high), offset(-1));
+        assert_eq!(at(0).checked_offset_from(high), Some(offset(i32::MIN)));
+        assert_eq!(high.checked_offset_from(at(0)), None);
+        assert_eq!(at(0).checked_offset_from(at(u32::MAX)), None);
+        assert_eq!(at(u32::MAX).distance_to(at(0)), TextSize::new(u32::MAX));
+    }
+
+    #[test]
+    fn text_offset_subtraction_checks_both_limits() {
+        let offset = TextOffset::<ByteUnit>::new;
+        assert_eq!(offset(3).checked_sub(offset(-2)), Some(offset(5)));
+        assert_eq!(
+            offset(-1).checked_sub(offset(i32::MAX)),
+            Some(offset(i32::MIN))
+        );
+        assert_eq!(offset(i32::MIN).checked_sub(offset(1)), None);
+        assert_eq!(offset(i32::MAX).checked_sub(offset(-1)), None);
+    }
+
+    #[test]
+    fn span_utilities_preserve_direction_until_normalized() {
+        let at = AbsolutePosition::<CharUnit>::new;
+        let reversed = BoundsSpan::new(at(9), at(4));
+        assert_eq!(reversed.normalized(), BoundsSpan::new(at(4), at(9)));
+        assert_eq!(reversed.start, at(9));
+        assert_eq!(reversed.size(), TextSize::new(5));
+        assert!(!reversed.is_empty());
+        assert!(BoundsSpan::at(at(9)).is_empty());
+
+        let offset = TextOffset::<CharUnit>::new;
+        let extent = Extent::new(at(9), offset(i32::MIN));
+        assert_eq!(extent.size(), TextSize::new(i32::MIN.unsigned_abs()));
+        assert_eq!(
+            OffsetSpan::from(extent),
+            OffsetSpan::new(at(9), offset(0), offset(i32::MIN))
+        );
+        let span = OffsetSpan::new(at(9), offset(i32::MIN), offset(i32::MAX));
+        assert_eq!(span.size(), TextSize::new(u32::MAX));
+    }
+
+    #[test]
+    fn point_extent_rejects_unrepresentable_columns() {
+        let row = Row::new(7);
+        let point = Point::<Utf16Unit>::new(row, TextSize::new(i32::MAX as u32));
+        let end = Extent::new(row.start(), TextOffset::new(i32::MAX));
+        assert_eq!(point.checked_as_extent(), Some(end.clone()));
+        assert_eq!(point.end(), end);
+        assert_eq!(
+            Point::<Utf16Unit>::new(row, TextSize::new(i32::MAX as u32 + 1)).checked_as_extent(),
+            None
+        );
+    }
+
+    #[test]
+    fn borrowed_batches_work_with_model_operations() {
+        let at = AbsolutePosition::<ByteUnit>::new;
+        let positions = [at(4), at(0), at(4)];
+        let mut model = StructuralAnchorBst1D::with_size(TextSize::new(5));
+        let mut borrowed = [Anchor::START_SENTINEL; 3];
+        model.batch_create_anchors(
+            &PositionSliceBatch::new(&positions),
+            &mut borrowed,
+            AnchorAffinity::After,
+        );
+        assert_eq!(
+            borrowed.map(|anchor| model.resolve_position(anchor)),
+            positions
+        );
+        let next = model.query_position_right(at(2));
+        assert_eq!(next.distance, TextSize::new(2));
+        StructuralEdit::batch_apply_edit(
+            &mut model,
+            &PositionSliceBatch::new(&positions),
+            TextOffset::new(0),
+            TextSize::new(1),
+        );
+        assert_eq!(model.size(), TextSize::new(8));
+
+        let spans = [BoundsSpan::new(at(4), at(5)), BoundsSpan::new(at(0), at(1))];
+        let mut rope = RopeBst2D::from_text("abcde");
+        EditText::try_batch_replace(&mut rope, &SpanSliceBatch::new(&spans), "!").unwrap();
+        assert_eq!(rope.read_span(BoundsSpan::new(at(0), at(5))), "!bcd!");
+        assert_eq!(
+            EditText::try_insert(&mut rope, at(99), "x"),
+            Err(super::InsertTextError::OutOfBounds)
+        );
+        rope.apply_edit(super::TextEdit::new(at(5), TextOffset::new(0), "!"));
+        assert_eq!(rope.read_span(BoundsSpan::new(at(0), at(6))), "!bcd!!");
+    }
 
     /// Sorted batches exercise the packed-coordinate view and transparent output-buffer adapter together.
     #[test]
     fn sorted_anchor_batches_preserve_duplicates_and_release_references() {
-        let mut model = StructuralAnchorBst1D::with_size(10);
+        let mut model = StructuralAnchorBst1D::with_size(TextSize::new(10));
         let values = [0, 0, 2, 5, 5, 9, 10];
-        let batch = SortedAbsolutePositionBatch::<ByteUnit>::from_sorted(
-            values.map(AbsolutePosition::new).into(),
-        );
+        let batch = values.map(AbsolutePosition::new);
+        let batch = SortedAbsolutePositionBatch::<ByteUnit>::from_sorted(&batch);
         let mut out = vec![Anchor::START_SENTINEL; values.len()];
         model.batch_create_anchors(&batch, &mut out, AnchorAffinity::After);
         for (&handle, position) in out.iter().zip(values) {
@@ -661,7 +978,7 @@ mod tests {
                     .is_none()
             );
         }
-        assert_eq!(model.size(), 10);
+        assert_eq!(model.size(), TextSize::new(10));
     }
 
     /// Character and UTF-16 batches must convert native positions before splitting UTF-8 storage.
@@ -671,9 +988,8 @@ mod tests {
             ($unit:ty, $values:expr) => {{
                 let values = $values;
                 let mut model = RopeBst2D::from_text("aé🙂\nx");
-                let batch = SortedAbsolutePositionBatch::<$unit>::from_sorted(
-                    values.map(AbsolutePosition::new).into(),
-                );
+                let batch = values.map(AbsolutePosition::new);
+                let batch = SortedAbsolutePositionBatch::<$unit>::from_sorted(&batch);
                 let mut out = vec![Anchor::START_SENTINEL; values.len()];
                 model.batch_create_anchors(&batch, &mut out, AnchorAffinity::Before);
                 for (&handle, byte) in out.iter().zip([0, 1, 3, 3, 7, 8, 9]) {
@@ -699,19 +1015,16 @@ mod tests {
     /// Shared-offset batches work both as positions and as owned pair spans.
     #[test]
     fn extent_and_offset_batches_create_independent_owned_results() {
-        let mut model = StructuralAnchorBst1D::with_size(20);
-        let bases = PositionArrayBatch::from(
-            vec![
-                model.create_anchor(AbsolutePosition::<ByteUnit>::new(4), AnchorAffinity::Before),
-                model.create_anchor(
-                    AbsolutePosition::<ByteUnit>::new(12),
-                    AnchorAffinity::Before,
-                ),
-            ]
-            .into_boxed_slice(),
-        );
-        let extents: ExtentBatch<Anchor, ByteUnit> = ExtentBatch {
-            bases: bases.clone(),
+        let mut model = StructuralAnchorBst1D::with_size(TextSize::new(20));
+        let bases = vec![
+            model.create_anchor(AbsolutePosition::<ByteUnit>::new(4), AnchorAffinity::Before),
+            model.create_anchor(
+                AbsolutePosition::<ByteUnit>::new(12),
+                AnchorAffinity::Before,
+            ),
+        ];
+        let extents: ExtentBatch<_, ByteUnit> = ExtentBatch {
+            bases: PositionSliceBatch::new(&bases),
             offset: TextOffset::<ByteUnit>::new(2),
         };
         let mut anchors = [Anchor::START_SENTINEL; 2];
@@ -720,9 +1033,9 @@ mod tests {
             let actual: AbsolutePosition<ByteUnit> = model.resolve_position(anchor);
             assert_eq!(actual.raw, expected);
         }
-        let first = model.create_pair(BoundsSpan::new(bases.0[0], bases.0[0]), PairAffinity::Outer);
-        let offsets: OffsetSpanBatch<Anchor, ByteUnit> = OffsetSpanBatch {
-            bases,
+        let first = model.create_pair(BoundsSpan::new(bases[0], bases[0]), PairAffinity::Outer);
+        let offsets: OffsetSpanBatch<_, ByteUnit> = OffsetSpanBatch {
+            bases: PositionSliceBatch::new(&bases),
             start: TextOffset::<ByteUnit>::new(-1),
             end: TextOffset::new(3),
         };

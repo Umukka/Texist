@@ -58,7 +58,7 @@ impl<T: Segment> SumTree<T> {
         let mut tree = Self {
             nodes: SlabArray::with_first(None),
         };
-        tree.install(NodeIndex::ROOT, values);
+        tree.install(NodeIndex::ROOT, values, &mut |_, _| {});
         tree
     }
 
@@ -254,6 +254,15 @@ impl<T: Segment> SumTree<T> {
 
     /// Replace a nonempty leaf range with a nonempty sequence.
     pub fn replace(&mut self, range: Range<usize>, values: Vec<T>) {
+        self.replace_tracking(range, values, |_, _| {});
+    }
+
+    pub(crate) fn replace_tracking(
+        &mut self,
+        range: Range<usize>,
+        values: Vec<T>,
+        mut placed: impl FnMut(LeafIndex, &T),
+    ) {
         assert!(range.start < range.end && range.end <= self.leaf_count());
         assert!(!values.is_empty());
         let final_count = self.leaf_count() - range.len() + values.len();
@@ -261,7 +270,7 @@ impl<T: Segment> SumTree<T> {
             .complete_highest_slot(final_count - 1)
             .expect("node index overflow");
         if range.len() > 1 {
-            self.remove_under(NodeIndex::ROOT, range.start + 1..range.end);
+            self.remove_under(NodeIndex::ROOT, range.start + 1..range.end, &mut placed);
         }
         let index = self.leaf_at(range.start).0;
         let budget = compact.saturating_mul(8).max(63);
@@ -269,7 +278,7 @@ impl<T: Segment> SumTree<T> {
             .complete_highest_slot(values.len() - 1)
             .is_ok_and(|highest| highest <= budget)
         {
-            self.install(index, values);
+            self.install(index, values, &mut placed);
             self.refresh_ancestors(index);
             return;
         }
@@ -280,7 +289,12 @@ impl<T: Segment> SumTree<T> {
         self.take_leaves(NodeIndex::ROOT, &mut old);
         old.splice(range.start..range.start + 1, values);
         self.reserve(compact);
-        self.build(NodeIndex::ROOT, final_count, &mut old.into_iter());
+        self.build(
+            NodeIndex::ROOT,
+            final_count,
+            &mut old.into_iter(),
+            &mut placed,
+        );
     }
 
     fn node(&self, index: NodeIndex) -> &Node<T> {
@@ -301,19 +315,31 @@ impl<T: Segment> SumTree<T> {
         }
     }
 
-    fn install(&mut self, index: NodeIndex, values: Vec<T>) {
+    fn install(
+        &mut self,
+        index: NodeIndex,
+        values: Vec<T>,
+        placed: &mut impl FnMut(LeafIndex, &T),
+    ) {
         let count = values.len();
         self.reserve(
             index
                 .complete_highest_slot(count - 1)
                 .expect("node index overflow"),
         );
-        self.build(index, count, &mut values.into_iter());
+        self.build(index, count, &mut values.into_iter(), placed);
     }
 
-    fn build(&mut self, index: NodeIndex, count: usize, entries: &mut impl Iterator<Item = T>) {
+    fn build(
+        &mut self,
+        index: NodeIndex,
+        count: usize,
+        entries: &mut impl Iterator<Item = T>,
+        placed: &mut impl FnMut(LeafIndex, &T),
+    ) {
         if count == 1 {
             let value = entries.next().expect("leaf");
+            placed(LeafIndex(index), &value);
             self.nodes[index.as_usize()] = Some(Node {
                 count,
                 summary: value.summary(),
@@ -321,8 +347,8 @@ impl<T: Segment> SumTree<T> {
             });
         } else {
             let left = complete_left_len(2 * count - 1).div_ceil(2);
-            self.build(index.left(), left, entries);
-            self.build(index.right(), count - left, entries);
+            self.build(index.left(), left, entries, placed);
+            self.build(index.right(), count - left, entries, placed);
             self.refresh(index);
         }
     }
@@ -354,7 +380,12 @@ impl<T: Segment> SumTree<T> {
         }
     }
 
-    fn remove_under(&mut self, index: NodeIndex, range: Range<usize>) -> bool {
+    fn remove_under(
+        &mut self,
+        index: NodeIndex,
+        range: Range<usize>,
+        placed: &mut impl FnMut(LeafIndex, &T),
+    ) -> bool {
         if range.is_empty() {
             return true;
         }
@@ -363,15 +394,20 @@ impl<T: Segment> SumTree<T> {
             return false;
         }
         let middle = self.node(index.left()).count;
-        let left = self.remove_under(index.left(), range.start.min(middle)..range.end.min(middle));
+        let left = self.remove_under(
+            index.left(),
+            range.start.min(middle)..range.end.min(middle),
+            placed,
+        );
         let right = self.remove_under(
             index.right(),
             range.start.saturating_sub(middle)..range.end.saturating_sub(middle),
+            placed,
         );
         match (left, right) {
             (true, true) => self.refresh(index),
-            (true, false) => self.promote::<Left>(index.left(), index),
-            (false, true) => self.promote::<Right>(index.right(), index),
+            (true, false) => self.promote::<Left>(index.left(), index, placed),
+            (false, true) => self.promote::<Right>(index.right(), index, placed),
             (false, false) => unreachable!("an uncovered leaf must survive"),
         }
         true
@@ -387,11 +423,22 @@ impl<T: Segment> SumTree<T> {
 
     /// BST subtree promotion order: move the opposite side first so the source
     /// of the second recursive move remains available.
-    fn promote<B: Branch>(&mut self, source: NodeIndex, dest: NodeIndex) {
+    fn promote<B: Branch>(
+        &mut self,
+        source: NodeIndex,
+        dest: NodeIndex,
+        placed: &mut impl FnMut(LeafIndex, &T),
+    ) {
         let node = self.take(source);
-        if node.count != 1 {
-            self.promote::<B>(source.branch::<B::Opposite>(), dest.branch::<B::Opposite>());
-            self.promote::<B>(source.branch::<B>(), dest.branch::<B>());
+        if let Some(value) = node.leaf() {
+            placed(LeafIndex(dest), value);
+        } else {
+            self.promote::<B>(
+                source.branch::<B::Opposite>(),
+                dest.branch::<B::Opposite>(),
+                placed,
+            );
+            self.promote::<B>(source.branch::<B>(), dest.branch::<B>(), placed);
         }
         self.nodes[dest.as_usize()] = Some(node);
     }
@@ -400,7 +447,7 @@ impl<T: Segment> SumTree<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rope::TextMetadata;
+    use crate::rope::text::TextMetadata;
     use std::{cell::RefCell, rc::Rc};
 
     struct Tracked {

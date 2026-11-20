@@ -1,7 +1,7 @@
 use texist::{
-    anchor::apl::{Apl, EditError},
+    anchor::capl::{Anchor, ChunkedApl, EditError},
     model::{
-        AbsolutePosition, BoundsSpan, SpanArrayBatch, TextSize,
+        AbsolutePosition, BoundsSpan, SpanSliceBatch, TextSize,
         anchor::{
             AnchorAffinity::{After, Before},
             AnchorHandle, CreateAnchor, CreatePair, PairAffinity, PairAnchors, SpanResolution,
@@ -20,7 +20,7 @@ fn span(a: u32, b: u32) -> BoundsSpan<AbsolutePosition<ByteUnit>> {
 
 #[test]
 fn packed_removal_repairs_handles_and_pair_ownership() {
-    let mut apl = Apl::with_size(20);
+    let mut apl = ChunkedApl::with_size(TextSize::new(20), TextSize::new(20));
     let before = apl.create_anchor(pos(5), Before);
     let after = apl.create_anchor(pos(5), After);
     let pair = apl.create_pair(span(6, 18), PairAffinity::Outer);
@@ -45,11 +45,7 @@ fn packed_removal_repairs_handles_and_pair_ownership() {
     }
     assert_eq!(apl.try_destroy_pair(pair), Err(EditError::InvalidHandle));
     assert_eq!(apl.try_resolve_anchor(last), Ok(pos(18)));
-    assert_eq!(
-        apl.try_resolve_anchor(texist::anchor::apl::Anchor::END_SENTINEL),
-        Ok(pos(18))
-    );
-    assert_eq!(apl.anchor_count(), 2);
+    assert_eq!(apl.try_resolve_anchor(Anchor::END_SENTINEL), Ok(pos(18)));
 
     let next = apl.create_anchor(pos(3), After);
     assert_eq!(apl.try_resolve_anchor(next), Ok(pos(3)));
@@ -66,8 +62,8 @@ fn batched_replacements_match_right_to_left_edits_at_every_boundary() {
     ];
     for &ranges in fixtures {
         for length in [0, 1, 4] {
-            let mut batch = Apl::with_size(20);
-            let mut sequential = Apl::with_size(20);
+            let mut batch = ChunkedApl::with_size(TextSize::new(20), TextSize::new(20));
+            let mut sequential = ChunkedApl::with_size(TextSize::new(20), TextSize::new(20));
             let anchors: Vec<_> = (0..=20)
                 .flat_map(|at| [Before, After].map(|bias| (at, bias)))
                 .map(|(at, bias)| {
@@ -77,7 +73,8 @@ fn batched_replacements_match_right_to_left_edits_at_every_boundary() {
                     )
                 })
                 .collect();
-            let plan = SpanArrayBatch(ranges.iter().map(|&(a, b)| span(a, b)).collect());
+            let plan = ranges.iter().map(|&(a, b)| span(a, b)).collect::<Vec<_>>();
+            let plan = SpanSliceBatch::new(&plan);
             let length = TextSize::new(length);
             batch.try_batch_replace(&plan, length).unwrap();
             let mut ordered = ranges.to_vec();
@@ -99,14 +96,15 @@ fn batched_replacements_match_right_to_left_edits_at_every_boundary() {
 
 #[test]
 fn rejected_batch_preserves_existing_anchors() {
-    let mut apl = Apl::with_size(8);
+    let mut apl = ChunkedApl::with_size(TextSize::new(8), TextSize::new(8));
     let old = apl.create_anchor(pos(5), After);
-    let edits = SpanArrayBatch([span(1, 6), span(3, 5)].into());
+    let edits = [span(1, 6), span(3, 5)];
+    let edits = SpanSliceBatch::new(&edits);
     assert_eq!(
         apl.try_batch_replace(&edits, TextSize::new(1)),
         Err(EditError::OverlappingEdits)
     );
-    assert_eq!(apl.size(), 8);
+    assert_eq!(apl.size(), TextSize::new(8));
     assert_eq!(apl.try_resolve_anchor(old), Ok(pos(5)));
     assert_eq!(
         apl.try_replace(span(9, 9), TextSize::new(1)),

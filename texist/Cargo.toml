@@ -1,6 +1,6 @@
 [package]
 name = "texist"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.95"
 description = "UTF-8 ropes and persistent text anchors for editors"
@@ -9,6 +9,9 @@ readme = "README.md"
 keywords = ["text", "rope", "anchors", "editor"]
 categories = ["text-processing", "data-structures"]
 repository = "https://codeberg.org/umukka/Texist.git"
+
+[features]
+bench-memory = []
 
 [dependencies]
 memchr = "2"

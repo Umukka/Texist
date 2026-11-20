@@ -18,29 +18,27 @@ pub trait TextUnit: Copy + Eq {
     /// Return the unit's underlying raw value.
     fn to_raw(self) -> Self::Raw;
 
-    /// Convert a native unit position in UTF-8 text to a byte boundary.
-    ///
-    /// Byte coordinates are returned unchanged; character and UTF-16 conversions
-    /// validate their ranges, and UTF-16 rejects the middle of a surrogate pair.
-    fn byte_position_in(s: &str, pos: u32) -> u32;
+    /// Convert to a valid UTF-8 split, including EOF.
+    fn try_byte_position_in(s: &str, pos: u32) -> Option<u32>;
 
-    /// Convert to a valid UTF-8 split, or return None for an invalid position.
-    /// Custom units may override this to report errors from their conversion.
-    fn try_byte_position_in(s: &str, pos: u32) -> Option<u32> {
-        let byte = Self::byte_position_in(s, pos);
-        s.is_char_boundary(byte as usize).then_some(byte)
+    /// Convert to a UTF-8 split, panicking on an invalid position.
+    fn byte_position_in(s: &str, pos: u32) -> u32 {
+        Self::try_byte_position_in(s, pos).expect("invalid text split position")
     }
 
-    /// Read one unit at a byte position.
-    ///
-    /// Byte reads accept any byte; scalar and UTF-16 reads require a scalar boundary.
-    /// EOF has no unit, and an astral scalar yields its first UTF-16 surrogate.
-    fn new_at_byte_position_in(s: &str, pos: u32) -> Self;
+    /// Read one unit at a byte position. Bytes may be read inside a scalar.
+    fn try_new_at_byte_position_in(s: &str, pos: u32) -> Option<Self>;
 
-    /// Read one native unit at its unit-count offset; EOF and positions past the text are invalid.
-    ///
-    /// UTF-16 reads can select either surrogate without converting through UTF-8.
-    fn new_at_native_position_in(s: &str, pos: u32) -> Self;
+    fn new_at_byte_position_in(s: &str, pos: u32) -> Self {
+        Self::try_new_at_byte_position_in(s, pos).expect("invalid byte read position")
+    }
+
+    /// Read one native unit, including either half of a UTF-16 surrogate pair.
+    fn try_new_at_native_position_in(s: &str, pos: u32) -> Option<Self>;
+
+    fn new_at_native_position_in(s: &str, pos: u32) -> Self {
+        Self::try_new_at_native_position_in(s, pos).expect("invalid native read position")
+    }
 }
 
 /// One byte value, with coordinates measured in UTF-8 bytes.
@@ -74,30 +72,19 @@ impl TextUnit for ByteUnit {
         self.0
     }
 
-    /// Convert a native unit position in UTF-8 text to a byte boundary.
-    ///
-    /// Byte coordinates are returned unchanged; character and UTF-16 conversions
-    /// validate their ranges, and UTF-16 rejects the middle of a surrogate pair.
     #[inline]
-    fn byte_position_in(_s: &str, pos: u32) -> u32 {
-        pos
+    fn try_byte_position_in(s: &str, pos: u32) -> Option<u32> {
+        s.is_char_boundary(pos as usize).then_some(pos)
     }
 
-    /// Read one unit at a byte position.
-    ///
-    /// Byte reads accept any byte; scalar and UTF-16 reads require a scalar boundary.
-    /// EOF has no unit, and an astral scalar yields its first UTF-16 surrogate.
     #[inline]
-    fn new_at_byte_position_in(s: &str, pos: u32) -> Self {
-        Self(s.as_bytes()[pos as usize])
+    fn try_new_at_byte_position_in(s: &str, pos: u32) -> Option<Self> {
+        s.as_bytes().get(pos as usize).copied().map(Self)
     }
 
-    /// Read one native unit at its unit-count offset; EOF and positions past the text are invalid.
-    ///
-    /// UTF-16 reads can select either surrogate without converting through UTF-8.
     #[inline]
-    fn new_at_native_position_in(s: &str, pos: u32) -> Self {
-        Self(s.as_bytes()[pos as usize])
+    fn try_new_at_native_position_in(s: &str, pos: u32) -> Option<Self> {
+        Self::try_new_at_byte_position_in(s, pos)
     }
 }
 
@@ -117,14 +104,6 @@ impl TextUnit for Utf16Unit {
         self.0
     }
 
-    /// Convert a native unit position in UTF-8 text to a byte boundary.
-    ///
-    /// Byte coordinates are returned unchanged; character and UTF-16 conversions
-    /// validate their ranges, and UTF-16 rejects the middle of a surrogate pair.
-    fn byte_position_in(s: &str, pos: u32) -> u32 {
-        Self::try_byte_position_in(s, pos).expect("UTF-16 position is not a valid string boundary")
-    }
-
     fn try_byte_position_in(s: &str, pos: u32) -> Option<u32> {
         let mut remaining = pos;
         for (byte, ch) in s.char_indices() {
@@ -140,64 +119,22 @@ impl TextUnit for Utf16Unit {
         }
     }
 
-    /// Read one unit at a byte position.
-    ///
-    /// Byte reads accept any byte; scalar and UTF-16 reads require a scalar boundary.
-    /// EOF has no unit, and an astral scalar yields its first UTF-16 surrogate.
-    fn new_at_byte_position_in(s: &str, pos: u32) -> Self {
-        let byte_pos = pos as usize;
-
-        assert!(byte_pos < s.len(), "byte position points to EOF");
-        assert!(
-            s.is_char_boundary(byte_pos),
-            "byte position is not a character boundary"
-        );
-
-        let ch = s[byte_pos..]
-            .chars()
-            .next()
-            .expect("byte position is out of bounds");
-
-        if ch.len_utf16() == 1 {
-            Self(ch as u16)
-        } else {
-            let mut buf = [0u16; 2];
-            let encoded = ch.encode_utf16(&mut buf);
-            Self(encoded[0])
-        }
+    fn try_new_at_byte_position_in(s: &str, pos: u32) -> Option<Self> {
+        let ch = s.get(pos as usize..)?.chars().next()?;
+        let mut buf = [0; 2];
+        Some(Self(ch.encode_utf16(&mut buf)[0]))
     }
 
-    /// Read one native unit at its unit-count offset; EOF and positions past the text are invalid.
-    ///
-    /// UTF-16 reads can select either surrogate without converting through UTF-8.
-    fn new_at_native_position_in(s: &str, pos: u32) -> Self {
-        let target = pos;
-        let mut utf16_pos = 0u32;
-
+    fn try_new_at_native_position_in(s: &str, mut pos: u32) -> Option<Self> {
         for ch in s.chars() {
-            if ch.len_utf16() == 1 {
-                if utf16_pos == target {
-                    return Self(ch as u16);
-                }
-
-                utf16_pos += 1;
-            } else {
-                let mut buf = [0u16; 2];
-                ch.encode_utf16(&mut buf);
-
-                if utf16_pos == target {
-                    return Self(buf[0]);
-                }
-
-                if utf16_pos + 1 == target {
-                    return Self(buf[1]);
-                }
-
-                utf16_pos += 2;
+            let width = ch.len_utf16() as u32;
+            if pos < width {
+                let mut buf = [0; 2];
+                return Some(Self(ch.encode_utf16(&mut buf)[pos as usize]));
             }
+            pos -= width;
         }
-
-        panic!("UTF-16 position out of bounds")
+        None
     }
 }
 
@@ -217,16 +154,6 @@ impl TextUnit for CharUnit {
         self.0
     }
 
-    /// Convert a native unit position in UTF-8 text to a byte boundary.
-    ///
-    /// Byte coordinates are returned unchanged; character and UTF-16 conversions
-    /// validate their ranges, and UTF-16 rejects the middle of a surrogate pair.
-    #[inline]
-    fn byte_position_in(s: &str, pos: u32) -> u32 {
-        Self::try_byte_position_in(s, pos).expect("character position out of bounds")
-    }
-
-    #[inline]
     fn try_byte_position_in(s: &str, pos: u32) -> Option<u32> {
         if pos == 0 {
             return Some(0);
@@ -244,32 +171,13 @@ impl TextUnit for CharUnit {
         u32::try_from(byte).ok()
     }
 
-    /// Read one unit at a byte position.
-    ///
-    /// Byte reads accept any byte; scalar and UTF-16 reads require a scalar boundary.
-    /// EOF has no unit, and an astral scalar yields its first UTF-16 surrogate.
     #[inline]
-    fn new_at_byte_position_in(s: &str, pos: u32) -> Self {
-        let byte_pos = pos as usize;
-
-        assert!(byte_pos < s.len(), "byte position points to EOF");
-        assert!(
-            s.is_char_boundary(byte_pos),
-            "byte position is not a character boundary"
-        );
-
-        Self(s[byte_pos..].chars().next().unwrap())
+    fn try_new_at_byte_position_in(s: &str, pos: u32) -> Option<Self> {
+        s.get(pos as usize..)?.chars().next().map(Self)
     }
 
-    /// Read one native unit at its unit-count offset; EOF and positions past the text are invalid.
-    ///
-    /// UTF-16 reads can select either surrogate without converting through UTF-8.
     #[inline]
-    fn new_at_native_position_in(s: &str, pos: u32) -> Self {
-        Self(
-            s.chars()
-                .nth(pos as usize)
-                .expect("character position out of bounds"),
-        )
+    fn try_new_at_native_position_in(s: &str, pos: u32) -> Option<Self> {
+        s.chars().nth(pos as usize).map(Self)
     }
 }

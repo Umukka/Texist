@@ -17,8 +17,9 @@ use crate::{
         NodeIndex, ReleaseLiveSlot, Right, SizeIn, TextSegment,
     },
     model::{
-        AbsolutePosition, BoundsSpan, Extent, ExtentBatch, LineEnd, LineStart, OffsetSpan, Point,
-        PositionArrayBatch, Row, SortedAbsolutePositionBatch, SpanArrayBatch, TextOffset,
+        AbsolutePosition, AnchorCreationError, BatchAnchorCreationError, BoundsSpan,
+        DestroyAnchorError, Extent, ExtentBatch, InvalidHandle, LineEnd, LineStart, OffsetSpan,
+        Point, PositionError, PositionSliceBatch, Row, SortedAbsolutePositionBatch, TextOffset,
         TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
         anchor::{
             AnchorAffinity, AnchorContainsRelation, AnchorDistance, AnchorHandle, AnchorModel,
@@ -302,7 +303,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment, P: QueryOrigin<S, U, MAX_WEIGHT>, U:
     where
         S::Summary: SizeIn<U>,
     {
-        OffsetSpan::new(self.base, TextOffset::new(0), self.offset).query_bounds(model)
+        OffsetSpan::from(self).query_bounds(model)
     }
 }
 
@@ -338,11 +339,30 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorModel for AnchorBst<S, MAX_WEI
 
 impl<const MAX_WEIGHT: u32, S: TextSegment> CoincidentAnchorAccess for AnchorBst<S, MAX_WEIGHT> {
     /// Return the current reverse-group identity for a live stored anchor.
+    fn try_coincident_anchors_of(
+        &self,
+        anchor: Anchor,
+    ) -> Result<CoincidentAnchors, InvalidHandle> {
+        Ok(CoincidentAnchors(self.try_boundary_of(anchor)?))
+    }
+
     fn coincident_anchors_of(&self, anchor: Anchor) -> CoincidentAnchors {
         CoincidentAnchors(self.boundary_of(anchor))
     }
 
     /// Borrow an iterator over current group members; the group must still be live.
+    fn try_coincident_anchors(
+        &self,
+        group: CoincidentAnchors,
+    ) -> Result<impl ExactSizeIterator<Item = Anchor> + '_, InvalidHandle> {
+        let entries = self
+            .coincident_anchors
+            .get(group.0.as_usize())
+            .filter(|entries| !entries.is_empty())
+            .ok_or(InvalidHandle)?;
+        Ok(entries.iter().copied())
+    }
+
     fn coincident_anchors(
         &self,
         group: CoincidentAnchors,
@@ -356,6 +376,14 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> CoincidentAnchorAccess for AnchorBst
     }
 
     /// Return the pair owning this endpoint, or None for an independently owned anchor.
+    fn try_anchor_pair(&self, anchor: Anchor) -> Result<Option<Pair>, InvalidHandle> {
+        let entry = self.anchors.get(anchor.as_usize()).ok_or(InvalidHandle)?;
+        Ok(match entry.user {
+            AnchorUser::Direct => None,
+            AnchorUser::Pair(pair) => Some(pair),
+        })
+    }
+
     fn anchor_pair(&self, anchor: Anchor) -> Option<Pair> {
         match self.get_anchor_entry(anchor).user {
             AnchorUser::Direct => None,
@@ -405,10 +433,7 @@ impl AnchorHandle for Anchor {
     const START_SENTINEL: Self = Self(NonZeroU32::new(NonZeroU32::MAX.get() - 1).unwrap());
 }
 
-impl TextPosition for Anchor {
-    /// The batch representation for values of this position or span type.
-    type Batch = PositionArrayBatch<Self>;
-}
+impl TextPosition for Anchor {}
 
 /// A model-local span identity owning two endpoint anchors.
 ///
@@ -440,10 +465,7 @@ impl Pair {
 
 impl PairHandle for Pair {}
 
-impl TextSpan for Pair {
-    /// The batch representation for values of this position or span type.
-    type Batch = SpanArrayBatch<Self>;
-}
+impl TextSpan for Pair {}
 
 impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     /// Resolve an origin/displacement pair to a representable u32 coordinate.
@@ -482,11 +504,11 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
 
     /// Return the represented length in U.
     #[inline]
-    pub fn size_in<U: TextUnit>(&self) -> u32
+    pub fn size_in<U: TextUnit>(&self) -> TextSize<U>
     where
         S::Summary: SizeIn<U>,
     {
-        self.bst.size_in::<U>()
+        TextSize::new(self.bst.size_in::<U>())
     }
 
     /// Walk to the nearest anchor boundary or document edge during nearby queries.
@@ -542,7 +564,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
 }
 
 impl<const MAX_WEIGHT: u32, U: TextUnit, S: TextSegment>
-    BatchCreateAnchors<SortedAbsolutePositionBatch<U>> for AnchorBst<S, MAX_WEIGHT>
+    BatchCreateAnchors<SortedAbsolutePositionBatch<'_, U>> for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U>,
     S: BytePosition<U>,
@@ -551,14 +573,38 @@ where
     ///
     /// The output must have at least as many slots as the batch. Sorted absolute
     /// batches use shared subtree descent and retain duplicate boundaries separately.
+    fn try_batch_create_anchors(
+        &mut self,
+        batch: &SortedAbsolutePositionBatch<'_, U>,
+        out: &mut [Self::Anchor],
+        affinity: AnchorAffinity,
+    ) -> Result<(), BatchAnchorCreationError> {
+        AnchorBst::try_batch_create_anchors(self, batch, out, affinity).map_err(|error| {
+            if error == EditError::OutputTooShort {
+                BatchAnchorCreationError::OutputTooShort
+            } else {
+                BatchAnchorCreationError::Create {
+                    completed: 0,
+                    error: error.into(),
+                }
+            }
+        })
+    }
+
     fn batch_create_anchors(
         &mut self,
-        batch: &SortedAbsolutePositionBatch<U>,
+        batch: &SortedAbsolutePositionBatch<'_, U>,
         out: &mut [Self::Anchor],
         affinity: AnchorAffinity,
     ) -> () {
         let positions = batch.as_raw_ref();
         assert!(out.len() >= positions.len(), "output buffer is too short");
+        assert!(
+            positions
+                .last()
+                .is_none_or(|&at| at <= self.bst.size_in::<U>()),
+            "position is out of bounds"
+        );
         {
             // Both handle types are transparent NonZeroU32 wrappers. Borrow the
             // storage for boundary output, then end that borrow before replacing
@@ -569,8 +615,10 @@ where
                     positions.len(),
                 )
             };
-            self.bst
-                .create_boundary_at_sorted_positions::<U>(positions, OutputBuffer::new(buffer));
+            self.bst.create_boundary_at_known_sorted_positions::<U>(
+                positions,
+                OutputBuffer::new(buffer),
+            );
         }
         for i in 0..positions.len() {
             // Every requested slot was initialized by the boundary batch above.
@@ -582,6 +630,10 @@ where
 
 impl<const MAX_WEIGHT: u32, S: TextSegment> DestroyAnchor for AnchorBst<S, MAX_WEIGHT> {
     /// Release an independently owned anchor; pair endpoints must instead be destroyed through their pair.
+    fn try_destroy_anchor(&mut self, anchor: Self::Anchor) -> Result<(), DestroyAnchorError> {
+        AnchorBst::try_destroy_anchor(self, anchor).map_err(Into::into)
+    }
+
     fn destroy_anchor(&mut self, anchor: Self::Anchor) -> () {
         assert_eq!(
             self.get_anchor_entry(anchor).user,
@@ -595,6 +647,10 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> DestroyAnchor for AnchorBst<S, MAX_W
 impl<const MAX_WEIGHT: u32, S: TextSegment> DestroyPair for AnchorBst<S, MAX_WEIGHT> {
     /// Remove a live pair and release both owned endpoint anchors.
     #[inline]
+    fn try_destroy_pair(&mut self, pair: Self::Pair) -> Result<(), InvalidHandle> {
+        AnchorBst::try_destroy_pair(self, pair).map_err(|_| InvalidHandle)
+    }
+
     fn destroy_pair(&mut self, pair: Self::Pair) -> () {
         let entry = self.take_pair_entry(pair);
         self.release_anchor(entry.start);
@@ -605,6 +661,14 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> DestroyPair for AnchorBst<S, MAX_WEI
 impl<const MAX_WEIGHT: u32, S: TextSegment> PairAnchors for AnchorBst<S, MAX_WEIGHT> {
     /// Return the endpoint identities owned by a live pair without transferring ownership.
     #[inline]
+    fn try_pair_anchors(
+        &self,
+        pair: Self::Pair,
+    ) -> Result<BoundsSpan<Self::Anchor>, InvalidHandle> {
+        let pair = self.pairs.get(pair.as_usize()).ok_or(InvalidHandle)?;
+        Ok(BoundsSpan::new(pair.start, pair.end))
+    }
+
     fn pair_anchors(&self, pair: Self::Pair) -> BoundsSpan<Self::Anchor> {
         let pair = self.get_pair_entry(pair);
         BoundsSpan::new(pair.start, pair.end)
@@ -636,11 +700,11 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         SurroundingAnchors {
             left: AnchorDistance::new(
                 query.left.boundary.map(CoincidentAnchors),
-                query.left.distance,
+                TextSize::new(query.left.distance),
             ),
             right: AnchorDistance::new(
                 query.right.boundary.map(CoincidentAnchors),
-                query.right.distance,
+                TextSize::new(query.right.distance),
             ),
         }
     }
@@ -695,7 +759,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             return Box::new([]);
         }
         // Small pools and whole-document queries can use native pool iteration.
-        if self.pairs.len() <= 16 || (start == 0 && end == self.size_in::<U>()) {
+        if self.pairs.len() <= 16 || (start == 0 && end == self.size_in::<U>().raw) {
             return self.matching_pairs::<U>(|a, b| pair_within_span(start, end, a, b));
         }
         let mut matches = Vec::new();
@@ -759,10 +823,12 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
 
     /// Destroy a pair and its endpoints, or report a vacant pair handle.
     pub fn try_destroy_pair(&mut self, pair: Pair) -> Result<(), EditError> {
-        if self.pairs.get(pair.as_usize()).is_none() {
-            return Err(EditError::InvalidHandle);
-        }
-        self.destroy_pair(pair);
+        let entry = self
+            .pairs
+            .take(pair.as_usize())
+            .ok_or(EditError::InvalidHandle)?;
+        self.release_anchor(entry.start);
+        self.release_anchor(entry.end);
         Ok(())
     }
 
@@ -785,7 +851,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     /// Create anchors at checked sorted coordinates.
     pub fn try_batch_create_anchors<U: TextUnit>(
         &mut self,
-        batch: &SortedAbsolutePositionBatch<U>,
+        batch: &SortedAbsolutePositionBatch<'_, U>,
         out: &mut [Anchor],
         affinity: AnchorAffinity,
     ) -> Result<(), EditError>
@@ -797,18 +863,25 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         if out.len() < positions.len() {
             return Err(EditError::OutputTooShort);
         }
-        let mut boundaries = vec![MaybeUninit::uninit(); positions.len()];
-        self.bst.try_create_boundary_at_sorted_positions::<U>(
-            positions,
-            OutputBuffer::new(&mut boundaries),
-        )?;
-        for (anchor, boundary) in out.iter_mut().zip(boundaries) {
-            // The successful raw batch initialized one handle per position.
-            *anchor = self.acquire_anchor(
-                unsafe { boundary.assume_init() },
-                affinity,
-                AnchorUser::Direct,
-            );
+        {
+            // The two handles have the same transparent NonZeroU32 layout.
+            // Prevalidation finishes before the tree writes any output.
+            let buffer = unsafe {
+                slice::from_raw_parts_mut(
+                    out.as_mut_ptr().cast::<MaybeUninit<BoundaryHandle>>(),
+                    positions.len(),
+                )
+            };
+            self.bst
+                .try_create_boundary_at_known_sorted_positions::<U>(
+                    positions,
+                    OutputBuffer::new(buffer),
+                )?;
+        }
+        for slot in &mut out[..positions.len()] {
+            // SAFETY: A successful batch wrote one boundary into each slot.
+            let boundary = unsafe { (slot as *mut Anchor).cast::<BoundaryHandle>().read() };
+            *slot = self.acquire_anchor(boundary, affinity, AnchorUser::Direct);
         }
         Ok(())
     }
@@ -967,6 +1040,36 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             "sentinel anchors do not have stored anchor entries"
         );
         &self.anchors[anchor.as_usize()]
+    }
+
+    fn try_boundary_of(&self, anchor: Anchor) -> Result<BoundaryHandle, InvalidHandle> {
+        self.anchors
+            .get(anchor.as_usize())
+            .map(|entry| entry.boundary)
+            .ok_or(InvalidHandle)
+    }
+
+    fn shift_checked<U: TextUnit>(
+        &self,
+        at: AbsolutePosition<U>,
+        offset: TextOffset<U>,
+    ) -> Result<AbsolutePosition<U>, PositionError>
+    where
+        S::Summary: SizeIn<U>,
+    {
+        at.checked_shift(offset)
+            .filter(|at| at.raw <= self.bst.size_in::<U>())
+            .ok_or(PositionError::OutOfBounds)
+    }
+
+    fn check_row(&self, row: Row) -> Result<(), PositionError>
+    where
+        S::Summary: LineSummary,
+    {
+        if row.get() > self.bst.line_breaks() {
+            return Err(PositionError::OutOfBounds);
+        }
+        Ok(())
     }
 
     /// Return the structural boundary owned by a live, nonsentinel anchor.
@@ -1204,11 +1307,11 @@ where
             surrounding_anchors: SurroundingAnchors {
                 left: AnchorDistance::new(
                     left.left.boundary.map(CoincidentAnchors),
-                    left.left.distance,
+                    TextSize::new(left.left.distance),
                 ),
                 right: AnchorDistance::new(
                     right.right.boundary.map(CoincidentAnchors),
-                    right.right.distance,
+                    TextSize::new(right.right.distance),
                 ),
             },
             pairs: self.matching_pairs::<U>(|pair_start, pair_end| {
@@ -1224,11 +1327,11 @@ where
         SurroundingAnchors {
             left: AnchorDistance::new(
                 left.left.boundary.map(CoincidentAnchors),
-                left.left.distance,
+                TextSize::new(left.left.distance),
             ),
             right: AnchorDistance::new(
                 right.right.boundary.map(CoincidentAnchors),
-                right.right.distance,
+                TextSize::new(right.right.distance),
             ),
         }
     }
@@ -1240,6 +1343,20 @@ where
     S::Summary: SizeIn<U>,
 {
     /// Resolve the supplied position to an absolute coordinate in U.
+    fn try_resolve_position(&self, pos: T) -> Result<AbsolutePosition<U>, PositionError> {
+        let raw = match pos.into() {
+            Anchor::START_SENTINEL => 0,
+            Anchor::END_SENTINEL => self.bst.size_in::<U>(),
+            anchor => {
+                let boundary = self.try_boundary_of(anchor)?;
+                // SAFETY: This live anchor owns a reference to the cut.
+                let node = unsafe { self.bst.live_boundary_node(boundary) };
+                self.bst.resolve_boundary_node::<U>(node)
+            }
+        };
+        Ok(AbsolutePosition::new(raw))
+    }
+
     fn resolve_position(&self, pos: T) -> AbsolutePosition<U> {
         let anchor = pos.into();
         let raw = match anchor {
@@ -1262,6 +1379,15 @@ where
     S::Summary: SizeIn<U>,
 {
     /// Resolve the supplied position to an absolute coordinate in U.
+    fn try_resolve_position(
+        &self,
+        pos: AbsolutePosition<U>,
+    ) -> Result<AbsolutePosition<U>, PositionError> {
+        (pos.raw <= self.bst.size_in::<U>())
+            .then_some(pos)
+            .ok_or(PositionError::OutOfBounds)
+    }
+
     fn resolve_position(&self, pos: AbsolutePosition<U>) -> AbsolutePosition<U> {
         assert!(
             pos.raw <= self.bst.size_in::<U>(),
@@ -1277,6 +1403,13 @@ where
     S::Summary: SizeIn<U> + LineSummary,
 {
     /// Resolve the supplied position to an absolute coordinate in U.
+    fn try_resolve_position(&self, pos: LineStart) -> Result<AbsolutePosition<U>, PositionError> {
+        self.bst
+            .try_resolve_line_start::<U>(pos.row().get())
+            .map(AbsolutePosition::new)
+            .ok_or(PositionError::OutOfBounds)
+    }
+
     fn resolve_position(&self, pos: LineStart) -> AbsolutePosition<U> {
         AbsolutePosition::new(self.bst.resolve_line_start::<U>(pos.row().get()))
     }
@@ -1288,6 +1421,13 @@ where
     S::Summary: SizeIn<U> + LineSummary,
 {
     /// Resolve the supplied position to an absolute coordinate in U.
+    fn try_resolve_position(&self, pos: LineEnd) -> Result<AbsolutePosition<U>, PositionError> {
+        self.bst
+            .try_resolve_line_end::<U>(pos.row().get())
+            .map(AbsolutePosition::new)
+            .ok_or(PositionError::OutOfBounds)
+    }
+
     fn resolve_position(&self, pos: LineEnd) -> AbsolutePosition<U> {
         AbsolutePosition::new(self.bst.resolve_line_end::<U>(pos.row().get()))
     }
@@ -1298,7 +1438,7 @@ impl<S: TextSegment, U: TextUnit, const MAX_WEIGHT: u32> crate::model::TextLengt
 where
     S::Summary: SizeIn<U>,
 {
-    fn size_in(&self) -> u32 {
+    fn size_in(&self) -> TextSize<U> {
         AnchorBst::size_in::<U>(self)
     }
 }
@@ -1308,6 +1448,18 @@ impl<S: TextSegment + LineLookup<U>, U: TextUnit, const MAX_WEIGHT: u32>
 where
     S::Summary: SizeIn<U> + LineSummary,
 {
+    fn try_visit_row_starts(
+        &self,
+        rows: Range<u32>,
+        visit: impl FnMut(AbsolutePosition<U>),
+    ) -> Result<(), PositionError> {
+        if rows.start > rows.end || rows.end.saturating_sub(1) > self.bst.line_breaks() {
+            return Err(PositionError::OutOfBounds);
+        }
+        AnchorBst::visit_row_starts::<U>(self, rows, visit);
+        Ok(())
+    }
+
     fn visit_row_starts(&self, rows: Range<u32>, visit: impl FnMut(AbsolutePosition<U>)) {
         AnchorBst::visit_row_starts::<U>(self, rows, visit);
     }
@@ -1345,8 +1497,33 @@ where
     S::Summary: SizeIn<U> + LineSummary,
 {
     /// Resolve the supplied position to an absolute coordinate in U.
+    fn try_resolve_position(&self, pos: Point<U>) -> Result<AbsolutePosition<U>, PositionError> {
+        Ok(self.try_resolve_span(pos)?.end)
+    }
+
     fn resolve_position(&self, pos: Point<U>) -> AbsolutePosition<U> {
         self.resolve_span(pos).end
+    }
+
+    fn try_resolve_position_pair(
+        &self,
+        first: Point<U>,
+        second: Point<U>,
+    ) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError> {
+        if first.row == second.row {
+            let row = self.try_resolve_span(first.row)?;
+            if first.col.max(second.col).raw > row.end.raw - row.start.raw {
+                return Err(PositionError::OutOfBounds);
+            }
+            return Ok(BoundsSpan::new(
+                AbsolutePosition::new(row.start.raw + first.col.raw),
+                AbsolutePosition::new(row.start.raw + second.col.raw),
+            ));
+        }
+        Ok(BoundsSpan::new(
+            self.try_resolve_position(first)?,
+            self.try_resolve_position(second)?,
+        ))
     }
 
     fn resolve_position_pair(
@@ -1355,10 +1532,10 @@ where
         second: Point<U>,
     ) -> BoundsSpan<AbsolutePosition<U>> {
         if first.row == second.row {
-            let start = self.checked_row_start::<U>(first.row, first.col.max(second.col));
+            let start = self.checked_row_start::<U>(first.row, first.col.max(second.col).raw);
             return BoundsSpan::new(
-                AbsolutePosition::new(start + first.col),
-                AbsolutePosition::new(start + second.col),
+                AbsolutePosition::new(start + first.col.raw),
+                AbsolutePosition::new(start + second.col.raw),
             );
         }
         BoundsSpan::new(self.resolve_position(first), self.resolve_position(second))
@@ -1374,6 +1551,17 @@ where
     ///
     /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
     /// Rows exclude LF, and Point spans cover the row prefix through the column.
+    fn try_resolve_span(&self, row: Row) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError> {
+        let (start, end) = self
+            .bst
+            .try_resolve_line_bounds::<U>(row.get())
+            .ok_or(PositionError::OutOfBounds)?;
+        Ok(BoundsSpan::new(
+            AbsolutePosition::new(start),
+            AbsolutePosition::new(end),
+        ))
+    }
+
     fn resolve_span(&self, row: Row) -> BoundsSpan<AbsolutePosition<U>> {
         let (start, end) = self.bst.resolve_line_bounds::<U>(row.get());
         BoundsSpan::new(AbsolutePosition::new(start), AbsolutePosition::new(end))
@@ -1389,17 +1577,31 @@ where
     ///
     /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
     /// Rows exclude LF, and Point spans cover the row prefix through the column.
+    fn try_resolve_span(
+        &self,
+        point: Point<U>,
+    ) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError> {
+        let row = self.try_resolve_span(point.row)?;
+        if point.col.raw > row.end.raw - row.start.raw {
+            return Err(PositionError::OutOfBounds);
+        }
+        Ok(BoundsSpan::new(
+            row.start,
+            AbsolutePosition::new(row.start.raw + point.col.raw),
+        ))
+    }
+
     fn resolve_span(&self, point: Point<U>) -> BoundsSpan<AbsolutePosition<U>> {
-        let start = self.checked_row_start::<U>(point.row, point.col);
+        let start = self.checked_row_start::<U>(point.row, point.col.raw);
         BoundsSpan::new(
             AbsolutePosition::new(start),
-            AbsolutePosition::new(start + point.col),
+            AbsolutePosition::new(start + point.col.raw),
         )
     }
 
     /// Return the unsigned span length in U. Offset-based forms can compute it without resolving their base.
     fn resolve_span_size(&self, point: Point<U>) -> TextSize<U> {
-        TextSize::new(point.col)
+        point.col
     }
 }
 
@@ -1407,10 +1609,46 @@ impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
     PositionResolution<Extent<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
+    S::Summary: SizeIn<U>,
 {
     /// Resolve the supplied position to an absolute coordinate in U.
+    fn try_resolve_position(
+        &self,
+        pos: Extent<P, U>,
+    ) -> Result<AbsolutePosition<U>, PositionError> {
+        self.shift_checked(self.try_resolve_position(pos.base)?, pos.offset)
+    }
+
     fn resolve_position(&self, pos: Extent<P, U>) -> AbsolutePosition<U> {
         offset_position(self.resolve_position(pos.base), pos.offset.raw)
+    }
+
+    fn try_resolve_position_pair(
+        &self,
+        first: Extent<P, U>,
+        second: Extent<P, U>,
+    ) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError> {
+        if first.base == second.base {
+            let base = self.try_resolve_position(first.base)?;
+            let size = self.bst.size_in::<U>();
+            let shift = |offset| {
+                base.checked_shift(offset)
+                    .filter(|at| at.raw <= size)
+                    .ok_or(PositionError::OutOfBounds)
+            };
+            let start = shift(first.offset)?;
+            let end = if first.offset == second.offset {
+                start
+            } else {
+                shift(second.offset)?
+            };
+            return Ok(BoundsSpan::new(start, end));
+        }
+        let resolve = <Self as PositionResolution<Extent<P, U>, U>>::try_resolve_position;
+        Ok(BoundsSpan::new(
+            resolve(self, first)?,
+            resolve(self, second)?,
+        ))
     }
 
     fn resolve_position_pair(
@@ -1439,6 +1677,13 @@ where
     ///
     /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
     /// Rows exclude LF, and Point spans cover the row prefix through the column.
+    fn try_resolve_span(
+        &self,
+        span: BoundsSpan<P>,
+    ) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError> {
+        self.try_resolve_position_pair(span.start, span.end)
+    }
+
     fn resolve_span(&self, span: BoundsSpan<P>) -> BoundsSpan<AbsolutePosition<U>> {
         self.resolve_position_pair(span.start, span.end)
     }
@@ -1453,6 +1698,14 @@ where
     ///
     /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
     /// Rows exclude LF, and Point spans cover the row prefix through the column.
+    fn try_resolve_span(
+        &self,
+        span: Pair,
+    ) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError> {
+        let span = self.try_pair_anchors(span)?;
+        self.try_resolve_position_pair(span.start, span.end)
+    }
+
     fn resolve_span(&self, span: Pair) -> BoundsSpan<AbsolutePosition<U>> {
         self.resolve_span(self.pair_anchors(span))
     }
@@ -1462,25 +1715,34 @@ impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
     SpanResolution<Extent<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
+    S::Summary: SizeIn<U>,
 {
     /// Resolve both endpoints in U, preserving their representation's direction.
     ///
     /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
     /// Rows exclude LF, and Point spans cover the row prefix through the column.
+    fn try_resolve_span(
+        &self,
+        span: Extent<P, U>,
+    ) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError> {
+        let start = self.try_resolve_position(span.base)?;
+        Ok(BoundsSpan::new(
+            start,
+            self.shift_checked(start, span.offset)?,
+        ))
+    }
+
     fn resolve_span(&self, span: Extent<P, U>) -> BoundsSpan<AbsolutePosition<U>> {
         let start = self.resolve_position(span.base);
-        let end = AbsolutePosition::new(
-            start
-                .raw
-                .checked_add_signed(span.offset.raw)
-                .expect("position is out of bounds"),
-        );
+        let end = start
+            .checked_shift(span.offset)
+            .expect("position is out of bounds");
         BoundsSpan::new(start, end)
     }
 
     /// Return the unsigned span length in U. Offset-based forms can compute it without resolving their base.
     fn resolve_span_size(&self, span: Extent<P, U>) -> TextSize<U> {
-        TextSize::new(span.offset.raw.unsigned_abs())
+        span.size()
     }
 }
 
@@ -1488,24 +1750,30 @@ impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
     SpanResolution<OffsetSpan<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
+    S::Summary: SizeIn<U>,
 {
     /// Resolve both endpoints in U, preserving their representation's direction.
     ///
     /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
     /// Rows exclude LF, and Point spans cover the row prefix through the column.
+    fn try_resolve_span(
+        &self,
+        span: OffsetSpan<P, U>,
+    ) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError> {
+        let base = self.try_resolve_position(span.base)?;
+        Ok(BoundsSpan::new(
+            self.shift_checked(base, span.start)?,
+            self.shift_checked(base, span.end)?,
+        ))
+    }
+
     fn resolve_span(&self, span: OffsetSpan<P, U>) -> BoundsSpan<AbsolutePosition<U>> {
         let base = self.resolve_position(span.base);
         BoundsSpan::new(
-            AbsolutePosition::new(
-                base.raw
-                    .checked_add_signed(span.start.raw)
-                    .expect("position is out of bounds"),
-            ),
-            AbsolutePosition::new(
-                base.raw
-                    .checked_add_signed(span.end.raw)
-                    .expect("position is out of bounds"),
-            ),
+            base.checked_shift(span.start)
+                .expect("position is out of bounds"),
+            base.checked_shift(span.end)
+                .expect("position is out of bounds"),
         )
     }
 
@@ -1519,6 +1787,24 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> PositionOperations<Anchor>
     for AnchorBst<S, MAX_WEIGHT>
 {
     /// Compare document coordinates; handle identities must not be used as positional ordering.
+    fn try_compare_pos(&mut self, p1: Anchor, p2: Anchor) -> Result<cmp::Ordering, PositionError> {
+        let first = (!p1.is_sentinel())
+            .then(|| self.try_boundary_of(p1))
+            .transpose()?;
+        let second = (!p2.is_sentinel())
+            .then(|| self.try_boundary_of(p2))
+            .transpose()?;
+        if let (Some(first), Some(second)) = (first, second) {
+            // SAFETY: Both cuts are retained by the checked anchors.
+            return Ok(unsafe {
+                self.bst
+                    .live_boundary_node(first)
+                    .cmp(&self.bst.live_boundary_node(second))
+            });
+        }
+        Ok(self.compare_pos(p1, p2))
+    }
+
     fn compare_pos(&mut self, p1: Anchor, p2: Anchor) -> cmp::Ordering {
         if p1 == p2 {
             return cmp::Ordering::Equal;
@@ -1542,8 +1828,21 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> PositionOperations<Anchor>
 
 impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> PositionOperations<AbsolutePosition<U>>
     for AnchorBst<S, MAX_WEIGHT>
+where
+    S::Summary: SizeIn<U>,
 {
     /// Compare document coordinates; handle identities must not be used as positional ordering.
+    fn try_compare_pos(
+        &mut self,
+        p1: AbsolutePosition<U>,
+        p2: AbsolutePosition<U>,
+    ) -> Result<cmp::Ordering, PositionError> {
+        Ok(self
+            .try_resolve_position(p1)?
+            .raw
+            .cmp(&self.try_resolve_position(p2)?.raw))
+    }
+
     fn compare_pos(&mut self, p1: AbsolutePosition<U>, p2: AbsolutePosition<U>) -> cmp::Ordering {
         p1.raw.cmp(&p2.raw)
     }
@@ -1553,8 +1852,19 @@ impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
     PositionOperations<Extent<P, U>> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
+    S::Summary: SizeIn<U>,
 {
     /// Compare document coordinates; handle identities must not be used as positional ordering.
+    fn try_compare_pos(
+        &mut self,
+        p1: Extent<P, U>,
+        p2: Extent<P, U>,
+    ) -> Result<cmp::Ordering, PositionError> {
+        let positions =
+            <Self as PositionResolution<Extent<P, U>, U>>::try_resolve_position_pair(self, p1, p2)?;
+        Ok(positions.start.raw.cmp(&positions.end.raw))
+    }
+
     fn compare_pos(&mut self, p1: Extent<P, U>, p2: Extent<P, U>) -> cmp::Ordering {
         if p1.base == p2.base {
             return p1.offset.raw.cmp(&p2.offset.raw);
@@ -1697,6 +2007,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
     SpanOperations<OffsetSpan<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
+    S::Summary: SizeIn<U>,
 {
     /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
     fn resolve_intersection(
@@ -1788,6 +2099,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
     SpanOperations<Extent<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
+    S::Summary: SizeIn<U>,
 {
     /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
     fn resolve_intersection(
@@ -1795,18 +2107,12 @@ where
         s1: Extent<P, U>,
         s2: Extent<P, U>,
     ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
-        self.resolve_intersection(
-            OffsetSpan::new(s1.base, TextOffset::new(0), s1.offset),
-            OffsetSpan::new(s2.base, TextOffset::new(0), s2.offset),
-        )
+        self.resolve_intersection(OffsetSpan::from(s1), OffsetSpan::from(s2))
     }
 
     /// Return the intersection length, using zero for empty or disjoint spans.
     fn intersection_size(&mut self, s1: Extent<P, U>, s2: Extent<P, U>) -> TextSize<U> {
-        self.intersection_size(
-            OffsetSpan::new(s1.base, TextOffset::new(0), s1.offset),
-            OffsetSpan::new(s2.base, TextOffset::new(0), s2.offset),
-        )
+        self.intersection_size(OffsetSpan::from(s1), OffsetSpan::from(s2))
     }
 
     /// Return a contiguous normalized union, or None for disjoint nonempty spans.
@@ -1818,18 +2124,12 @@ where
         s1: Extent<P, U>,
         s2: Extent<P, U>,
     ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
-        self.resolve_union(
-            OffsetSpan::new(s1.base, TextOffset::new(0), s1.offset),
-            OffsetSpan::new(s2.base, TextOffset::new(0), s2.offset),
-        )
+        self.resolve_union(OffsetSpan::from(s1), OffsetSpan::from(s2))
     }
 
     /// Return the contiguous union length, or zero when no contiguous union exists.
     fn union_size(&mut self, s1: Extent<P, U>, s2: Extent<P, U>) -> TextSize<U> {
-        self.union_size(
-            OffsetSpan::new(s1.base, TextOffset::new(0), s1.offset),
-            OffsetSpan::new(s2.base, TextOffset::new(0), s2.offset),
-        )
+        self.union_size(OffsetSpan::from(s1), OffsetSpan::from(s2))
     }
 }
 
@@ -1860,6 +2160,23 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> CreateAnchor<Anchor> for AnchorBst<S
     /// A sentinel materializes a document-edge boundary instead. Neither case requires
     /// unit-specific size or conversion traits; the supplied affinity belongs to the
     /// new anchor independently of the original.
+    fn try_create_anchor(
+        &mut self,
+        pos: Anchor,
+        affinity: AnchorAffinity,
+    ) -> Result<Anchor, AnchorCreationError> {
+        let boundary = match pos {
+            Anchor::START_SENTINEL => self.bst.try_create_endpoint_boundary::<Left>()?,
+            Anchor::END_SENTINEL => self.bst.try_create_endpoint_boundary::<Right>()?,
+            _ => {
+                let boundary = self.try_boundary_of(pos)?;
+                self.bst.try_retain_boundary(boundary)?;
+                boundary
+            }
+        };
+        Ok(self.acquire_anchor(boundary, affinity, AnchorUser::Direct))
+    }
+
     fn create_anchor(&mut self, pos: Anchor, affinity: AnchorAffinity) -> Anchor {
         let boundary = match pos {
             Anchor::START_SENTINEL => self.bst.create_endpoint_boundary::<Left>(),
@@ -1884,6 +2201,14 @@ where
     ///
     /// The coordinate must be within the document and convert to a valid byte split
     /// position. An existing cut is retained instead of creating a duplicate cut.
+    fn try_create_anchor(
+        &mut self,
+        pos: AbsolutePosition<U>,
+        affinity: AnchorAffinity,
+    ) -> Result<Anchor, AnchorCreationError> {
+        AnchorBst::try_create_anchor(self, pos, affinity).map_err(Into::into)
+    }
+
     fn create_anchor(&mut self, pos: AbsolutePosition<U>, affinity: AnchorAffinity) -> Anchor {
         let boundary = self.create_boundary_from_origin::<U>((None, i64::from(pos.raw)));
         self.acquire_anchor(boundary, affinity, AnchorUser::Direct)
@@ -1894,12 +2219,22 @@ impl<const MAX_WEIGHT: u32, S: BytePosition<U>, P: QueryOrigin<S, U, MAX_WEIGHT>
     CreateAnchor<Extent<P, U>> for AnchorBst<S, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U>,
+    Self: PositionResolution<P, U>,
 {
     /// Create an anchor at the displaced position in U.
     ///
     /// Anchor-relative bases retain finger navigation through a boundary session.
     /// A zero displacement retains the base cut; unanchored document endpoints are
     /// created through the absolute path.
+    fn try_create_anchor(
+        &mut self,
+        pos: Extent<P, U>,
+        affinity: AnchorAffinity,
+    ) -> Result<Anchor, AnchorCreationError> {
+        let at = <Self as PositionResolution<Extent<P, U>, U>>::try_resolve_position(self, pos)?;
+        AnchorBst::try_create_anchor(self, at, affinity).map_err(Into::into)
+    }
+
     fn create_anchor(&mut self, pos: Extent<P, U>, affinity: AnchorAffinity) -> Anchor {
         let origin = pos.query_origin(self);
         let boundary = self.create_boundary_from_origin::<U>(origin);
@@ -1916,6 +2251,11 @@ macro_rules! resolved_anchor_creation {
             S::Summary: SizeIn<$unit>,
         {
             /// Resolve the line or point input once, then create its anchor at that absolute coordinate.
+            fn try_create_anchor(&mut self, pos: $position, affinity: AnchorAffinity) -> Result<Anchor, AnchorCreationError> {
+                let at = self.try_resolve_position(pos)?;
+                AnchorBst::try_create_anchor(self, at, affinity).map_err(Into::into)
+            }
+
             fn create_anchor(&mut self, pos: $position, affinity: AnchorAffinity) -> Anchor {
                 let position = self.resolve_position(pos);
                 self.create_anchor(position, affinity)
@@ -1929,16 +2269,16 @@ resolved_anchor_creation!(LineEnd, ByteUnit);
 resolved_anchor_creation!(Point<U>, U, U: TextUnit);
 
 impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition>
-    BatchCreateAnchors<PositionArrayBatch<P>> for AnchorBst<S, MAX_WEIGHT>
+    BatchCreateAnchors<PositionSliceBatch<'_, P>> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: CreateAnchor<P>,
 {
 }
 
-impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
-    BatchCreateAnchors<ExtentBatch<P, U>> for AnchorBst<S, MAX_WEIGHT>
+impl<const MAX_WEIGHT: u32, S: TextSegment, B: TextPositionBatch, U: TextUnit>
+    BatchCreateAnchors<ExtentBatch<B, U>> for AnchorBst<S, MAX_WEIGHT>
 where
-    Self: CreateAnchor<Extent<P, U>>,
+    Self: CreateAnchor<Extent<B::Member, U>>,
 {
 }
 
@@ -1951,6 +2291,22 @@ where
     ///
     /// Both newly created anchors transfer to pair ownership. In particular, anchor
     /// bounds only retain existing boundaries and require no unit-specific capabilities.
+    fn try_create_pair(
+        &mut self,
+        span: BoundsSpan<P>,
+        affinity: PairAffinity,
+    ) -> Result<Pair, AnchorCreationError> {
+        let (start_affinity, end_affinity) = affinity.anchors();
+        let start = CreateAnchor::<P>::try_create_anchor(self, span.start, start_affinity)?;
+        match CreateAnchor::<P>::try_create_anchor(self, span.end, end_affinity) {
+            Ok(end) => Ok(self.own_pair(start, end)),
+            Err(error) => {
+                self.release_anchor(start);
+                Err(error)
+            }
+        }
+    }
+
     fn create_pair(&mut self, span: BoundsSpan<P>, affinity: PairAffinity) -> Pair {
         let (start_affinity, end_affinity) = affinity.anchors();
         let start = self.create_anchor(span.start, start_affinity);
@@ -1975,6 +2331,11 @@ macro_rules! resolved_pair_creation {
             ///
             /// OffsetSpan and Extent evaluate their base once rather than resolving a base
             /// independently for each offset.
+            fn try_create_pair(&mut self, span: $span, affinity: PairAffinity) -> Result<Pair, AnchorCreationError> {
+                let bounds = self.try_resolve_span(span)?;
+                AnchorBst::try_create_pair(self, bounds, affinity).map_err(Into::into)
+            }
+
             fn create_pair(&mut self, span: $span, affinity: PairAffinity) -> Pair {
                 // Resolve OffsetSpan and Extent once before either endpoint is created.
                 let bounds = self.resolve_span(span);
@@ -1994,6 +2355,15 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> CreatePair<Pair> for AnchorBst<S, MA
     ///
     /// The new pair owns new anchors with the supplied affinity; no unit-specific
     /// resolution or conversion is needed.
+    fn try_create_pair(
+        &mut self,
+        pair: Pair,
+        affinity: PairAffinity,
+    ) -> Result<Pair, AnchorCreationError> {
+        let endpoints = self.try_pair_anchors(pair)?;
+        CreatePair::<BoundsSpan<Anchor>>::try_create_pair(self, endpoints, affinity)
+    }
+
     fn create_pair(&mut self, pair: Pair, affinity: PairAffinity) -> Pair {
         self.create_pair(self.pair_anchors(pair), affinity)
     }
@@ -2138,22 +2508,50 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         if position > size {
             return Err(EditError::OutOfBounds);
         }
+        self.try_insert_segment_in_bounds::<U, false>(position, inserted, size)
+    }
+
+    // The caller has checked position against the current size in U.
+    fn try_insert_segment_in_bounds<U: TextUnit, const VALIDATED_BYTES: bool>(
+        &mut self,
+        position: u32,
+        inserted: S,
+        size: u32,
+    ) -> Result<(), EditError>
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
         let summary = inserted.summary();
         let inserted_size = summary.size_in();
-        size.checked_add(inserted_size)
-            .ok_or(EditError::SizeOverflow)?;
+        if !VALIDATED_BYTES {
+            size.checked_add(inserted_size)
+                .ok_or(EditError::SizeOverflow)?;
+        }
         let site = self.bst.locate_insertion::<U>(position);
         if inserted_size == 0 {
-            if let InsertionSite::Leaf(node, local) = site {
+            if !VALIDATED_BYTES && let InsertionSite::Leaf(node, local) = site {
                 self.bst.leaf_byte_position::<U>(node, local)?;
             }
             return Ok(());
         }
-        self.bst.check_byte_growth(summary.size())?;
+        if !VALIDATED_BYTES {
+            self.bst.check_byte_growth(summary.size())?;
+        }
         let (node, boundary) = match site {
             InsertionSite::Cut(node, boundary) => (node, boundary),
             InsertionSite::Leaf(node, local) => {
-                self.bst.try_insert_at_leaf::<U>(node, local, inserted)?;
+                if VALIDATED_BYTES {
+                    self.bst.replace_leaf_bytes(
+                        LeafEdit {
+                            leaf: node,
+                            bytes: local..local,
+                        },
+                        Some(inserted),
+                    );
+                } else {
+                    self.bst.try_insert_at_leaf::<U>(node, local, inserted)?;
+                }
                 return self.bst.normalize_storage();
             }
         };
@@ -2211,8 +2609,8 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         empty: impl Fn() -> S,
     ) -> Result<(), EditError>
     where
-        S: BytePosition<U>,
-        S::Summary: SizeIn<U>,
+        S: BytePosition<U> + BytePosition<ByteUnit>,
+        S::Summary: SizeIn<U> + SizeIn<ByteUnit>,
     {
         if start == end {
             return self.try_insert_segment_at::<U>(start, replacement);
@@ -2227,15 +2625,16 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             .leaf_for_replacement::<U>(start, end, &keep_start)
             .map(|(leaf, prefix)| self.bst.checked_leaf_edit::<U>(leaf, prefix, start, end))
             .transpose()?;
-        let removed_bytes = match &edit {
-            Some(edit) => edit.bytes.end - edit.bytes.start,
+        let (first, last, removed_bytes) = match &edit {
+            Some(edit) => (0, 0, edit.bytes.end - edit.bytes.start),
             None => {
-                let first = self.bst.checked_byte_position::<U>(start)?;
-                self.bst.checked_byte_position::<U>(end)? - first
+                let first = self.bst.byte_position_in_bounds::<U>(start)?;
+                let last = self.bst.byte_position_in_bounds::<U>(end)?;
+                (first, last, last - first)
             }
         };
         let summary = replacement.summary();
-        let inserted_size = summary.size_in();
+        let inserted_size = SizeIn::<U>::size_in(&summary);
         (size - (end - start))
             .checked_add(inserted_size)
             .ok_or(EditError::SizeOverflow)?;
@@ -2245,8 +2644,13 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
                 .replace_leaf_bytes(edit, (inserted_size != 0).then_some(replacement));
             return self.bst.normalize_storage();
         }
-        self.try_delete_segment_range::<U>(start, end, empty)?;
-        self.try_insert_segment_at::<U>(start, replacement)
+        let bytes = self.bst.byte_len();
+        self.try_delete_segment_in_bounds::<ByteUnit, true>(first, last, bytes, empty)?;
+        self.try_insert_segment_in_bounds::<ByteUnit, true>(
+            first,
+            replacement,
+            bytes - removed_bytes,
+        )
     }
 
     pub(crate) fn try_replace_segment_ranges<U: TextUnit>(
@@ -2256,8 +2660,8 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         empty: impl Fn() -> S,
     ) -> Result<(), EditError>
     where
-        S: BytePosition<U> + Clone,
-        S::Summary: SizeIn<U>,
+        S: BytePosition<U> + BytePosition<ByteUnit> + Clone,
+        S::Summary: SizeIn<U> + SizeIn<ByteUnit>,
     {
         ranges.sort_unstable();
         let original_size = self.bst.size_in::<U>();
@@ -2265,7 +2669,8 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         let mut size = original_size;
         let mut bytes = self.bst.byte_len();
         let mut after = original_size;
-        for &(start, end) in ranges.iter().rev() {
+        for range in ranges.iter_mut().rev() {
+            let (start, end) = *range;
             if start > end || end > original_size {
                 return Err(EditError::OutOfBounds);
             }
@@ -2273,21 +2678,28 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
                 return Err(EditError::OverlappingEdits);
             }
             after = start;
-            let first = self.bst.checked_byte_position::<U>(start)?;
+            let first = self.bst.byte_position_in_bounds::<U>(start)?;
             let last = if start == end {
                 first
             } else {
-                self.bst.checked_byte_position::<U>(end)?
+                self.bst.byte_position_in_bounds::<U>(end)?
             };
             size = (size - (end - start))
-                .checked_add(summary.size_in())
+                .checked_add(SizeIn::<U>::size_in(&summary))
                 .ok_or(EditError::SizeOverflow)?;
             bytes = (bytes - (last - first))
                 .checked_add(summary.size())
                 .ok_or(EditError::SizeOverflow)?;
+            *range = (first, last);
         }
-        let insert = summary.size_in() != 0;
-        self.apply_segment_ranges::<U>(&ranges, replacement, insert, summary.size(), empty)
+        let insert = SizeIn::<U>::size_in(&summary) != 0;
+        self.apply_segment_ranges::<ByteUnit, true>(
+            &ranges,
+            replacement,
+            insert,
+            summary.size(),
+            empty,
+        )
     }
 
     fn check_replacement_bytes(&self, removed: u32, inserted: u32) -> Result<(), EditError> {
@@ -2377,7 +2789,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         if replacement_size == 0 {
             ranges.retain(|&(start, end)| start != end);
         }
-        self.apply_segment_ranges::<U>(
+        self.apply_segment_ranges::<U, false>(
             &ranges,
             replacement,
             replacement_size != 0,
@@ -2387,7 +2799,9 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         .unwrap_or_else(|error| panic!("{error}"));
     }
 
-    fn apply_segment_ranges<U: TextUnit>(
+    // VALIDATED_BYTES means U is ByteUnit and preflight already checked every
+    // split and each intermediate size in right-to-left execution order.
+    fn apply_segment_ranges<U: TextUnit, const VALIDATED_BYTES: bool>(
         &mut self,
         mut ranges: &[(u32, u32)],
         replacement: S,
@@ -2404,7 +2818,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         while !ranges.is_empty() {
             let keep_start = preserves_start_cut(&self.anchors, &self.coincident_anchors);
             self.bst
-                .plan_leaf_edits::<U>(ranges, &mut edits, &keep_start);
+                .plan_leaf_edits::<U, VALIDATED_BYTES>(ranges, &mut edits, &keep_start);
             ranges = &ranges[..ranges.len() - edits.len()];
             if !edits.is_empty() {
                 let inserted = if !insert {
@@ -2414,7 +2828,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
                 } else {
                     replacement.clone()
                 };
-                self.bst.replace_leaf_edits(
+                self.bst.replace_leaf_edits::<VALIDATED_BYTES>(
                     &edits,
                     inserted,
                     if insert { inserted_bytes } else { 0 },
@@ -2429,8 +2843,18 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
                 } else {
                     replacement.as_ref().unwrap().clone()
                 };
-                self.try_delete_segment_range::<U>(start, end, &empty)?;
-                self.try_insert_segment_at::<U>(start, inserted)?;
+                if VALIDATED_BYTES {
+                    let size = self.bst.byte_len();
+                    self.try_delete_segment_in_bounds::<U, true>(start, end, size, &empty)?;
+                    self.try_insert_segment_in_bounds::<U, true>(
+                        start,
+                        inserted,
+                        size - (end - start),
+                    )?;
+                } else {
+                    self.try_delete_segment_range::<U>(start, end, &empty)?;
+                    self.try_insert_segment_at::<U>(start, inserted)?;
+                }
                 ranges = remaining;
             }
         }
@@ -2467,10 +2891,24 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         if start > end || end > size {
             return Err(EditError::OutOfBounds);
         }
+        self.try_delete_segment_in_bounds::<U, false>(start, end, size, empty)
+    }
+
+    fn try_delete_segment_in_bounds<U: TextUnit, const VALIDATED_BYTES: bool>(
+        &mut self,
+        start: u32,
+        end: u32,
+        size: u32,
+        empty: impl Fn() -> S,
+    ) -> Result<(), EditError>
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
         if start == end {
             return Ok(());
         }
-        let (left, right) = match self.bst.locate_deletion::<U>(start, end)? {
+        let (left, right) = match self.bst.locate_deletion::<U, VALIDATED_BYTES>(start, end)? {
             DeletionSite::Leaf(edit) if end - start < size => {
                 self.bst.replace_leaf_bytes(edit, None);
                 return Ok(());
@@ -2574,7 +3012,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             }
         }
         self.bst
-            .delete_range::<U>(start, end, seam, &released, empty);
+            .delete_range::<U, VALIDATED_BYTES>(start, end, seam, &released, empty);
         Ok(())
     }
 }
@@ -2630,17 +3068,38 @@ resolved_query_span!(Point<U>);
 
 impl<const MAX_WEIGHT: u32, S: TextSegment> PositionOperations<LineStart>
     for AnchorBst<S, MAX_WEIGHT>
+where
+    S::Summary: LineSummary,
 {
     /// Compare document coordinates; handle identities must not be used as positional ordering.
+    fn try_compare_pos(
+        &mut self,
+        first: LineStart,
+        second: LineStart,
+    ) -> Result<cmp::Ordering, PositionError> {
+        self.check_row(first.row().max(second.row()))?;
+        Ok(self.compare_pos(first, second))
+    }
+
     fn compare_pos(&mut self, first: LineStart, second: LineStart) -> cmp::Ordering {
         first.row().cmp(&second.row())
     }
 }
 
-impl<const MAX_WEIGHT: u32, S: TextSegment> PositionOperations<LineEnd>
-    for AnchorBst<S, MAX_WEIGHT>
+impl<const MAX_WEIGHT: u32, S: TextSegment> PositionOperations<LineEnd> for AnchorBst<S, MAX_WEIGHT>
+where
+    S::Summary: LineSummary,
 {
     /// Compare document coordinates; handle identities must not be used as positional ordering.
+    fn try_compare_pos(
+        &mut self,
+        first: LineEnd,
+        second: LineEnd,
+    ) -> Result<cmp::Ordering, PositionError> {
+        self.check_row(first.row().max(second.row()))?;
+        Ok(self.compare_pos(first, second))
+    }
+
     fn compare_pos(&mut self, first: LineEnd, second: LineEnd) -> cmp::Ordering {
         first.row().cmp(&second.row())
     }
@@ -2648,8 +3107,20 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> PositionOperations<LineEnd>
 
 impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> PositionOperations<Point<U>>
     for AnchorBst<S, MAX_WEIGHT>
+where
+    S: LineLookup<U>,
+    S::Summary: SizeIn<U> + LineSummary,
 {
     /// Compare document coordinates; handle identities must not be used as positional ordering.
+    fn try_compare_pos(
+        &mut self,
+        first: Point<U>,
+        second: Point<U>,
+    ) -> Result<cmp::Ordering, PositionError> {
+        let positions = self.try_resolve_position_pair(first, second)?;
+        Ok(positions.start.raw.cmp(&positions.end.raw))
+    }
+
     fn compare_pos(&mut self, first: Point<U>, second: Point<U>) -> cmp::Ordering {
         first
             .row
@@ -2747,13 +3218,16 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         if row != first.end.row || row != second.start.row || row != second.end.row {
             return self.absolute_bounds_operation(first, second, operation);
         }
-        let a = (first.start.col, first.end.col);
-        let b = (second.start.col, second.end.col);
+        let a = (first.start.col.raw, first.end.col.raw);
+        let b = (second.start.col.raw, second.end.col.raw);
         let result = operation.apply(a, b);
         // Validate every input even if the intersection or union is empty.
         let max = a.0.max(a.1).max(b.0).max(b.1);
         let origin = self
-            .resolve_span(BoundsSpan::new(Point::new(row, 0), Point::new(row, max)))
+            .resolve_span(BoundsSpan::new(
+                Point::new(row, TextSize::zero()),
+                Point::new(row, TextSize::new(max)),
+            ))
             .start
             .raw;
         let (start, end) = result?;
@@ -2856,7 +3330,8 @@ where
     ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
         if first.row == second.row {
             let col = first.col.min(second.col);
-            return (col != 0).then(|| self.resolve_span(Point::new(first.row, col)));
+            return (col != TextSize::zero())
+                .then(|| self.resolve_span(Point::new(first.row, col)));
         }
         let first = self.resolve_span(first);
         let second = self.resolve_span(second);
@@ -2866,7 +3341,7 @@ where
     /// Return the intersection length, using zero for empty or disjoint spans.
     fn intersection_size(&mut self, first: Point<U>, second: Point<U>) -> TextSize<U> {
         if first.row == second.row {
-            return TextSize::new(first.col.min(second.col));
+            return first.col.min(second.col);
         }
         let first = self.resolve_span(first);
         let second = self.resolve_span(second);
@@ -2893,7 +3368,7 @@ where
     /// Return the contiguous union length, or zero when no contiguous union exists.
     fn union_size(&mut self, first: Point<U>, second: Point<U>) -> TextSize<U> {
         if first.row == second.row {
-            return TextSize::new(first.col.max(second.col));
+            return first.col.max(second.col);
         }
         let first = self.resolve_span(first);
         let second = self.resolve_span(second);

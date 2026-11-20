@@ -1,5 +1,12 @@
 # Texist benchmarks
 
+To reproduce the release report, run all three timing targets, then profile
+their memory separately. Run this from the repository root.
+
+```fish
+mkdir -p benchmarks && cargo bench --locked --manifest-path texist/Cargo.toml --bench rope-only --bench editor-session-rope --bench editor-session-anchor -- --noplot --color never > benchmarks/timing-results.txt && cargo bench --locked --manifest-path texist/Cargo.toml --features bench-memory --bench rope-only --bench editor-session-rope --bench editor-session-anchor -- --profile-memory > benchmarks/memory-results.txt
+```
+
 ## Rope storage
 
 The `rope-only` target compares `SumTreeRope`, `RopeBst2D`,
@@ -18,7 +25,8 @@ mkdir -p benchmarks && cargo bench --locked --manifest-path texist/Cargo.toml --
 The `editor-session-rope` target replays deterministic editing sessions
 over mutable Unicode source files. The `texist_rope_bst` lane uses `RopeBst2D`
 and editor-core 0.4.1 uses its rope-backed `LineIndex` and `TextAnchor` values.
-The `texist_sumtree_chunked_apl` lane pairs `SumTreeRope` with Chunked APL.
+The `texist_sumtree_local_apl` lane uses `LeafAplSumTreeRope`, which stores
+packed anchors in each text leaf and caps leaves at 2 KiB.
 The adapters produce the same text, selections, fold ranges, diagnostics and
 viewport positions. The workload measures positional state and viewport
 preparation. It supplies editor commands and derived feature positions as
@@ -39,37 +47,31 @@ and assembles viewport snapshots.
 The reference editor validates those results in both suites. Text content
 and Unicode index validation apply to the rope suite.
 
-Run the full matrix from the repository root. Each target has 14 replay
-configurations. The rope target has 57 measurements and the anchor target has
-54, including setup and uncached feature reads.
+Time either full session matrix from the repository root. Each target has
+14 replay configurations.
 
 ```bash
 mkdir -p benchmarks
 cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope -- \
-  --color never > benchmarks/editor-session-rope-results.txt
+  --noplot --color never > benchmarks/editor-session-rope-results.txt
 cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-anchor -- \
-  --color never > benchmarks/editor-session-anchor-results.txt
+  --noplot --color never > benchmarks/editor-session-anchor-results.txt
 ```
 
-Each file contains fixture sizes and Criterion measurements. Compilation and
-progress messages stay on the terminal. Criterion uses the optimized bench
-profile with 10 samples, a one-second warm-up, and a three-second target
-measurement time per case. It also writes samples and reports to
-`texist/target/criterion/` with Cargo's default target directory. `TEXIST_SESSION_CASE` selects one
-named case and `TEXIST_VIEWPORT_LINES` configures the viewport (default 60).
-Use the same viewport in runs you want to compare.
+Each file contains fixture sizes and Criterion timing measurements.
+`TEXIST_SESSION_CASE` selects one named case and `TEXIST_VIEWPORT_LINES`
+configures the viewport (default 60). Use the same viewport in runs you want
+to compare.
 
-### Focused edit benchmarks
+### Focused timing
 
-Run these commands sequentially from the repository root. The structural
-sessions exercise BST range deletion. The filtered coding session measures
-local chunked APL edits.
-
-```bash
-env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope -- 'editor-session-rope/structural_medium/'
-env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-anchor -- 'editor-session-anchor/structural_medium/'
-env TEXIST_SESSION_CASE=coding_medium_persistent cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-anchor -- texist_chunked_apl
+```fish
+env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope -- --noplot --color never > benchmarks/editor-session-rope-structural-results.txt
 ```
+
+Criterion uses 10 samples, a one-second warm-up, and a three-second target
+measurement time per case. It writes samples to `texist/target/criterion/`
+with Cargo's default target directory.
 
 ### Validation and profiling
 
@@ -134,7 +136,7 @@ scalar caret and selection offsets, which follow edits without creating or
 removing anchors.
 
 The BST adapters create initial anchors with sorted subdivision. The
-SumTree/Chunked APL adapter creates them in a batch in byte coordinates.
+LeafApl adapter creates them in a batch in byte coordinates.
 Both Texist rope adapters visit adjacent row starts together and apply
 rename transactions through their batch edit APIs.
 Editor-core retains its `LineIndex` through all edits and updates sorted
@@ -160,9 +162,30 @@ separately for the three default sessions. Each target's
 endpoints of the 20 large-file navigation features directly through each
 backend. Each iteration reads 100 endpoints with the application position
 cache bypassed.
-The rope target also times the same endpoints as separate Chunked APL
-anchor-to-byte and sum tree byte-to-scalar stages. A third measurement
-converts fold and diagnostic endpoints in pairs.
+
+## Memory profiling
+
+Enable memory profiling with `--features bench-memory` and `--profile-memory`.
+From the repository root, create the output directory with `mkdir -p benchmarks`.
+This command profiles all three targets.
+
+```bash
+cargo bench --locked --manifest-path texist/Cargo.toml --features bench-memory --bench rope-only --bench editor-session-rope --bench editor-session-anchor -- --profile-memory > benchmarks/memory-results.txt
+```
+
+Each `MEMORY` row reports live bytes at the end of the phase, peak live bytes,
+total bytes requested, and successful allocation calls. The operation phase
+starts with setup's live bytes and resets the allocation totals. Reallocations
+count as a request for the full new size and a release of the old size. These
+are requested heap bytes on the benchmark thread. They exclude allocator
+overhead, stack memory, and process RSS. Omit the feature for regular timings.
+
+To profile one target, pass only its `--bench` flag. For either editor
+session target, use `TEXIST_SESSION_CASE` to select one case.
+
+```fish
+env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --features bench-memory --bench editor-session-rope -- --profile-memory > benchmarks/editor-session-rope-structural-memory.txt
+```
 
 ## Reading the results
 

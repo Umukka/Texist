@@ -1,10 +1,7 @@
 use texist::{
-    anchor::{
-        apl::Apl,
-        chunked::{Anchor, Chunked, EditError},
-    },
+    anchor::capl::{Anchor, ChunkedApl, EditError},
     model::{
-        AbsolutePosition, BoundsSpan, SpanArrayBatch, TextSize,
+        AbsolutePosition, BoundsSpan, SpanSliceBatch, TextSize,
         anchor::{
             AnchorAffinity::{After, Before},
             AnchorHandle, CoincidentAnchorAccess, CreateAnchor, CreatePair, PairAffinity,
@@ -15,7 +12,7 @@ use texist::{
 };
 
 type Position = AbsolutePosition<ByteUnit>;
-type Model = Chunked<Apl>;
+type Model = ChunkedApl;
 
 fn span(start: u32, end: u32) -> BoundsSpan<Position> {
     BoundsSpan::new(Position::new(start), Position::new(end))
@@ -23,7 +20,7 @@ fn span(start: u32, end: u32) -> BoundsSpan<Position> {
 
 #[test]
 fn edits_preserve_both_affinities_across_empty_chunks() {
-    let mut model = Model::with_size(20, 5);
+    let mut model = Model::with_size(TextSize::new(20), TextSize::new(5));
     let before = model.create_anchor(Position::new(5), Before);
     let after = model.create_anchor(Position::new(15), After);
     let covered = [
@@ -65,9 +62,12 @@ fn edits_preserve_both_affinities_across_empty_chunks() {
 
 #[test]
 fn pair_ownership_crosses_chunks_and_removes_the_other_endpoint() {
-    let mut model = Model::with_size(40, 10);
+    let mut model = Model::with_size(TextSize::new(40), TextSize::new(10));
+    let standalone = model.create_anchor(Position::new(2), Before);
     let pair = model.create_pair(span(10, 34), PairAffinity::Outer);
     let bounds = model.pair_anchors(pair);
+    model.try_destroy_anchor(standalone).unwrap();
+    assert_eq!(model.anchor_pair(bounds.start), Some(pair));
     assert_eq!(model.anchor_pair(bounds.end), Some(pair));
     assert_eq!(
         model.try_destroy_anchor(bounds.start),
@@ -92,20 +92,18 @@ fn pair_ownership_crosses_chunks_and_removes_the_other_endpoint() {
 }
 
 #[test]
-fn batches_match_flat_apl_at_touching_ranges_and_duplicate_insertions() {
-    let plan = SpanArrayBatch(
-        [
-            span(15, 15),
-            span(4, 8),
-            span(8, 10),
-            span(4, 4),
-            span(15, 15),
-        ]
-        .into(),
-    );
+fn batches_match_one_chunk_at_touching_ranges_and_duplicate_insertions() {
+    let plan = [
+        span(15, 15),
+        span(4, 8),
+        span(8, 10),
+        span(4, 4),
+        span(15, 15),
+    ];
+    let plan = SpanSliceBatch::new(&plan);
     for chunk_size in [1, 4, 5, 7, 20, 30] {
-        let mut flat = Apl::with_size(20);
-        let mut chunked = Model::with_size(20, chunk_size);
+        let mut flat = ChunkedApl::with_size(TextSize::new(20), TextSize::new(20));
+        let mut chunked = Model::with_size(TextSize::new(20), TextSize::new(chunk_size));
         let anchors: Vec<_> = (0..=20)
             .flat_map(|at| [Before, After].map(move |affinity| (Position::new(at), affinity)))
             .map(|(at, bias)| {
@@ -131,9 +129,10 @@ fn batches_match_flat_apl_at_touching_ranges_and_duplicate_insertions() {
 
 #[test]
 fn rejected_batches_preserve_state_and_large_replacements_do_not_overflow() {
-    let mut model = Model::with_size(9, 3);
+    let mut model = Model::with_size(TextSize::new(9), TextSize::new(3));
     let anchor = model.create_anchor(Position::new(9), After);
-    let overlap = SpanArrayBatch([span(1, 5), span(3, 7)].into());
+    let overlap = [span(1, 5), span(3, 7)];
+    let overlap = SpanSliceBatch::new(&overlap);
     assert_eq!(
         model.try_batch_replace(&overlap, TextSize::new(1)),
         Err(EditError::OverlappingEdits)
@@ -151,7 +150,7 @@ fn rejected_batches_preserve_state_and_large_replacements_do_not_overflow() {
         Ok(Position::new(u32::MAX))
     );
 
-    let mut empty = Model::with_size(0, 6);
+    let mut empty = Model::with_size(TextSize::new(0), TextSize::new(6));
     assert_eq!(empty.chunk_count(), 1);
     let before = empty.create_anchor(Position::new(0), Before);
     let after = empty.create_anchor(Position::new(0), After);
