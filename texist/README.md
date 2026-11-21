@@ -1,16 +1,21 @@
 # Texist
 
-Texist is a Rust library for tracking positions and ranges through text edits.
-Use `RopeBst2D` to store UTF-8 text and persistent anchors in one Boundary
-Subdivision Tree (BST), or use a structural anchor model with text storage
-you already own. `SumTreeRope` stores text in adaptive chunks. `LeafAplSumTreeRope` keeps anchors local
-to each text leaf, with a maximum leaf size of 2 KiB.
+Texist is a collection of Rust text data structures for editor workloads:
+standalone ropes, persistent anchor indexes, and models that combine text with
+anchors. Its implementations explore different ways to organize text and
+positions, including the Boundary Subdivision Tree (BST), adaptive sum trees,
+chunked anchor indexes, and leaf-local packed anchors.
+
+`RopeBst2D` combines UTF-8 text and persistent anchors in one BST.
+`SumTreeRope` stores text in adaptive chunks, while `LeafAplSumTreeRope`
+stores packed anchors alongside text in leaves capped at 2 KiB. Structural BST
+and CAPL models track anchors for text stored elsewhere.
 
 Add Texist to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-texist = "0.6.0"
+texist = "0.6.1"
 ```
 
 ## Example
@@ -23,17 +28,17 @@ at its position.
 use texist::{
     anchor::bst::structural::StructuralAnchorBst1D,
     model::{
-        AbsolutePosition, TextSize,
+        AbsolutePosition,
         anchor::{AnchorAffinity, CreateAnchor, DestroyAnchor, PositionResolution},
         unit::ByteUnit,
     },
 };
 
-let mut document = StructuralAnchorBst1D::with_size(TextSize::new(8));
-let at = AbsolutePosition::<ByteUnit>::new(3);
-let anchor = document.create_anchor(at, AnchorAffinity::After);
+let mut document = StructuralAnchorBst1D::with_size(ByteUnit::size(8));
+let position = ByteUnit::position(3);
+let anchor = document.create_anchor(position, AnchorAffinity::After);
 
-document.insert(at, TextSize::new(2));
+document.insert(position, ByteUnit::size(2));
 let resolved: AbsolutePosition<ByteUnit> = document.resolve_position(anchor);
 assert_eq!(resolved.raw, 5);
 
@@ -86,15 +91,24 @@ LF-delimited row starts on models that support line lookup.
 
 ```rust
 use texist::{
-    model::{AbsolutePosition, BoundsSpan, EditText, ReadTextSpan, TextEdit, TextOffset, unit::CharUnit},
+    model::{BoundsSpan, EditText, ReadTextSpan, TextEdit, unit::CharUnit},
     rope::sumtree_rope::SumTreeRope,
 };
 
 let mut rope = SumTreeRope::from_text("a🙂c");
-let at = AbsolutePosition::<CharUnit>::new;
-let edit = TextEdit::new(at(1), TextOffset::new(1), "β");
+let edit = TextEdit::new(
+    CharUnit::position(1),
+    CharUnit::offset(1),
+    "β",
+);
 rope.try_apply_edit(edit).unwrap();
-assert_eq!(rope.read_span(BoundsSpan::new(at(0), at(3))), "aβc");
+assert_eq!(
+    rope.read_span(BoundsSpan::new(
+        CharUnit::position(0),
+        CharUnit::position(3)
+    )),
+    "aβc"
+);
 ```
 
 The shared methods return operation-specific errors. For example, editing at
@@ -111,8 +125,134 @@ and length the caller has already established.
 
 ## Benchmarks
 
-- [Benchmark results in the repository README](https://codeberg.org/umukka/Texist/src/branch/main/README.md#benchmarks)
-- [Benchmark workloads and reproduction](BENCHMARKS.md)
+These results are from the November 21, 2026 run for Texist 0.6.1. Timing
+tables show Criterion point estimates in milliseconds. Each editor-session
+suite has 14 cases; the editor-session-rope-only suite has eight workloads. Replay timings
+exclude construction, which is measured separately. See
+[benchmark workloads and reproduction](BENCHMARKS.md).
+
+### Rope editor sessions
+
+The replay includes edits, anchor maintenance, selections, fold and diagnostic
+resolution, and viewport reads. The session uses persistent reuse unless its
+case name specifies otherwise.
+The coding-medium variants and frame/edit sweeps use 10,000 lines and 1,000
+anchors; navigation density cases use 100,000 lines and the retained-anchor
+count shown.
+
+| Case | Rope BST | Leaf APL rope | editor-core 0.4.1 |
+| --- | ---: | ---: | ---: |
+| Coding small (801 lines, 400 anchors) | 1.392 | 1.708 | 7.555 |
+| Structural medium (10k lines, 10k anchors) | 14.995 | 19.377 | 32.673 |
+| Navigation large (100k lines, 100k anchors) | 3.079 | 4.464 | 31.356 |
+| Coding medium, persistent reuse | 1.563 | 1.124 | 7.404 |
+| Coding medium, no reuse | 7.380 | 10.698 | 75.134 |
+| Coding medium, frame-local reuse | 3.860 | 3.774 | 21.723 |
+| Frame/edit ratio 1 | 1.404 | 1.092 | 4.526 |
+| Frame/edit ratio 2 | 1.245 | 0.831 | 4.321 |
+| Frame/edit ratio 5 | 1.376 | 1.175 | 5.023 |
+| Frame/edit ratio 10 | 1.412 | 1.172 | 4.807 |
+| Frame/edit ratio 30 | 1.599 | 1.505 | 4.370 |
+| Navigation, 100 anchors | 3.270 | 4.463 | 35.007 |
+| Navigation, 1,000 anchors | 4.364 | 4.395 | 26.783 |
+| Navigation, 10,000 anchors | 3.210 | 4.448 | 30.979 |
+
+Rope BST and Leaf APL rope each had the lowest point estimate in 7 of 14
+cases. Across these cases, editor-core took 2.18–10.71× as long as Rope BST
+and 1.69–7.84× as long as Leaf APL rope.
+
+### Anchor-only sessions
+
+The anchor suite measures anchor maintenance without text storage or line
+indexing. Each backend receives the same row starts.
+
+| Case | Anchor BST | Chunked APL | editor-core 0.4.1 |
+| --- | ---: | ---: | ---: |
+| Coding small (801 lines, 400 anchors) | 0.476 | 0.349 | 0.477 |
+| Structural medium (10k lines, 10k anchors) | 6.671 | 5.673 | 19.325 |
+| Navigation large (100k lines, 100k anchors) | 0.422 | 0.382 | 18.071 |
+| Coding medium, persistent reuse | 0.297 | 0.424 | 0.706 |
+| Coding medium, no reuse | 1.410 | 0.942 | 1.116 |
+| Coding medium, frame-local reuse | 0.705 | 0.566 | 0.809 |
+| Frame/edit ratio 1 | 0.324 | 0.293 | 0.898 |
+| Frame/edit ratio 2 | 0.339 | 0.265 | 0.819 |
+| Frame/edit ratio 5 | 0.310 | 0.272 | 0.676 |
+| Frame/edit ratio 10 | 0.346 | 0.325 | 0.930 |
+| Frame/edit ratio 30 | 0.564 | 0.402 | 0.935 |
+| Navigation, 100 anchors | 0.422 | 0.347 | 0.309 |
+| Navigation, 1,000 anchors | 0.400 | 0.351 | 0.392 |
+| Navigation, 10,000 anchors | 0.358 | 0.356 | 2.228 |
+
+Chunked APL had the lowest point estimate in 12 of 14 cases. Anchor BST and
+editor-core each led one. On the 100,000-anchor navigation case, Chunked APL
+was 47.3× faster than editor-core.
+
+### Standalone rope
+
+This suite measures text storage without application anchors. Edit timings
+exclude construction.
+
+| Workload | Lines | Rope BST | SumTreeRope | editor-core LineIndex | Ropey 1.6.1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Local edits | 10,000 | 0.202 | 0.130 | 0.126 | 0.127 |
+| Distributed edits | 10,000 | 0.526 | 0.197 | 0.294 | 0.339 |
+| Row starts | 10,000 | 0.159 | 0.147 | 1.424 | 0.622 |
+| Range reads | 10,000 | 0.043 | 0.034 | 0.069 | 0.055 |
+| Local edits | 100,000 | 0.248 | 0.109 | 0.150 | 0.135 |
+| Distributed edits | 100,000 | 0.626 | 0.437 | 0.488 | 0.462 |
+| Row starts | 100,000 | 0.123 | 0.139 | 1.374 | 0.647 |
+| Range reads | 100,000 | 0.044 | 0.038 | 0.063 | 0.049 |
+
+SumTreeRope led 6 of 8 workloads by point estimate. Editor-core LineIndex led
+10,000-line local edits, and Rope BST led 100,000-line row starts.
+
+### Heap memory
+
+These selected profiles report requested heap memory on the benchmark thread
+in MiB. Operation peak includes memory retained from setup. Operation
+allocations include the full new size on reallocations.
+
+| Workload | Backend | Setup peak | Operation peak | Operation allocations | Allocation calls |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Rope navigation, 100k anchors | Rope BST | 53.849 | 44.221 | 0.012 | 138 |
+| Rope navigation, 100k anchors | Leaf APL rope | 19.741 | 11.581 | 0.532 | 478 |
+| Rope navigation, 100k anchors | editor-core | 5.078 | 5.113 | 0.034 | 37 |
+| Anchor navigation, 100k anchors | Anchor BST | 16.632 | 13.843 | <0.001 | 2 |
+| Anchor navigation, 100k anchors | Chunked APL | 9.843 | 7.244 | <0.001 | 2 |
+| Anchor navigation, 100k anchors | editor-core | 2.386 | 2.386 | <0.001 | 2 |
+| Distributed rope edits, 100k lines | Rope BST | 10.837 | 6.916 | 1.478 | 1,096 |
+| Distributed rope edits, 100k lines | SumTreeRope | 9.718 | 5.358 | 1.421 | 693 |
+| Distributed rope edits, 100k lines | editor-core LineIndex | 5.499 | 5.634 | 0.135 | 138 |
+| Distributed rope edits, 100k lines | Ropey | 5.499 | 5.634 | 0.135 | 138 |
+
+In 100,000-anchor rope navigation, Leaf APL rope's operation peak was about
+74% lower than Rope BST's. Editor-core used the least heap in both navigation
+cases.
+
+### Hardware counters
+
+The Linux `perf stat` matrix profiles each operation and applicable model.
+The table counts how often each model had the fewest cache misses or branch
+misses across the listed workloads.
+
+| Operation group | Workloads | Fewest cache misses | Fewest branch misses |
+| --- | ---: | --- | --- |
+| Standalone local edits | 2 document sizes | SumTreeRope (2) | SumTreeRope (1), editor-core (1) |
+| Standalone distributed edits | 2 document sizes | SumTreeRope (1), editor-core (1) | SumTreeRope (2) |
+| Standalone row starts | 2 document sizes | Rope BST (2) | Rope BST (2) |
+| Standalone range reads | 2 document sizes | Rope BST (1), Ropey (1) | Rope BST (2) |
+| Rope-session replay | 14 workloads | editor-core (9), Leaf APL (4), Rope BST (1) | Leaf APL (9), Rope BST (5) |
+| Rope-session setup | 3 document sizes | editor-core (3) | editor-core (3) |
+| Rope feature resolution | 5 fixtures | editor-core (5) | editor-core (5) |
+| Anchor-session replay | 14 workloads | editor-core (9), Chunked APL (4), Anchor BST (1) | editor-core (8), Anchor BST (5), Chunked APL (1) |
+| Anchor-session setup | 3 document sizes | editor-core (3) | editor-core (3) |
+| Anchor feature resolution | 5 fixtures | editor-core (5) | editor-core (5) |
+
+These are per-Criterion-iteration counts from whole-process `perf stat` totals.
+They include startup, warm-up, harness work, and setup; an iteration can also
+contain batches of edits or queries. Compare matching workloads and interpret
+the counters with the timing measurements. See the
+[benchmark guide](BENCHMARKS.md) for commands and details.
 
 ## Further reading
 

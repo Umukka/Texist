@@ -28,86 +28,6 @@ use unyk::{
     num::AdditiveIdentity,
 };
 
-// An arbitrary TextSegment can panic after consuming a leaf. In unwind builds
-// stale topology is allowed to reach these accessors; check indices, occupancy
-// and union tags at the point of use. Abort builds never resume the interrupted
-// operation and can use the invariants of a completed edit.
-pub(crate) trait LiveSlots<T> {
-    /// In abort builds, index must designate an initialized occupied slot.
-    unsafe fn live_slot(&self, index: usize) -> &T;
-    /// In abort builds, index must designate an initialized occupied slot.
-    unsafe fn live_slot_mut(&mut self, index: usize) -> &mut T;
-}
-
-impl<T> LiveSlots<T> for SlabArray<T> {
-    #[inline]
-    unsafe fn live_slot(&self, index: usize) -> &T {
-        #[cfg(panic = "unwind")]
-        {
-            self.get_strict(index)
-        }
-        #[cfg(panic = "abort")]
-        unsafe {
-            self.get_unchecked(index)
-        }
-    }
-
-    #[inline]
-    unsafe fn live_slot_mut(&mut self, index: usize) -> &mut T {
-        #[cfg(panic = "unwind")]
-        {
-            self.get_mut_strict(index)
-        }
-        #[cfg(panic = "abort")]
-        unsafe {
-            self.get_mut_unchecked(index)
-        }
-    }
-}
-
-impl<T> LiveSlots<T> for SlabPool<T> {
-    #[inline]
-    unsafe fn live_slot(&self, index: usize) -> &T {
-        #[cfg(panic = "unwind")]
-        {
-            self.get_strict(index)
-        }
-        #[cfg(panic = "abort")]
-        unsafe {
-            self.get_unchecked(index)
-        }
-    }
-
-    #[inline]
-    unsafe fn live_slot_mut(&mut self, index: usize) -> &mut T {
-        #[cfg(panic = "unwind")]
-        {
-            self.get_mut_strict(index)
-        }
-        #[cfg(panic = "abort")]
-        unsafe {
-            self.get_unchecked_mut(index)
-        }
-    }
-}
-
-pub(crate) trait ReleaseLiveSlot {
-    /// In abort builds, index must designate an initialized occupied slot.
-    unsafe fn release_live_slot(&mut self, index: usize);
-}
-
-impl<T> ReleaseLiveSlot for SlabPool<T> {
-    #[inline]
-    unsafe fn release_live_slot(&mut self, index: usize) {
-        #[cfg(panic = "unwind")]
-        self.release_strict(index);
-        #[cfg(panic = "abort")]
-        unsafe {
-            self.release_unchecked(index)
-        };
-    }
-}
-
 /// A rejected boundary or text operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditError {
@@ -508,8 +428,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 &dirty,
                 &empty,
             ) {
-                *unsafe { self.nodes.live_slot_mut(NodeIndex::ROOT.as_usize()) } =
-                    Some(Node::new_leaf(empty()));
+                *self.node_slot_mut(NodeIndex::ROOT) = Some(Node::new_leaf(empty()));
             }
             debug_assert_eq!(self.size_in::<U>(), original_size - (end - start));
         }
@@ -560,8 +479,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 .into_leaf_segment()
                 .replace_byte_range(byte_start..byte_end, None);
             // SAFETY: Taking the old leaf left this slot allocated.
-            *unsafe { self.nodes.get_mut_unchecked(node.as_usize()) } =
-                Some(Node::new_leaf(segment));
+            *self.node_slot_mut(node) = Some(Node::new_leaf(segment));
             return true;
         }
         let boundary = unsafe { entry.get_boundary_unchecked() };
@@ -583,14 +501,13 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             empty,
         );
         // SAFETY: This node's cut survives both child reductions.
-        let state = unsafe { self.boundaries.live_slot(boundary.as_usize()) }.ref_count;
+        let state = self.boundary_entry(boundary).ref_count;
         if state != 0 && state != STORAGE_CUT {
             // A live endpoint cut must retain two children even if one side
             // (or the entire document) has become empty.
             for (present, child) in [(left, node.left()), (right, node.right())] {
                 if !present {
-                    *unsafe { self.nodes.live_slot_mut(child.as_usize()) } =
-                        Some(Node::new_leaf(empty()));
+                    *self.node_slot_mut(child) = Some(Node::new_leaf(empty()));
                 }
             }
             self.refresh_node(node);
@@ -604,7 +521,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             (false, false) => {
                 drop(unsafe { self.take_node_unchecked(node) });
                 // SAFETY: The boundary belongs to the internal node just removed.
-                unsafe { self.boundaries.release_live_slot(boundary.as_usize()) };
+                self.release_boundary_slot(boundary);
                 false
             }
             (true, false) => {
@@ -630,11 +547,11 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         let entry = unsafe { self.take_node_unchecked(node) };
         if let Some(boundary) = entry.get_boundary() {
             assert!(
-                !unsafe { self.boundaries.live_slot(boundary.as_usize()) }.is_live(),
+                !self.boundary_entry(boundary).is_live(),
                 "live boundary inside deleted subtree"
             );
             // SAFETY: The cut was just checked and has no remaining references.
-            unsafe { self.boundaries.release_live_slot(boundary.as_usize()) };
+            self.release_boundary_slot(boundary);
             self.free_released_subtree(node.left());
             self.free_released_subtree(node.right());
         }
@@ -667,7 +584,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             left_leaf.into_leaf_segment(),
             right_leaf.into_leaf_segment(),
         );
-        *unsafe { self.nodes.live_slot_mut(right.as_usize()) } = Some(Node::new_leaf(merged));
+        *self.node_slot_mut(right) = Some(Node::new_leaf(merged));
         let mut current = unsafe { right.parent_unchecked() };
         while current != node {
             self.refresh_node(current);
@@ -690,10 +607,8 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                     .replace_boundary_unchecked(boundary)
             };
             // SAFETY: Both occupied nodes owned these cuts before exchanging them.
-            unsafe {
-                self.boundaries.live_slot_mut(replacement.as_usize()).node = node;
-                self.boundaries.live_slot_mut(boundary.as_usize()).node = predecessor;
-            }
+            self.boundary_entry_mut(replacement).node = node;
+            self.boundary_entry_mut(boundary).node = predecessor;
             self.replace_with_child::<Left>(predecessor);
             let mut current = unsafe { predecessor.parent_unchecked() };
             while current != node {
@@ -1125,7 +1040,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 .zip(previous)
                 .map(|(between, previous)| between(&previous, &leaf.local_summary));
             // SAFETY: Taking the old leaf left this slot allocated.
-            *unsafe { self.nodes.get_mut_unchecked(node.as_usize()) } = Some(leaf);
+            *self.node_slot_mut(node) = Some(leaf);
             return delta;
         }
 
@@ -1162,7 +1077,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             refresh = false;
         }
         // SAFETY: Taking the old leaf left this slot allocated.
-        *unsafe { self.nodes.get_mut_unchecked(node.as_usize()) } = Some(leaf);
+        *self.node_slot_mut(node) = Some(leaf);
         if refresh {
             let mut current = node;
             while let Some(parent) = current.parent() {
@@ -1875,7 +1790,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// The handle must designate an occupied boundary slot in this tree.
     #[inline]
     pub(crate) unsafe fn live_boundary_node(&self, boundary: BoundaryHandle) -> NodeIndex {
-        unsafe { self.boundaries.live_slot(boundary.as_usize()) }.node
+        self.boundary_entry(boundary).node
     }
 
     #[inline]
@@ -2010,7 +1925,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// The boundary slot must be occupied and the tree usable.
     #[inline]
     pub(crate) unsafe fn retain_live_boundary(&mut self, boundary: BoundaryHandle) {
-        unsafe { self.boundaries.live_slot_mut(boundary.as_usize()) }.inc_ref_count();
+        self.boundary_entry_mut(boundary).inc_ref_count();
     }
 
     /// Release one logical reference. Final release merges adjacent leaves if they fit.
@@ -2048,7 +1963,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// The tree must be usable.
     #[inline]
     unsafe fn release_live_boundary_at(&mut self, boundary: BoundaryHandle, node: NodeIndex) {
-        let entry = unsafe { self.boundaries.live_slot_mut(boundary.as_usize()) };
+        let entry = self.boundary_entry_mut(boundary);
         if entry.dec_ref_count() {
             if MAX_WEIGHT != u32::MAX
                 && !self.leaves_fit_together(
@@ -2123,7 +2038,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 
     fn install_complete_subtree(&mut self, index: NodeIndex, entries: &mut [Option<Node<S>>]) {
         if entries.len() == 1 {
-            *unsafe { self.nodes.live_slot_mut(index.as_usize()) } = entries[0].take();
+            *self.node_slot_mut(index) = entries[0].take();
             return;
         }
         let left_count = complete_left_len(entries.len());
@@ -2135,8 +2050,8 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         self.install_complete_subtree(index.right(), right);
 
         // SAFETY: Repacking moves nodes without releasing their boundary entries.
-        unsafe { self.boundaries.live_slot_mut(boundary.as_usize()) }.node = index;
-        *unsafe { self.nodes.live_slot_mut(index.as_usize()) } = Some(node);
+        self.boundary_entry_mut(boundary).node = index;
+        *self.node_slot_mut(index) = Some(node);
         self.refresh_node(index);
     }
 }
@@ -2167,7 +2082,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         let left_segment = unsafe { left_leaf.take_segment_unchecked(boundary, 1) };
         let right_segment = unsafe { right_leaf.take_segment_unchecked(boundary, 1) };
         let merged = Node::new_leaf(S::merge(left_segment, right_segment));
-        *unsafe { self.nodes.live_slot_mut(right.as_usize()) } = Some(merged);
+        *self.node_slot_mut(right) = Some(merged);
 
         // Refresh the ancestors of the merged leaf within the right subtree.
         let mut current = unsafe { right.parent_unchecked() };
@@ -2198,10 +2113,8 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                     .replace_boundary_unchecked(boundary)
             };
             // SAFETY: Both occupied nodes owned these cuts before exchanging them.
-            unsafe {
-                self.boundaries.live_slot_mut(replacement.as_usize()).node = idx;
-                self.boundaries.live_slot_mut(boundary.as_usize()).node = predecessor;
-            }
+            self.boundary_entry_mut(replacement).node = idx;
+            self.boundary_entry_mut(boundary).node = predecessor;
             self.replace_with_child::<Left>(predecessor);
 
             let mut current = unsafe { predecessor.parent_unchecked() };
@@ -2695,7 +2608,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 self.make_boundary::<U>(root, positions[0] - prefix)
             };
             // This operation just acquired the handle and hasn't released it.
-            unsafe { self.boundaries.get_unchecked_mut(handle.as_usize()) }.ref_count = count;
+            self.boundary_entry_mut(handle).ref_count = count;
             for slot in 0..positions.len() {
                 out.write(slot, handle);
             }
@@ -2744,7 +2657,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         let root_node =
             self.build_sorted_subdivision(root, &counts, &mut pieces, &mut out, &mut written);
         // The original leaf occupied this slot and taking it did not shrink the slab.
-        *unsafe { self.nodes.get_mut_unchecked(root.as_usize()) } = Some(root_node);
+        *self.node_slot_mut(root) = Some(root_node);
         debug_assert_eq!(written, positions.len());
     }
 
@@ -2795,8 +2708,8 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         let summary = left.local_summary.combine(&right.local_summary);
         let height = 1 + left.height.max(right.height);
         // The caller grew the slab through the highest planned slot.
-        *unsafe { self.nodes.get_mut_unchecked(left_index.as_usize()) } = Some(left);
-        *unsafe { self.nodes.get_mut_unchecked(right_index.as_usize()) } = Some(right);
+        *self.node_slot_mut(left_index) = Some(left);
+        *self.node_slot_mut(right_index) = Some(right);
         Node::new_internal(summary, height, boundary)
     }
 
@@ -2855,7 +2768,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                         &mut |_, _| {},
                     );
                     debug_assert!(pieces.next().is_none());
-                    *unsafe { self.nodes.live_slot_mut(index.as_usize()) } = Some(node);
+                    *self.node_slot_mut(index) = Some(node);
                     self.refresh_ancestor_heights(index);
                 }
             }
@@ -3012,8 +2925,8 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             let right_node = Node::new_leaf(right_segment);
             // SAFETY: Both child slots were allocated above, and the callbacks
             // between allocation and installation never access the slab.
-            *unsafe { self.nodes.get_mut_unchecked(idx.left().as_usize()) } = Some(left_node);
-            *unsafe { self.nodes.get_mut_unchecked(idx.right().as_usize()) } = Some(right_node);
+            *self.node_slot_mut(idx.left()) = Some(left_node);
+            *self.node_slot_mut(idx.right()) = Some(right_node);
             handle
         }
     }
@@ -3044,19 +2957,19 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         if let Some(dst_node) = self.take_node(dst) {
             if let Some(boundary) = dst_node.get_boundary() {
                 // SAFETY: The removed destination node owned this cut.
-                unsafe { self.boundaries.release_live_slot(boundary.as_usize()) };
+                self.release_boundary_slot(boundary);
             }
         }
         let src_node = unsafe { self.take_node_unchecked(src) };
         if src_node.is_internal() {
             let boundary = unsafe { src_node.get_boundary_unchecked() };
             // SAFETY: The source node owns a distinct cut from the released destination.
-            unsafe { self.boundaries.live_slot_mut(boundary.as_usize()) }.node = dst;
-            *unsafe { self.nodes.live_slot_mut(dst.as_usize()) } = Some(src_node);
+            self.boundary_entry_mut(boundary).node = dst;
+            *self.node_slot_mut(dst) = Some(src_node);
             self.move_upwrads_inner::<B>(src.branch::<B::Opposite>(), dst.branch::<B::Opposite>());
             self.move_upwrads_inner::<B>(src.branch::<B>(), dst.branch::<B>())
         } else {
-            *unsafe { self.nodes.live_slot_mut(dst.as_usize()) } = Some(src_node);
+            *self.node_slot_mut(dst) = Some(src_node);
             self.free_subtree(dst.left());
             self.free_subtree(dst.right());
         }
@@ -3072,7 +2985,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         };
         if let Some(handle) = node.get_boundary() {
             // SAFETY: The removed node owned the cut until this release.
-            unsafe { self.boundaries.release_live_slot(handle.as_usize()) };
+            self.release_boundary_slot(handle);
             self.free_subtree(idx.left());
             self.free_subtree(idx.right());
         }
@@ -3174,6 +3087,39 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 }
 
 impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
+    // Keep slot and tagged-union guards uniform across build modes. A custom
+    // segment can panic mid-edit; if the caller catches it, later access must
+    // fail as a panic rather than become unchecked memory access.
+    /// Borrow a node slot, panicking if the topology index is not allocated.
+    #[inline]
+    fn node_slot(&self, index: NodeIndex) -> &Option<Node<S>> {
+        self.nodes.get_strict(index.as_usize())
+    }
+
+    /// Mutably borrow a node slot, panicking if the topology index is not allocated.
+    #[inline]
+    fn node_slot_mut(&mut self, index: NodeIndex) -> &mut Option<Node<S>> {
+        self.nodes.get_mut_strict(index.as_usize())
+    }
+
+    /// Borrow a boundary entry, panicking if its handle has no allocated slot.
+    #[inline]
+    fn boundary_entry(&self, boundary: BoundaryHandle) -> &BoundaryEntry {
+        self.boundaries.get_strict(boundary.as_usize())
+    }
+
+    /// Mutably borrow a boundary entry, panicking if its handle has no allocated slot.
+    #[inline]
+    fn boundary_entry_mut(&mut self, boundary: BoundaryHandle) -> &mut BoundaryEntry {
+        self.boundaries.get_mut_strict(boundary.as_usize())
+    }
+
+    /// Release a boundary slot using SlabPool's strict occupied-slot check.
+    #[inline]
+    fn release_boundary_slot(&mut self, boundary: BoundaryHandle) {
+        self.boundaries.release_strict(boundary.as_usize());
+    }
+
     /// Borrow the pool entry for a live boundary owned by this tree.
     #[inline]
     fn get_boundary(&self, handle: BoundaryHandle) -> &BoundaryEntry {
@@ -3189,7 +3135,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// Borrow an optional node at an allocated topology index.
     #[inline]
     fn get_node(&self, idx: NodeIndex) -> Option<&Node<S>> {
-        unsafe { self.nodes.live_slot(idx.as_usize()) }.as_ref()
+        self.node_slot(idx).as_ref()
     }
 
     /// Borrow an occupied node without checking slab bounds or occupancy.
@@ -3198,15 +3144,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// idx must identify an allocated, occupied slot in this tree.
     #[inline]
     unsafe fn get_node_unchecked(&self, idx: NodeIndex) -> &Node<S> {
-        let node = self.get_node(idx);
-        #[cfg(panic = "unwind")]
-        {
-            node.expect("missing BST node")
-        }
-        #[cfg(panic = "abort")]
-        unsafe {
-            node.unwrap_unchecked()
-        }
+        self.get_node(idx).expect("missing BST node")
     }
 
     /// Borrow the two adjacent child slots with one slab lookup.
@@ -3216,28 +3154,17 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     #[inline]
     unsafe fn get_children_unchecked(&self, parent: NodeIndex) -> (&Node<S>, &Node<S>) {
         let (depth, left) = SlabArray::<Option<Node<S>>>::decode_index(parent.left().as_usize());
-        #[cfg(panic = "unwind")]
-        {
-            let slab = self.nodes.get_slab_strict(depth);
-            (
-                slab[left].as_ref().expect("missing BST node"),
-                slab[left + 1].as_ref().expect("missing BST node"),
-            )
-        }
-        #[cfg(panic = "abort")]
-        unsafe {
-            let slab = self.nodes.get_slab_unchecked(depth);
-            (
-                slab.get_unchecked(left).as_ref().unwrap_unchecked(),
-                slab.get_unchecked(left + 1).as_ref().unwrap_unchecked(),
-            )
-        }
+        let slab = self.nodes.get_slab_strict(depth);
+        (
+            slab[left].as_ref().expect("missing BST node"),
+            slab[left + 1].as_ref().expect("missing BST node"),
+        )
     }
 
     /// Mutably borrow an optional node at an allocated topology index.
     #[inline]
     fn get_node_mut(&mut self, idx: NodeIndex) -> Option<&mut Node<S>> {
-        unsafe { self.nodes.live_slot_mut(idx.as_usize()) }.as_mut()
+        self.node_slot_mut(idx).as_mut()
     }
 
     /// Mutably borrow an occupied node without bounds or occupancy checks.
@@ -3247,21 +3174,13 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// not overlap any other live reference into that node.
     #[inline]
     unsafe fn get_node_mut_unchecked(&mut self, idx: NodeIndex) -> &mut Node<S> {
-        let node = self.get_node_mut(idx);
-        #[cfg(panic = "unwind")]
-        {
-            node.expect("missing BST node")
-        }
-        #[cfg(panic = "abort")]
-        unsafe {
-            node.unwrap_unchecked()
-        }
+        self.get_node_mut(idx).expect("missing BST node")
     }
 
     /// Remove and return a node from an allocated slot, leaving that slot empty.
     #[inline]
     fn take_node(&mut self, idx: NodeIndex) -> Option<Node<S>> {
-        unsafe { self.nodes.live_slot_mut(idx.as_usize()) }.take()
+        self.node_slot_mut(idx).take()
     }
 
     /// Move a node out of an occupied slot.
@@ -3271,15 +3190,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// relationships that require the now-empty slot before ordinary traversal.
     #[inline]
     unsafe fn take_node_unchecked(&mut self, idx: NodeIndex) -> Node<S> {
-        let node = self.take_node(idx);
-        #[cfg(panic = "unwind")]
-        {
-            node.expect("missing BST node")
-        }
-        #[cfg(panic = "abort")]
-        unsafe {
-            node.unwrap_unchecked()
-        }
+        self.take_node(idx).expect("missing BST node")
     }
 }
 
@@ -3356,14 +3267,12 @@ impl<S: TextSegment> Node<S> {
     /// Read the initialized leaf arm. In abort builds the caller proves the tag.
     #[inline]
     unsafe fn leaf_unchecked(&self) -> &S {
-        #[cfg(panic = "unwind")]
         assert!(self.is_leaf(), "expected a BST leaf");
         unsafe { &*self.data.leaf }
     }
 
     #[inline]
     fn set_internal_height(&mut self, height: u8) {
-        #[cfg(panic = "unwind")]
         assert!(
             self.is_internal() && height != 0,
             "expected an internal BST node"
@@ -3373,7 +3282,6 @@ impl<S: TextSegment> Node<S> {
 
     #[inline]
     unsafe fn replace_boundary_unchecked(&mut self, boundary: BoundaryHandle) {
-        #[cfg(panic = "unwind")]
         assert!(self.is_internal(), "expected an internal BST node");
         self.data.internal = boundary;
     }
@@ -3385,7 +3293,6 @@ impl<S: TextSegment> Node<S> {
     /// must establish both children before traversing the new internal node.
     #[inline]
     unsafe fn take_segment_unchecked(&mut self, boundary: BoundaryHandle, new_height: u8) -> S {
-        #[cfg(panic = "unwind")]
         assert!(self.is_leaf() && new_height != 0, "expected a BST leaf");
         self.height = new_height;
         unsafe {
@@ -3400,7 +3307,6 @@ impl<S: TextSegment> Node<S> {
     /// # Safety
     /// This node must be internal, so its boundary arm is initialized.
     unsafe fn get_boundary_unchecked(&self) -> BoundaryHandle {
-        #[cfg(panic = "unwind")]
         assert!(self.is_internal(), "expected an internal BST node");
         unsafe { self.data.internal }
     }
@@ -3634,7 +3540,6 @@ impl NodeIndex {
     /// This index must not be the root, so integer division yields a nonzero index.
     #[inline]
     const unsafe fn parent_unchecked(self) -> Self {
-        #[cfg(panic = "unwind")]
         assert!(self.get() > 1, "root has no parent");
         unsafe { Self::new_unchecked(self.get() / 2) }
     }
@@ -3642,7 +3547,6 @@ impl NodeIndex {
     /// Compute the left child index; the caller must keep child indices representable in u32.
     #[inline]
     pub(crate) const fn left(self) -> Self {
-        #[cfg(panic = "unwind")]
         assert!(self.get() <= u32::MAX / 2, "node index overflow");
         unsafe { Self::new_unchecked(self.get() * 2) }
     }
@@ -3650,7 +3554,6 @@ impl NodeIndex {
     /// Compute the right child index; the caller must keep child indices representable in u32.
     #[inline]
     pub(crate) const fn right(self) -> Self {
-        #[cfg(panic = "unwind")]
         assert!(self.get() <= u32::MAX / 2, "node index overflow");
         unsafe { Self::new_unchecked(self.get() * 2 + 1) }
     }
@@ -3664,7 +3567,6 @@ impl NodeIndex {
     /// Compute the child chosen by B; the caller must keep its index representable in u32.
     #[inline]
     pub(crate) const fn branch<B: Branch>(self) -> Self {
-        #[cfg(panic = "unwind")]
         assert!(self.get() <= u32::MAX / 2, "node index overflow");
         unsafe { Self::new_unchecked(self.get() * 2 + B::SIBLING_OFFSET) }
     }

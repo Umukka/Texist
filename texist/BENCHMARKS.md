@@ -1,15 +1,25 @@
 # Texist benchmarks
 
-To reproduce the release report, run all three timing targets, then profile
-their memory separately. Run this from the repository root.
+To run all three suites for timing and memory, run this from the repository
+root:
 
 ```fish
-mkdir -p benchmarks && cargo bench --locked --manifest-path texist/Cargo.toml --bench rope-only --bench editor-session-rope --bench editor-session-anchor -- --noplot --color never > benchmarks/timing-results.txt && cargo bench --locked --manifest-path texist/Cargo.toml --features bench-memory --bench rope-only --bench editor-session-rope --bench editor-session-anchor -- --profile-memory > benchmarks/memory-results.txt
+./texist/scripts/benchmark-ultimate.sh
 ```
+
+The runner stores timing and memory reports under `texist/benchmarks/`. It runs
+from the crate directory, so Criterion writes to its default
+`texist/target/criterion/`; benchmark code does not configure its output
+directory. Timing runs generate Criterion SVG plots and HTML reports there.
+
+Use `fish texist/scripts/benchmark-ultimate.fish` from Fish, or
+`.\texist\scripts\benchmark-ultimate.ps1` from PowerShell. From Windows Command Prompt,
+run `texist\scripts\benchmark-ultimate.bat`. Hardware-counter profiling is
+available separately through the `perf-*` scripts on Linux.
 
 ## Rope storage
 
-The `rope-only` target compares `SumTreeRope`, `RopeBst2D`,
+The `editor-session-rope-only` target compares `SumTreeRope`, `RopeBst2D`,
 editor-core 0.4.1's rope-backed `LineIndex`, and Ropey 1.6.1 without application
 anchors. It measures local edits, distributed edits, 60-row windows, and
 owned text range reads on 10,000- and 100,000-line Unicode documents.
@@ -17,12 +27,12 @@ All backends use Unicode scalar coordinates. The edit measurements exclude
 rope construction, and each workload checks its results against a UTF-8 string.
 
 ```bash
-mkdir -p benchmarks && cargo bench --locked --manifest-path texist/Cargo.toml --bench rope-only -- --noplot --color never > benchmarks/rope-only-results.txt
+mkdir -p texist/benchmarks && cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope-only -- --noplot --color never > texist/benchmarks/editor-session-rope-only-results.txt
 ```
 
 ## Editor sessions
 
-The `editor-session-rope` target replays deterministic editing sessions
+The `editor-session-combined` target replays deterministic editing sessions
 over mutable Unicode source files. The `texist_rope_bst` lane uses `RopeBst2D`
 and editor-core 0.4.1 uses its rope-backed `LineIndex` and `TextAnchor` values.
 The `texist_sumtree_local_apl` lane uses `LeafAplSumTreeRope`, which stores
@@ -33,7 +43,7 @@ preparation. It supplies editor commands and derived feature positions as
 inputs, so parsing, language services, shaping and drawing are outside the
 measurement.
 
-The `editor-session-anchor` target uses the same case matrix, actions and
+The `editor-session-anchor-only` target uses the same case matrix, actions and
 scalar coordinates. The `texist_anchor_bst` lane stores only lengths in
 `StructuralAnchorBst1D` and uses sorted anchor creation and its structural
 batch edit API.
@@ -51,11 +61,11 @@ Time either full session matrix from the repository root. Each target has
 14 replay configurations.
 
 ```bash
-mkdir -p benchmarks
-cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope -- \
-  --noplot --color never > benchmarks/editor-session-rope-results.txt
-cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-anchor -- \
-  --noplot --color never > benchmarks/editor-session-anchor-results.txt
+mkdir -p texist/benchmarks
+cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-combined -- \
+  --noplot --color never > texist/benchmarks/editor-session-combined-results.txt
+cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-anchor-only -- \
+  --noplot --color never > texist/benchmarks/editor-session-anchor-only-results.txt
 ```
 
 Each file contains fixture sizes and Criterion timing measurements.
@@ -66,21 +76,23 @@ to compare.
 ### Focused timing
 
 ```fish
-env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope -- --noplot --color never > benchmarks/editor-session-rope-structural-results.txt
+mkdir -p texist/benchmarks
+env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-combined -- --noplot --color never > texist/benchmarks/editor-session-combined-structural-results.txt
 ```
 
 Criterion uses 10 samples, a one-second warm-up, and a three-second target
-measurement time per case. It writes samples to `texist/target/criterion/`
-with Cargo's default target directory.
+measurement time per case. Criterion samples use its default `target/criterion/`
+directory relative to the benchmark process's working directory. The all-suite
+runner starts from `texist/`, so its samples are in `texist/target/criterion/`.
 
 ### Validation and profiling
 
 ```bash
-cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope --bench editor-session-anchor -- --validate
+cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-combined --bench editor-session-anchor-only -- --validate
 
 env TEXIST_SESSION_CASE=navigation_large \
-  cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope -- \
-  --profile-session > benchmarks/editor-session-rope-navigation-profile.txt
+  cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-combined -- \
+  --profile-session > texist/benchmarks/editor-session-combined-navigation-profile.txt
 ```
 
 Omit `TEXIST_SESSION_CASE` to profile every case. Profiling runs collect
@@ -96,6 +108,74 @@ Row requests in the anchor suite read the supplied viewport input.
 They count adapter-level operations through the public APIs. Cache refresh
 counts include first fills. Rebase counts track individual edit translations
 that change a cached position.
+
+### Hardware performance counters
+
+On Linux, `texist/scripts/perf-bench.sh` runs one existing Criterion benchmark under
+`perf stat`, repeating the process three times by default. It records cycles,
+instructions, cache references and misses, branches, and branch misses in
+`texist/benchmarks/perf/`. Criterion samples and HTML reports use Criterion's
+default `texist/target/criterion/` directory in the runner. Pass the script's backend name and a Criterion filter to profile one
+implementation and workload. In editor-session suites, setting the selected
+backend skips reference validation and avoids constructing other models, so
+their setup does not swamp the hardware counters. Normal benchmark runs still
+validate every backend. These commands profile feature-position resolution
+with 10,000 retained marks on the 10,000-line structural fixture for the
+anchor BST, CAPL, and editor-core. Select `navigation_large` for the
+100,000-line, 100,000-mark case, or a `density_*` case to vary mark density:
+
+```fish
+env TEXIST_SESSION_CASE=structural_medium texist/scripts/perf-bench.sh editor-session-anchor-only texist_anchor_bst 'uncached_feature_resolution/texist_anchor_bst'
+env TEXIST_SESSION_CASE=structural_medium texist/scripts/perf-bench.sh editor-session-anchor-only texist_chunked_apl 'uncached_feature_resolution/texist_chunked_apl'
+env TEXIST_SESSION_CASE=structural_medium texist/scripts/perf-bench.sh editor-session-anchor-only editor_core 'uncached_feature_resolution/editor_core'
+```
+
+For rope sessions, the backend names are `texist_rope_bst`,
+`texist_sumtree_local_apl`, and `editor_core`. Standalone rope names are
+`texist_rope_bst`, `texist_sumtree`, `editor_core_line_index`, and `ropey`;
+for example, use `editor-session-rope-only` with backend `texist_rope_bst` and filter
+`editor-session-rope-only/local_edits/10000_lines/texist_rope_bst`.
+
+Counters cover the selected benchmark process, including trace construction,
+selected-model setup, and Criterion's warm-up and timed samples. For session
+replay benchmarks, per-iteration replay setup is also counted, reflecting the
+full replay cost even though Criterion reports setup separately. Use matching
+filters and environments when comparing implementations. The timing tables
+remain the source for latency comparisons; use counters to see changes in CPU,
+cache, and branch behavior. Set `PERF_REPEAT=1` to avoid process repeats, or
+pass Criterion options after the filter to change sample and measurement times.
+`perf` must be installed and permitted to access the requested hardware events.
+
+### Per-iteration counters for one case
+
+Use `perf-all-operations.sh` to profile every operation for every applicable
+backend across all three benchmark suites. From the repository root:
+
+```fish
+texist/scripts/perf-all-operations.sh
+```
+
+It runs 164 exact model/operation cases by default, using a one-second target
+measurement time per case. Set `PERF_MEASUREMENT_TIME` and `PERF_SAMPLE_SIZE`
+to change the Criterion run. To run one suite, pass `editor-session-rope-only`,
+`editor-session-combined`, or `editor-session-anchor-only`. The reports and raw output
+go under `texist/benchmarks/per-iteration/`.
+
+Each report divides whole-process perf totals by Criterion's measured iteration
+count. Counts include process startup, Criterion overhead, warm-up, and batch
+setup. Some benchmark iterations contain multiple operations: rope edit cases
+replay 256 edits, row-start cases query 32 windows, range-read cases read 64
+ranges, and editor-session cases replay the full session. Thus these measure a
+benchmark iteration, not one individual edit/query. Compare the same exact
+operation and workload across backends; use the timing estimates alongside
+these counters.
+
+To profile a single case instead, use `perf-iteration.sh` with its exact
+Criterion ID, for example:
+
+```fish
+texist/scripts/perf-iteration.sh editor-session-rope-only texist_rope_bst 'editor-session-rope-only/local_edits/10000_lines/texist_rope_bst'
+```
 
 | Default session | Initial bytes | Initial lines | Retained marks | Actions |
 | --- | ---: | ---: | ---: | --- |
@@ -166,12 +246,8 @@ cache bypassed.
 ## Memory profiling
 
 Enable memory profiling with `--features bench-memory` and `--profile-memory`.
-From the repository root, create the output directory with `mkdir -p benchmarks`.
-This command profiles all three targets.
-
-```bash
-cargo bench --locked --manifest-path texist/Cargo.toml --features bench-memory --bench rope-only --bench editor-session-rope --bench editor-session-anchor -- --profile-memory > benchmarks/memory-results.txt
-```
+The all-suite command above profiles memory for all three targets and stores the
+report in `texist/benchmarks/memory-results.txt`.
 
 Each `MEMORY` row reports live bytes at the end of the phase, peak live bytes,
 total bytes requested, and successful allocation calls. The operation phase
@@ -184,11 +260,12 @@ To profile one target, pass only its `--bench` flag. For either editor
 session target, use `TEXIST_SESSION_CASE` to select one case.
 
 ```fish
-env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --features bench-memory --bench editor-session-rope -- --profile-memory > benchmarks/editor-session-rope-structural-memory.txt
+mkdir -p texist/benchmarks
+env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --features bench-memory --bench editor-session-combined -- --profile-memory > texist/benchmarks/editor-session-combined-structural-memory.txt
 ```
 
 ## Reading the results
 
 Compare replay times within each suite. The rope suite also maintains text
 and line indexing. Criterion's percentage changes compare each backend with
-its own previous baseline. [Benchmark results](https://codeberg.org/umukka/Texist/src/branch/main/README.md#benchmarks)
+its own previous baseline. [Benchmark results](README.md#benchmarks)

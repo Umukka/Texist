@@ -1,9 +1,9 @@
 [package]
 name = "texist"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.95"
-description = "UTF-8 ropes and persistent text anchors for editors"
+description = "Ropes, anchors, and combined text structures for editors"
 license = "Apache-2.0"
 readme = "README.md"
 keywords = ["text", "rope", "anchors", "editor"]
@@ -24,13 +24,13 @@ editor-core = "=0.4.1"
 ropey = "=1.6.1"
 
 [[bench]]
-name = "editor-session-rope"
+name = "editor-session-combined"
 harness = false
 
 [[bench]]
-name = "editor-session-anchor"
+name = "editor-session-anchor-only"
 harness = false
 
 [[bench]]
-name = "rope-only"
+name = "editor-session-rope-only"
 harness = false

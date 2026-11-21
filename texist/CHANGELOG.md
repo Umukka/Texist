@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.1
+
+- Added unit-scoped `position`, `offset`, and `size` constructors to `ByteUnit`,
+  `CharUnit`, and `Utf16Unit` for concise construction of typed coordinates.
+- Made BST slab access independent of the panic strategy. Replaced the generic
+  `LiveSlots` machinery with private access methods on `Bst` and `AnchorBst`,
+  and removed panic-configuration-dependent checked and unchecked paths.
+- Added single-model Linux hardware-counter profiling for each benchmark suite.
+- Added all-suite launchers for Bash, Fish, and PowerShell/Windows Command
+  Prompt that run timing and memory profiles. Criterion SVG plots and HTML
+  reports are written under `texist/target/criterion/`.
+- Added an exact-case profiler that normalizes hardware counters by Criterion's
+  measured iteration count, with documented setup and harness overhead.
+- Added a matrix runner for per-operation perf counters across every applicable
+  backend in all benchmark suites, with an optional single-suite selection.
+- Renamed benchmark targets to `editor-session-rope-only`,
+  `editor-session-anchor-only`, and `editor-session-combined`.
+
 ## 0.6.0
 
 - Replaced `anchor::chunked::Chunked<M>` and `ChunkModel` with

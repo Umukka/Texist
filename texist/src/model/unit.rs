@@ -56,6 +56,34 @@ pub struct Utf16Unit(u16);
 #[repr(transparent)]
 pub struct CharUnit(char);
 
+macro_rules! impl_coordinate_constructors {
+    ($unit:ty) => {
+        impl $unit {
+            /// Construct an absolute coordinate in this unit.
+            #[inline]
+            pub const fn position(raw: u32) -> super::AbsolutePosition<Self> {
+                super::AbsolutePosition::new(raw)
+            }
+
+            /// Construct a signed displacement in this unit.
+            #[inline]
+            pub const fn offset(raw: i32) -> super::TextOffset<Self> {
+                super::TextOffset::new(raw)
+            }
+
+            /// Construct an unsigned length in this unit.
+            #[inline]
+            pub const fn size(raw: u32) -> super::TextSize<Self> {
+                super::TextSize::new(raw)
+            }
+        }
+    };
+}
+
+impl_coordinate_constructors!(ByteUnit);
+impl_coordinate_constructors!(Utf16Unit);
+impl_coordinate_constructors!(CharUnit);
+
 impl TextUnit for ByteUnit {
     /// The underlying byte, scalar, or UTF-16 value representation.
     type Raw = u8;

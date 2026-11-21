@@ -244,25 +244,37 @@ fn bench_reads<B: Backend>(
 
 macro_rules! bench_backends {
     ($bench:ident($($arg:expr),+)) => {
-        $bench::<RopeBst2D>($($arg),+);
-        $bench::<SumTreeRope>($($arg),+);
-        $bench::<LineIndex>($($arg),+);
-        $bench::<Rope>($($arg),+);
+        if backend_selected(RopeBst2D::NAME) {
+            $bench::<RopeBst2D>($($arg),+);
+        }
+        if backend_selected(SumTreeRope::NAME) {
+            $bench::<SumTreeRope>($($arg),+);
+        }
+        if backend_selected(LineIndex::NAME) {
+            $bench::<LineIndex>($($arg),+);
+        }
+        if backend_selected(Rope::NAME) {
+            $bench::<Rope>($($arg),+);
+        }
     };
+}
+
+fn backend_selected(name: &str) -> bool {
+    std::env::var("TEXIST_PERF_BACKEND").map_or(true, |selected| selected == name)
 }
 
 fn profile_document<B: Backend>(source: &str, lines: usize, chars: usize) {
     for (name, distributed) in [("local_edits", false), ("distributed_edits", true)] {
         let trace = edit_trace(source, chars, distributed);
         memory::profile(
-            &format!("rope-only/{name}/{lines}_lines"),
+            &format!("editor-session-rope-only/{name}/{lines}_lines"),
             B::NAME,
             || B::new(source),
             |rope| replay(rope, &trace.edits),
         );
     }
     memory::profile(
-        &format!("rope-only/row_starts/{lines}_lines"),
+        &format!("editor-session-rope-only/row_starts/{lines}_lines"),
         B::NAME,
         || (B::new(source), Vec::with_capacity(60)),
         |(rope, out)| {
@@ -275,7 +287,7 @@ fn profile_document<B: Backend>(source: &str, lines: usize, chars: usize) {
         },
     );
     memory::profile(
-        &format!("rope-only/range_reads/{lines}_lines"),
+        &format!("editor-session-rope-only/range_reads/{lines}_lines"),
         B::NAME,
         || B::new(source),
         |rope| {
@@ -291,7 +303,7 @@ fn bench_document(c: &mut Criterion, source: &str, lines: usize) {
     let chars = source.chars().count();
     for (name, distributed) in [("local_edits", false), ("distributed_edits", true)] {
         let trace = edit_trace(source, chars, distributed);
-        let mut group = c.benchmark_group(format!("rope-only/{name}/{lines}_lines"));
+        let mut group = c.benchmark_group(format!("editor-session-rope-only/{name}/{lines}_lines"));
         group.throughput(Throughput::Elements(trace.edits.len() as u64));
         bench_backends!(bench_edits(&mut group, source, &trace));
     }
@@ -310,7 +322,7 @@ fn bench_document(c: &mut Criterion, source: &str, lines: usize) {
             start..start + 60
         })
         .collect();
-    let mut group = c.benchmark_group(format!("rope-only/row_starts/{lines}_lines"));
+    let mut group = c.benchmark_group(format!("editor-session-rope-only/row_starts/{lines}_lines"));
     group.throughput(Throughput::Elements(windows.len() as u64 * 60));
     bench_backends!(bench_rows(&mut group, source, &windows, &starts));
     group.finish();
@@ -326,13 +338,28 @@ fn bench_document(c: &mut Criterion, source: &str, lines: usize) {
             )
         })
         .collect();
-    let mut group = c.benchmark_group(format!("rope-only/range_reads/{lines}_lines"));
+    let mut group = c.benchmark_group(format!(
+        "editor-session-rope-only/range_reads/{lines}_lines"
+    ));
     group.throughput(Throughput::Elements(ranges.len() as u64));
     bench_backends!(bench_reads(&mut group, source, &ranges));
 }
 
 fn main() {
     let memory_only = std::env::args().any(|arg| arg == "--profile-memory");
+    if let Ok(selected) = std::env::var("TEXIST_PERF_BACKEND") {
+        assert!(
+            [
+                RopeBst2D::NAME,
+                SumTreeRope::NAME,
+                LineIndex::NAME,
+                Rope::NAME
+            ]
+            .contains(&selected.as_str()),
+            "unknown TEXIST_PERF_BACKEND"
+        );
+        assert!(!memory_only, "TEXIST_PERF_BACKEND cannot profile memory");
+    }
     let mut criterion = (!memory_only).then(|| {
         Criterion::default()
             .plotting_backend(PlottingBackend::Plotters)

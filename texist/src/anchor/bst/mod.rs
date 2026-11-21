@@ -13,8 +13,8 @@ pub mod structural;
 use crate::{
     bst::{
         BoundaryHandle, BoundaryQueryResult, Bst, BstBoundaryCursor, BytePosition, DeletionSite,
-        DeltaSegment, EditError, InsertionSite, LeafEdit, Left, LineLookup, LineSummary, LiveSlots,
-        NodeIndex, ReleaseLiveSlot, Right, SizeIn, TextSegment,
+        DeltaSegment, EditError, InsertionSite, LeafEdit, Left, LineLookup, LineSummary, NodeIndex,
+        Right, SizeIn, TextSegment,
     },
     model::{
         AbsolutePosition, AnchorCreationError, BatchAnchorCreationError, BoundsSpan,
@@ -149,14 +149,10 @@ fn preserves_start_cut<'a>(
     groups: &'a SlabArray<SmallVec<Anchor, 1>>,
 ) -> impl Fn(BoundaryHandle) -> bool + Copy + 'a {
     move |boundary| {
-        // An installed cut has a reverse group after a completed mutation.
-        unsafe { groups.live_slot(boundary.as_usize()) }
+        let group = groups.get_strict(boundary.as_usize());
+        group
             .iter()
-            .all(|anchor| {
-                // SAFETY: A reverse-group member has a live anchor entry.
-                let entry = unsafe { anchors.live_slot(anchor.as_usize()) };
-                entry.affinity == AnchorAffinity::Before
-            })
+            .all(|anchor| anchors.get_strict(anchor.as_usize()).affinity == AnchorAffinity::Before)
     }
 }
 
@@ -532,6 +528,42 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         self.bst.rebalance_tree()
     }
 
+    /// Borrow an anchor record, panicking if the handle has no allocated slot.
+    #[inline]
+    fn live_anchor_entry(&self, anchor: Anchor) -> &AnchorEntry {
+        self.anchors.get_strict(anchor.as_usize())
+    }
+
+    /// Mutably borrow an anchor record, panicking if the handle has no allocated slot.
+    #[inline]
+    fn live_anchor_entry_mut(&mut self, anchor: Anchor) -> &mut AnchorEntry {
+        self.anchors.get_mut_strict(anchor.as_usize())
+    }
+
+    /// Borrow a pair record, panicking if the handle has no allocated slot.
+    #[inline]
+    fn live_pair_entry(&self, pair: Pair) -> &PairEntry {
+        self.pairs.get_strict(pair.as_usize())
+    }
+
+    /// Borrow a boundary's reverse membership list, panicking if its slot is unallocated.
+    #[inline]
+    fn live_group(&self, boundary: BoundaryHandle) -> &SmallVec<Anchor, 1> {
+        self.coincident_anchors.get_strict(boundary.as_usize())
+    }
+
+    /// Mutably borrow a boundary's reverse membership list, panicking if its slot is unallocated.
+    #[inline]
+    fn live_group_mut(&mut self, boundary: BoundaryHandle) -> &mut SmallVec<Anchor, 1> {
+        self.coincident_anchors.get_mut_strict(boundary.as_usize())
+    }
+
+    /// Release an anchor pool slot after detaching it from its boundary group.
+    #[inline]
+    fn release_anchor_entry(&mut self, anchor: Anchor) {
+        self.anchors.release_strict(anchor.as_usize());
+    }
+
     /// Borrow structural storage for crate-level rope traversal without exposing
     /// mutable tree access or anchor ownership records.
     pub(crate) fn bst(&self) -> &Bst<S, MAX_WEIGHT> {
@@ -767,16 +799,16 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             .visit_cut_positions::<U>(start, end, |boundary, position| {
                 for &anchor in self.coincident_anchors.get_strict(boundary.as_usize()) {
                     // SAFETY: Every reverse-group member has a live anchor entry.
-                    let owner = unsafe { self.anchors.live_slot(anchor.as_usize()) }.user;
+                    let owner = self.live_anchor_entry(anchor).user;
                     let AnchorUser::Pair(pair) = owner else {
                         continue;
                     };
                     // SAFETY: The active member is owned by an occupied pair entry.
-                    let entry = unsafe { self.pairs.live_slot(pair.as_usize()) };
+                    let entry = self.live_pair_entry(pair);
                     let first_role = entry.start == anchor;
                     let other = if first_role { entry.end } else { entry.start };
                     // SAFETY: The live pair owns this endpoint, which retains its boundary.
-                    let other = unsafe { self.anchors.live_slot(other.as_usize()) }.boundary;
+                    let other = self.live_anchor_entry(other).boundary;
                     let other = if other == boundary {
                         position
                     } else {
@@ -921,10 +953,8 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         let id = self.pairs.acquire(PairEntry { start, end });
         let pair = Pair::new(u32::try_from(id).expect("pair ID overflow"));
         // The two live endpoints are independently owned until this transfer.
-        unsafe {
-            self.anchors.live_slot_mut(start.as_usize()).user = AnchorUser::Pair(pair);
-            self.anchors.live_slot_mut(end.as_usize()).user = AnchorUser::Pair(pair);
-        }
+        self.live_anchor_entry_mut(start).user = AnchorUser::Pair(pair);
+        self.live_anchor_entry_mut(end).user = AnchorUser::Pair(pair);
         pair
     }
 
@@ -943,8 +973,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         while self.coincident_anchors.len() < index {
             self.coincident_anchors.grow_with_default();
         }
-        // SAFETY: Storage was grown through this slot just above.
-        let group = unsafe { self.coincident_anchors.get_mut_unchecked(index) };
+        let group = self.coincident_anchors.get_mut_strict(index);
         let group_slot = group.len();
         let id = self.anchors.acquire(AnchorEntry {
             boundary,
@@ -1027,7 +1056,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     where
         S::Summary: SizeIn<U>,
     {
-        let entry = unsafe { self.anchors.live_slot(anchor.as_usize()) };
+        let entry = self.live_anchor_entry(anchor);
         let node = unsafe { self.bst.live_boundary_node(entry.boundary) };
         self.bst.resolve_boundary_node::<U>(node)
     }
@@ -1085,16 +1114,20 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         let entry = self.get_anchor_entry(anchor);
         let (boundary, slot) = (entry.boundary, entry.group_slot);
         // SAFETY: A checked live anchor has a reverse-group slot.
-        let group = unsafe { self.coincident_anchors.live_slot_mut(boundary.as_usize()) };
-        debug_assert_eq!(group[slot], anchor);
-        group.swap_remove(slot);
-        if let Some(&moved) = group.get(slot) {
+        let moved = {
+            let group = self.live_group_mut(boundary);
+            debug_assert_eq!(group[slot], anchor);
+            group.swap_remove(slot);
+            let moved = group.get(slot).copied();
+            if group.is_empty() && group.is_spilled() {
+                // Drop the allocation before the boundary ID can be reused.
+                *group = SmallVec::new();
+            }
+            moved
+        };
+        if let Some(moved) = moved {
             // SAFETY: The swapped value is another live member of this group.
-            unsafe { self.anchors.live_slot_mut(moved.as_usize()) }.group_slot = slot;
-        }
-        if group.is_empty() && group.is_spilled() {
-            // Drop the allocation before the boundary ID can be reused.
-            *group = SmallVec::new();
+            self.live_anchor_entry_mut(moved).group_slot = slot;
         }
         boundary
     }
@@ -1117,15 +1150,12 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         self.bst.retain_boundary(boundary);
         let old_boundary = self.detach_anchor_group(anchor);
         // SAFETY: The destination index was reserved before retaining the cut.
-        let group = unsafe {
-            self.coincident_anchors
-                .get_mut_unchecked(boundary.as_usize())
-        };
+        let slot = self.live_group(boundary).len();
         // SAFETY: Detaching checked the anchor without freeing its entry.
-        let entry = unsafe { self.anchors.live_slot_mut(anchor.as_usize()) };
+        let entry = self.live_anchor_entry_mut(anchor);
         entry.boundary = boundary;
-        entry.group_slot = group.len();
-        group.push(anchor);
+        entry.group_slot = slot;
+        self.live_group_mut(boundary).push(anchor);
         Some(old_boundary)
     }
 
@@ -1141,7 +1171,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     fn release_anchor_deferred(&mut self, anchor: Anchor) -> Option<BoundaryHandle> {
         let boundary = self.detach_anchor_group(anchor);
         // SAFETY: Detaching checked the anchor without freeing its entry.
-        unsafe { self.anchors.release_live_slot(anchor.as_usize()) };
+        self.release_anchor_entry(anchor);
         self.bst
             .release_boundary_deferred(boundary)
             .then_some(boundary)
@@ -1152,7 +1182,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     fn release_anchor(&mut self, anchor: Anchor) -> () {
         let boundary = self.detach_anchor_group(anchor);
         // SAFETY: Detaching checked the anchor without freeing its entry.
-        unsafe { self.anchors.release_live_slot(anchor.as_usize()) };
+        self.release_anchor_entry(anchor);
         // SAFETY: The removed anchor owned this reference until release.
         unsafe { self.bst.release_live_boundary(boundary) };
     }
@@ -2556,13 +2586,12 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             }
         };
         // The cut found by the descent owns a reverse group in a completed tree.
-        let group = unsafe { self.coincident_anchors.live_slot(boundary.as_usize()) };
+        let group = self.live_group(boundary);
         let after_count = group
             .iter()
             .filter(|&&anchor| {
                 // SAFETY: Reverse-group membership guarantees a live slot.
-                unsafe { self.anchors.live_slot(anchor.as_usize()) }.affinity
-                    == AnchorAffinity::After
+                self.live_anchor_entry(anchor).affinity == AnchorAffinity::After
             })
             .count();
         if after_count == 0 {
@@ -2585,11 +2614,9 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             };
             let mut slot = 0;
             // Rebinding changes membership, so each step borrows the current group.
-            while let Some(&anchor) =
-                unsafe { self.coincident_anchors.live_slot(boundary.as_usize()) }.get(slot)
-            {
+            while let Some(&anchor) = self.live_group(boundary).get(slot) {
                 // SAFETY: The anchor was read from the current reverse group.
-                let entry = unsafe { self.anchors.live_slot(anchor.as_usize()) };
+                let entry = self.live_anchor_entry(anchor);
                 if entry.affinity == AnchorAffinity::After {
                     self.rebind_anchor_boundary(anchor, after_boundary);
                 } else {
@@ -2930,7 +2957,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             .visit_cut_positions::<U>(start, end, |boundary, position| {
                 for &anchor in self.coincident_anchors.get_strict(boundary.as_usize()) {
                     // SAFETY: The cut's reverse group contains only live anchors.
-                    let entry = unsafe { self.anchors.live_slot(anchor.as_usize()) };
+                    let entry = self.live_anchor_entry(anchor);
                     if Some(boundary) != left || entry.affinity == AnchorAffinity::After {
                         select(anchor, entry.user, position == start);
                     }
@@ -2939,7 +2966,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         if let Some(boundary) = right {
             for &anchor in self.coincident_anchors.get_strict(boundary.as_usize()) {
                 // SAFETY: The cut's reverse group contains only live anchors.
-                let entry = unsafe { self.anchors.live_slot(anchor.as_usize()) };
+                let entry = self.live_anchor_entry(anchor);
                 if entry.affinity == AnchorAffinity::Before {
                     select(anchor, entry.user, true);
                 }
