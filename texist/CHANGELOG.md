@@ -2,6 +2,12 @@
 
 Version history for Texist.
 
+## `texist` 0.7.1
+
+- Updated benchmark reports with the latest timing, memory, and hardware-counter
+  results.
+- Changed five internal BST and SumTree invariant checks to `debug_assert!`.
+
 ## `texist` 0.7.0
 
 - Removed BST-specific delta propagation (`DeltaSegment` and the delta-root

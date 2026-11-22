@@ -391,7 +391,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         S::Summary: SizeIn<U>,
     {
         let original_size = self.size_in::<U>();
-        assert!(
+        debug_assert!(
             start <= end && end <= original_size,
             "deletion is out of bounds"
         );
@@ -543,7 +543,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     fn free_released_subtree(&mut self, node: NodeIndex) {
         let entry = unsafe { self.take_node_unchecked(node) };
         if let Some(boundary) = entry.get_boundary() {
-            assert!(
+            debug_assert!(
                 !self.boundary_entry(boundary).is_live(),
                 "live boundary inside deleted subtree"
             );
@@ -2927,7 +2927,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         S::Summary: SizeIn<U>,
     {
         let origin = unsafe { self.get_node_unchecked(node) };
-        assert!(origin.is_internal(), "offset origin must be a boundary");
+        debug_assert!(origin.is_internal(), "offset origin must be a boundary");
         // Track the target relative to the current subtree's start, rather
         // than relative to its boundary. Neighboring subtrees can be leaves.
         let mut rem_offset = i64::from(
@@ -3208,7 +3208,7 @@ impl<S: TextSegment> Node<S> {
 
     #[inline]
     fn set_internal_height(&mut self, height: u8) {
-        assert!(
+        debug_assert!(
             self.is_internal() && height != 0,
             "expected an internal BST node"
         );

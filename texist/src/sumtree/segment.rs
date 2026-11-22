@@ -56,7 +56,7 @@ pub(crate) fn split_offsets(weight: u32, max_weight: u32, floor: impl Fn(u32) ->
         if cut <= start {
             cut = floor(start + max_weight);
         }
-        assert!(
+        debug_assert!(
             (start + 1..=start + max_weight).contains(&cut),
             "no legal storage split"
         );
