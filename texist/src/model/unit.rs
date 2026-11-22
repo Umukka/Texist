@@ -36,6 +36,10 @@ pub trait TextUnit: Copy + Eq {
     /// Read one native unit, including either half of a UTF-16 surrogate pair.
     fn try_new_at_native_position_in(s: &str, pos: u32) -> Option<Self>;
 
+    /// Measure UTF-8 text in this coordinate unit, returning `None` on overflow.
+    /// Custom units must implement this to support inverse text edits.
+    fn try_measure_str(s: &str) -> Option<u32>;
+
     fn new_at_native_position_in(s: &str, pos: u32) -> Self {
         Self::try_new_at_native_position_in(s, pos).expect("invalid native read position")
     }
@@ -114,6 +118,11 @@ impl TextUnit for ByteUnit {
     fn try_new_at_native_position_in(s: &str, pos: u32) -> Option<Self> {
         Self::try_new_at_byte_position_in(s, pos)
     }
+
+    #[inline]
+    fn try_measure_str(s: &str) -> Option<u32> {
+        u32::try_from(s.len()).ok()
+    }
 }
 
 impl TextUnit for Utf16Unit {
@@ -164,6 +173,11 @@ impl TextUnit for Utf16Unit {
         }
         None
     }
+
+    fn try_measure_str(s: &str) -> Option<u32> {
+        s.chars()
+            .try_fold(0u32, |size, ch| size.checked_add(ch.len_utf16() as u32))
+    }
 }
 
 impl TextUnit for CharUnit {
@@ -207,5 +221,9 @@ impl TextUnit for CharUnit {
     #[inline]
     fn try_new_at_native_position_in(s: &str, pos: u32) -> Option<Self> {
         s.chars().nth(pos as usize).map(Self)
+    }
+
+    fn try_measure_str(s: &str) -> Option<u32> {
+        u32::try_from(s.chars().count()).ok()
     }
 }

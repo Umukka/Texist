@@ -10,8 +10,8 @@ use crate::{
     bst::{EditError, SizeIn},
     model::{
         AbsolutePosition, BatchTextEditError, BoundsSpan, Extent, LineEnd, LineStart, OffsetSpan,
-        Point, PositionError, ReadTextPosition, ReadTextSpan, ReplaceTextError, Row, TextEditBatch,
-        TextOffset, TextPosition, TextPositionBatch, TextSpan, TextSpanBatch,
+        Point, PositionError, ReadTextPosition, ReadTextSpan, ReplaceTextError, Row, TextEdit,
+        TextEditBatch, TextOffset, TextPosition, TextPositionBatch,
         anchor::{PositionResolution, SpanResolution},
         unit::{ByteUnit, TextUnit},
     },
@@ -24,6 +24,8 @@ pub mod segment;
 mod test;
 
 use segment::{RopeSegment1D, RopeSegment2D};
+#[cfg(test)]
+use crate::model::{TextSpan, TextSpanBatch};
 
 /// An anchor-aware BST rope with byte, scalar, and UTF-16 summaries and 1,024-byte leaves.
 pub type RopeBst1D = AnchorBst<RopeSegment1D, 1024>;
@@ -40,31 +42,73 @@ macro_rules! rope_edits {
         where
             <$segment as Segment>::Summary: SizeIn<U>,
         {
-            fn try_replace(
+            fn try_apply_edit<P: TextPosition>(
                 &mut self,
-                span: BoundsSpan<AbsolutePosition<U>>,
-                text: &str,
-            ) -> Result<(), ReplaceTextError> {
-                self.try_replace(span, text)
-                    .map_err(crate::rope::replace_error)
+                edit: TextEdit<'_, P, U>,
+            ) -> Result<String, ReplaceTextError>
+            where
+                Self: PositionResolution<P, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
+            {
+                let position = self
+                    .try_resolve_position(edit.position)
+                    .map_err(ReplaceTextError::from)?;
+                let end = position
+                    .checked_shift(edit.offset)
+                    .ok_or(ReplaceTextError::OutOfBounds)?;
+                let bounds = BoundsSpan::new(position, end);
+                let deleted = self
+                    .try_read_span(bounds.clone())
+                    .map_err(ReplaceTextError::from)?;
+                AnchorBst::<$segment, MAX_WEIGHT>::try_apply_edit::<U>(
+                    self,
+                    position,
+                    edit.offset,
+                    edit.content,
+                )
+                .map_err(crate::rope::replace_error)?;
+                Ok(deleted)
             }
 
-            fn try_batch_replace(
+            fn try_apply_batch<B: TextPositionBatch>(
                 &mut self,
-                spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
-                text: &str,
-            ) -> Result<(), BatchTextEditError> {
-                self.try_batch_replace(spans, text)
-                    .map_err(crate::rope::batch_edit_error)
+                edit: TextEditBatch<'_, B, U>,
+            ) -> Result<Vec<String>, BatchTextEditError>
+            where
+                Self: PositionResolution<B::Member, U>
+                    + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
+            {
+                let count = edit.positions.len();
+                let mut positions = Vec::with_capacity(count as usize);
+                let mut spans = Vec::with_capacity(count as usize);
+                for index in 0..count {
+                    let position = self
+                        .try_resolve_position(edit.positions.get(index))
+                        .map_err(|error| BatchTextEditError::Edit(error.into()))?;
+                    let end = position
+                        .checked_shift(edit.offset)
+                        .ok_or(BatchTextEditError::Edit(ReplaceTextError::OutOfBounds))?;
+                    positions.push(position);
+                    spans.push((BoundsSpan::new(position, end).normalized(), index as usize));
+                }
+                spans.sort_by_key(|(span, _)| (span.start.raw, span.end.raw));
+                let mut deleted: Vec<Option<String>> = (0..count).map(|_| None).collect();
+                for (span, index) in &spans {
+                    deleted[*index] = Some(
+                        self.try_read_span(span.clone())
+                            .map_err(|error| BatchTextEditError::Edit(error.into()))?,
+                    );
+                }
+                let starts = crate::model::PositionSliceBatch::new(&positions);
+                AnchorBst::<$segment, MAX_WEIGHT>::try_batch_apply_edit::<U, _>(
+                    self,
+                    &starts,
+                    edit.offset,
+                    edit.content,
+                )
+                .map_err(crate::rope::batch_edit_error)?;
+                Ok(deleted.into_iter().map(Option::unwrap).collect())
             }
 
-            fn try_apply_batch(
-                &mut self,
-                edit: TextEditBatch<'_, impl TextPositionBatch<Member = AbsolutePosition<U>>, U>,
-            ) -> Result<(), BatchTextEditError> {
-                self.try_batch_apply_edit(edit.positions, edit.selection_offset, edit.replacement)
-                    .map_err(crate::rope::batch_edit_error)
-            }
         }
 
         impl<const MAX_WEIGHT: u32> AnchorBst<$segment, MAX_WEIGHT> {
@@ -74,7 +118,9 @@ macro_rules! rope_edits {
             }
 
             /// Insert at an absolute coordinate, returning input errors before editing.
-            pub fn try_insert<U: TextUnit>(
+            #[cfg(test)]
+            #[allow(dead_code)]
+            pub(crate) fn try_insert<U: TextUnit>(
                 &mut self,
                 pos: AbsolutePosition<U>,
                 text: impl Into<String>,
@@ -88,7 +134,9 @@ macro_rules! rope_edits {
 
             /// Delete checked absolute bounds. A seam with too many retained
             /// anchors is rejected before removing text or changing ownership.
-            pub fn try_delete<U: TextUnit>(
+            #[cfg(test)]
+            #[allow(dead_code)]
+            pub(crate) fn try_delete<U: TextUnit>(
                 &mut self,
                 bounds: BoundsSpan<AbsolutePosition<U>>,
             ) -> Result<(), EditError>
@@ -106,7 +154,7 @@ macro_rules! rope_edits {
             /// Replace checked absolute bounds. If the deletion succeeds but
             /// making the new cut hits a topology or reference limit, the deletion
             /// remains applied.
-            pub fn try_replace<U: TextUnit>(
+            pub(crate) fn try_replace<U: TextUnit>(
                 &mut self,
                 bounds: BoundsSpan<AbsolutePosition<U>>,
                 text: impl Into<String>,
@@ -128,7 +176,9 @@ macro_rules! rope_edits {
             /// overlaps and sizes are validated up front. If a cut-changing edit
             /// later hits a topology or reference limit, edits applied on its right
             /// remain in the document.
-            pub fn try_batch_replace<U: TextUnit, B>(
+            #[cfg(test)]
+            #[allow(dead_code)]
+            pub(crate) fn try_batch_replace<U: TextUnit, B>(
                 &mut self,
                 spans: &B,
                 text: impl Into<String>,
@@ -149,7 +199,7 @@ macro_rules! rope_edits {
             }
 
             /// Replace the selection at an absolute coordinate and a checked signed displacement.
-            pub fn try_apply_edit<U: TextUnit>(
+            pub(crate) fn try_apply_edit<U: TextUnit>(
                 &mut self,
                 pos: AbsolutePosition<U>,
                 selection: TextOffset<U>,
@@ -164,7 +214,7 @@ macro_rules! rope_edits {
 
             /// Replace selections from snapshot coordinates. As with
             /// `try_batch_replace`, a structural error can leave edits to its right applied.
-            pub fn try_batch_apply_edit<U: TextUnit, B>(
+            pub(crate) fn try_batch_apply_edit<U: TextUnit, B>(
                 &mut self,
                 positions: &B,
                 selection: TextOffset<U>,
@@ -195,7 +245,9 @@ macro_rules! rope_edits {
 
             /// Insert text at a position measured in U. When the position is
             /// an anchor, select U explicitly, e.g. insert_or_panic::<ByteUnit, _>.
-            pub fn insert_or_panic<U: TextUnit, P: TextPosition>(
+            #[cfg(test)]
+            #[allow(dead_code)]
+            pub(crate) fn insert_or_panic<U: TextUnit, P: TextPosition>(
                 &mut self,
                 pos: P,
                 text: impl Into<String>,
@@ -209,7 +261,9 @@ macro_rules! rope_edits {
 
             /// Delete normalized bounds, destroying included anchors and their
             /// owning pairs according to the shared deletion semantics.
-            pub fn delete_or_panic<U: TextUnit, T: TextSpan>(&mut self, span: T)
+            #[cfg(test)]
+            #[allow(dead_code)]
+            pub(crate) fn delete_or_panic<U: TextUnit, T: TextSpan>(&mut self, span: T)
             where
                 Self: SpanResolution<T, U>,
                 <$segment as Segment>::Summary: SizeIn<U>,
@@ -218,7 +272,9 @@ macro_rules! rope_edits {
             }
 
             /// Resolve both endpoints before mutation and replace normalized bounds using the shared edit implementation.
-            pub fn replace_or_panic<U: TextUnit, T: TextSpan>(
+            #[cfg(test)]
+            #[allow(dead_code)]
+            pub(crate) fn replace_or_panic<U: TextUnit, T: TextSpan>(
                 &mut self,
                 span: T,
                 text: impl Into<String>,
@@ -235,7 +291,9 @@ macro_rules! rope_edits {
 
             /// Replace each snapshot span with the same text. Nonempty spans
             /// may touch but cannot overlap; duplicate insertions are allowed.
-            pub fn batch_replace_or_panic<U: TextUnit, B: TextSpanBatch>(
+            #[cfg(test)]
+            #[allow(dead_code)]
+            pub(crate) fn batch_replace_or_panic<U: TextUnit, B: TextSpanBatch>(
                 &mut self,
                 spans: &B,
                 text: impl Into<String>,
@@ -250,28 +308,11 @@ macro_rules! rope_edits {
                 );
             }
 
-            /// Replace the selection between pos and pos + selection_offset.
-            /// The offset and the input position use U.
-            pub fn apply_edit_or_panic<U: TextUnit, P: TextPosition>(
-                &mut self,
-                pos: P,
-                selection_offset: TextOffset<U>,
-                text: impl Into<String>,
-            ) where
-                Self: PositionResolution<P, U>,
-                <$segment as Segment>::Summary: SizeIn<U>,
-            {
-                self.apply_segment_edit::<P, U>(
-                    pos,
-                    selection_offset,
-                    <$segment>::from(text.into()),
-                    <$segment>::default,
-                );
-            }
-
             /// Resolve every position against the original document. Selections
             /// must not overlap; edits are applied from right to left.
-            pub fn batch_apply_edit_or_panic<U: TextUnit, B: TextPositionBatch>(
+            #[cfg(test)]
+            #[allow(dead_code)]
+            pub(crate) fn batch_apply_edit_or_panic<U: TextUnit, B: TextPositionBatch>(
                 &mut self,
                 positions: &B,
                 selection_offset: TextOffset<U>,

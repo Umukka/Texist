@@ -13,19 +13,8 @@ use crate::{
 use std::ops::Range;
 
 impl SumTree<RopeChunk> {
-    /// Insert UTF-8 text at an absolute coordinate.
-    pub(in crate::rope) fn insert<U: TextUnit>(
-        &mut self,
-        position: AbsolutePosition<U>,
-        text: impl AsRef<str>,
-    ) where
-        TextMetadata: SizeIn<U>,
-    {
-        self.try_insert(position, text)
-            .unwrap_or_else(|error| panic!("{error}"));
-    }
-
     /// Delete the text and covered anchors in normalized bounds.
+    #[cfg(test)]
     pub(in crate::rope) fn delete<U: TextUnit>(&mut self, span: BoundsSpan<AbsolutePosition<U>>)
     where
         TextMetadata: SizeIn<U>,
@@ -35,6 +24,7 @@ impl SumTree<RopeChunk> {
     }
 
     /// Replace the text and update anchors in normalized bounds.
+    #[cfg(test)]
     pub(in crate::rope) fn replace_text<U: TextUnit>(
         &mut self,
         span: BoundsSpan<AbsolutePosition<U>>,
@@ -46,6 +36,7 @@ impl SumTree<RopeChunk> {
             .unwrap_or_else(|error| panic!("{error}"));
     }
 
+    #[cfg(test)]
     pub(in crate::rope) fn try_insert<U: TextUnit>(
         &mut self,
         position: AbsolutePosition<U>,
@@ -57,6 +48,7 @@ impl SumTree<RopeChunk> {
         self.try_replace(BoundsSpan::at(position), text)
     }
 
+    #[cfg(test)]
     pub(in crate::rope) fn try_delete<U: TextUnit>(
         &mut self,
         span: BoundsSpan<AbsolutePosition<U>>,

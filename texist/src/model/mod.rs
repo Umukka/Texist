@@ -11,8 +11,8 @@ mod error;
 pub mod unit;
 
 pub use edit::{
-    BatchTextEditError, DeleteTextError, EditText, InsertTextError, ReplaceTextError, TextEdit,
-    TextEditBatch,
+    BatchTextEditError, EditText, ReplaceTextError,
+    StructuralEdit, StructuralEditBatch, TextEdit, TextEditBatch, TextEditContentError,
 };
 
 pub use error::{
@@ -751,7 +751,7 @@ mod tests {
     use super::{
         AbsolutePosition, AnchorCreationError, BatchAnchorCreationError, BoundsSpan, Extent,
         ExtentBatch, InvalidHandle, OffsetSpan, OffsetSpanBatch, Point, PositionError,
-        PositionSliceBatch, Row, SortedAbsolutePositionBatch, SortedBatchError, SpanSliceBatch,
+        PositionSliceBatch, Row, SortedAbsolutePositionBatch, SortedBatchError, TextEditBatch,
         TextOffset, TextSize,
     };
     use crate::{
@@ -761,7 +761,8 @@ mod tests {
             anchor::{
                 AnchorAffinity, AnchorHandle, BatchCreateAnchors, BatchCreatePairs,
                 CoincidentAnchorAccess, CreateAnchor, CreatePair, DestroyAnchor, DestroyPair,
-                PairAffinity, PositionQuery, PositionResolution, SpanResolution, StructuralEdit,
+                PairAffinity, PositionQuery, PositionResolution, SpanResolution,
+                StructuralEditModel,
             },
             unit::{ByteUnit, CharUnit, Utf16Unit},
         },
@@ -928,7 +929,7 @@ mod tests {
         );
         let next = model.query_position_right(at(2));
         assert_eq!(next.distance, TextSize::new(2));
-        StructuralEdit::batch_apply_edit(
+        StructuralEditModel::batch_apply_edit(
             &mut model,
             &PositionSliceBatch::new(&positions),
             TextOffset::new(0),
@@ -936,13 +937,24 @@ mod tests {
         );
         assert_eq!(model.size(), TextSize::new(8));
 
-        let spans = [BoundsSpan::new(at(4), at(5)), BoundsSpan::new(at(0), at(1))];
         let mut rope = RopeBst2D::from_text("abcde");
-        EditText::try_batch_replace(&mut rope, &SpanSliceBatch::new(&spans), "!").unwrap();
+        let positions = [at(0), at(4)];
+        EditText::try_apply_batch(
+            &mut rope,
+            TextEditBatch::new(
+                &PositionSliceBatch::new(&positions),
+                TextOffset::new(1),
+                "!",
+            ),
+        )
+        .unwrap();
         assert_eq!(rope.read_span(BoundsSpan::new(at(0), at(5))), "!bcd!");
         assert_eq!(
-            EditText::try_insert(&mut rope, at(99), "x"),
-            Err(super::InsertTextError::OutOfBounds)
+            EditText::try_apply_edit(
+                &mut rope,
+                super::TextEdit::new(at(99), TextOffset::new(0), "x"),
+            ),
+            Err(super::ReplaceTextError::OutOfBounds)
         );
         rope.apply_edit(super::TextEdit::new(at(5), TextOffset::new(0), "!"));
         assert_eq!(rope.read_span(BoundsSpan::new(at(0), at(6))), "!bcd!!");

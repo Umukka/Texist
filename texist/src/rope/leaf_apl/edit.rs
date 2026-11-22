@@ -5,14 +5,16 @@ use crate::{
     anchor::relocate::ChunkEdit,
     bst::SizeIn,
     model::{
-        AbsolutePosition, BatchTextEditError, BoundsSpan, EditText, ReplaceTextError,
-        TextSpanBatch, anchor::AnchorAffinity, unit::TextUnit,
+        AbsolutePosition, BatchTextEditError, BoundsSpan, EditText, ReadTextSpan, ReplaceTextError,
+        TextEdit as ModelTextEdit, TextEditBatch, TextPosition, TextPositionBatch, TextSpanBatch,
+        anchor::{AnchorAffinity, PositionResolution},
+        unit::TextUnit,
     },
     rope::{
         batch_edit_error, replace_error,
         sumtree_storage::{
             ChunkCounts, RopeChunk,
-            edit::{PreparedEdit, TextEdit},
+            edit::{PreparedEdit, TextEdit as PreparedTextEdit},
         },
         text::TextMetadata,
     },
@@ -22,7 +24,7 @@ use std::{mem, ops::Range};
 use unyk::collections::SlabPool;
 
 impl LeafAplSumTreeRope {
-    pub fn try_replace<U: TextUnit>(
+    pub(crate) fn try_replace<U: TextUnit>(
         &mut self,
         span: BoundsSpan<AbsolutePosition<U>>,
         text: &str,
@@ -41,7 +43,7 @@ impl LeafAplSumTreeRope {
     }
 
     /// Validate all edits in snapshot coordinates before applying them right to left.
-    pub fn try_batch_replace<U: TextUnit>(
+    pub(crate) fn try_batch_replace<U: TextUnit>(
         &mut self,
         spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
         text: &str,
@@ -104,7 +106,7 @@ impl LeafAplSumTreeRope {
     fn apply_prepared(&mut self, edit: PreparedEdit<'_>) {
         let mut removed = Vec::new();
         match edit.action {
-            TextEdit::InPlace(index, range, text) => {
+            PreparedTextEdit::InPlace(index, range, text) => {
                 self.tree.update_delta(index, |leaf| {
                     let relocation = ChunkEdit::within(range.clone(), edit.inserted);
                     self.slots[leaf.slot].relocate(
@@ -115,7 +117,7 @@ impl LeafAplSumTreeRope {
                     ChunkCounts::replace_text(&mut leaf.text, range, text)
                 });
             }
-            TextEdit::ReplaceChunks(range, chunks) => {
+            PreparedTextEdit::ReplaceChunks(range, chunks) => {
                 let relocation = ChunkEdit::within(edit.bytes, edit.inserted);
                 self.replace_leaves(
                     range,
@@ -277,19 +279,61 @@ impl<U: TextUnit> EditText<U> for LeafAplSumTreeRope
 where
     TextMetadata: SizeIn<U>,
 {
-    fn try_replace(
+    fn try_apply_edit<P: TextPosition>(
         &mut self,
-        span: BoundsSpan<AbsolutePosition<U>>,
-        text: &str,
-    ) -> Result<(), ReplaceTextError> {
-        self.try_replace(span, text)
+        edit: ModelTextEdit<'_, P, U>,
+    ) -> Result<String, ReplaceTextError>
+    where
+        Self:
+            PositionResolution<P, U> + crate::model::ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
+    {
+        let position = self
+            .try_resolve_position(edit.position)
+            .map_err(ReplaceTextError::from)?;
+        let end = position
+            .checked_shift(edit.offset)
+            .ok_or(ReplaceTextError::OutOfBounds)?;
+        let bounds = BoundsSpan::new(position, end);
+        let deleted = self
+            .try_read_span(bounds.clone())
+            .map_err(ReplaceTextError::from)?;
+        self.try_replace(bounds, edit.content)?;
+        Ok(deleted)
     }
 
-    fn try_batch_replace(
+    fn try_apply_batch<B: TextPositionBatch>(
         &mut self,
-        spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
-        text: &str,
-    ) -> Result<(), BatchTextEditError> {
-        self.try_batch_replace(spans, text)
+        edit: TextEditBatch<'_, B, U>,
+    ) -> Result<Vec<String>, BatchTextEditError>
+    where
+        Self: PositionResolution<B::Member, U>
+            + crate::model::ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
+    {
+        let count = edit.positions.len();
+        let mut spans = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let position = self
+                .try_resolve_position(edit.positions.get(index))
+                .map_err(|error| BatchTextEditError::Edit(error.into()))?;
+            let end = position
+                .checked_shift(edit.offset)
+                .ok_or(BatchTextEditError::Edit(ReplaceTextError::OutOfBounds))?;
+            spans.push((BoundsSpan::new(position, end).normalized(), index as usize));
+        }
+        spans.sort_by_key(|(span, _)| (span.start.raw, span.end.raw));
+        let mut deleted: Vec<Option<String>> = (0..count).map(|_| None).collect();
+        for (span, index) in &spans {
+            deleted[*index] = Some(
+                self.try_read_span(span.clone())
+                    .map_err(|error| BatchTextEditError::Edit(error.into()))?,
+            );
+        }
+        let replacement_spans = spans.into_iter().map(|(span, _)| span).collect::<Vec<_>>();
+        self.try_batch_replace(
+            &crate::model::SpanSliceBatch::new(&replacement_spans),
+            edit.content,
+        )?;
+        Ok(deleted.into_iter().map(Option::unwrap).collect())
     }
+
 }

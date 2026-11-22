@@ -6,10 +6,10 @@ use crate::{
     bst::{EditError, SizeIn},
     model::{
         AbsolutePosition, BatchTextEditError, BoundsSpan, EditText, Point, PositionError,
-        ReadTextPosition, ReadTextSpan, ReplaceTextError, Row, TextLength, TextSize, TextSpanBatch,
-        VisitRowStarts,
+        ReadTextPosition, ReadTextSpan, ReplaceTextError, Row, TextEdit, TextEditBatch, TextLength,
+        TextPosition, TextPositionBatch, TextSize, TextSpanBatch, VisitRowStarts,
         anchor::PositionResolution,
-        unit::{ByteUnit, TextUnit},
+        unit::{ByteUnit, CharUnit, TextUnit},
     },
     sumtree::SumTree,
 };
@@ -54,7 +54,7 @@ impl SumTreeRope {
         TextSize::new(self.index.size_in())
     }
 
-    pub fn try_replace<U: TextUnit>(
+    pub(crate) fn try_replace<U: TextUnit>(
         &mut self,
         span: BoundsSpan<AbsolutePosition<U>>,
         text: impl AsRef<str>,
@@ -65,21 +65,16 @@ impl SumTreeRope {
         self.index.try_replace(span, text)
     }
 
-    pub fn insert_or_panic<U: TextUnit>(&mut self, at: AbsolutePosition<U>, text: impl AsRef<str>)
-    where
-        TextMetadata: SizeIn<U>,
-    {
-        self.index.insert(at, text)
-    }
-
-    pub fn delete_or_panic<U: TextUnit>(&mut self, span: BoundsSpan<AbsolutePosition<U>>)
+    #[cfg(test)]
+    pub(crate) fn delete_or_panic<U: TextUnit>(&mut self, span: BoundsSpan<AbsolutePosition<U>>)
     where
         TextMetadata: SizeIn<U>,
     {
         self.index.delete(span)
     }
 
-    pub fn replace_or_panic<U: TextUnit>(
+    #[cfg(test)]
+    pub(crate) fn replace_or_panic<U: TextUnit>(
         &mut self,
         span: BoundsSpan<AbsolutePosition<U>>,
         text: impl AsRef<str>,
@@ -89,7 +84,8 @@ impl SumTreeRope {
         self.index.replace_text(span, text)
     }
 
-    pub fn try_insert<U: TextUnit>(
+    #[cfg(test)]
+    pub(crate) fn try_insert<U: TextUnit>(
         &mut self,
         at: AbsolutePosition<U>,
         text: impl AsRef<str>,
@@ -100,17 +96,7 @@ impl SumTreeRope {
         self.index.try_insert(at, text)
     }
 
-    pub fn try_delete<U: TextUnit>(
-        &mut self,
-        span: BoundsSpan<AbsolutePosition<U>>,
-    ) -> Result<(), EditError>
-    where
-        TextMetadata: SizeIn<U>,
-    {
-        self.index.try_delete(span)
-    }
-
-    pub fn try_batch_replace<U: TextUnit>(
+    pub(crate) fn try_batch_replace<U: TextUnit>(
         &mut self,
         spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
         text: impl AsRef<str>,
@@ -159,6 +145,25 @@ where
     }
 }
 
+impl PositionResolution<AbsolutePosition<CharUnit>, CharUnit> for SumTreeRope {
+    fn try_resolve_position(
+        &self,
+        position: AbsolutePosition<CharUnit>,
+    ) -> Result<AbsolutePosition<CharUnit>, PositionError> {
+        (position.raw <= self.index.size_in::<CharUnit>())
+            .then_some(position)
+            .ok_or(PositionError::OutOfBounds)
+    }
+
+    fn resolve_position(&self, position: AbsolutePosition<CharUnit>) -> AbsolutePosition<CharUnit> {
+        assert!(
+            position.raw <= self.index.size_in::<CharUnit>(),
+            "position is out of bounds"
+        );
+        position
+    }
+}
+
 impl<U: TextUnit> TextLength<U> for SumTreeRope
 where
     TextMetadata: SizeIn<U>,
@@ -189,23 +194,63 @@ impl<U: TextUnit> EditText<U> for SumTreeRope
 where
     TextMetadata: SizeIn<U>,
 {
-    fn try_replace(
+    fn try_apply_edit<P: TextPosition>(
         &mut self,
-        span: BoundsSpan<AbsolutePosition<U>>,
-        text: &str,
-    ) -> Result<(), ReplaceTextError> {
-        self.try_replace(span, text)
-            .map_err(crate::rope::replace_error)
+        edit: TextEdit<'_, P, U>,
+    ) -> Result<String, ReplaceTextError>
+    where
+        Self: PositionResolution<P, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
+    {
+        let position = self
+            .try_resolve_position(edit.position)
+            .map_err(ReplaceTextError::from)?;
+        let end = position
+            .checked_shift(edit.offset)
+            .ok_or(ReplaceTextError::OutOfBounds)?;
+        let bounds = BoundsSpan::new(position, end);
+        let deleted = self
+            .try_read_span(bounds.clone())
+            .map_err(ReplaceTextError::from)?;
+        self.try_replace(bounds, edit.content)
+            .map_err(crate::rope::replace_error)?;
+        Ok(deleted)
     }
 
-    fn try_batch_replace(
+    fn try_apply_batch<B: TextPositionBatch>(
         &mut self,
-        spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
-        text: &str,
-    ) -> Result<(), BatchTextEditError> {
-        self.try_batch_replace(spans, text)
-            .map_err(crate::rope::batch_edit_error)
+        edit: TextEditBatch<'_, B, U>,
+    ) -> Result<Vec<String>, BatchTextEditError>
+    where
+        Self: PositionResolution<B::Member, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
+    {
+        let count = edit.positions.len();
+        let mut spans = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let position = self
+                .try_resolve_position(edit.positions.get(index))
+                .map_err(|error| BatchTextEditError::Edit(error.into()))?;
+            let end = position
+                .checked_shift(edit.offset)
+                .ok_or(BatchTextEditError::Edit(ReplaceTextError::OutOfBounds))?;
+            spans.push((BoundsSpan::new(position, end).normalized(), index as usize));
+        }
+        spans.sort_by_key(|(span, _)| (span.start.raw, span.end.raw));
+        let mut deleted: Vec<Option<String>> = (0..count).map(|_| None).collect();
+        for (span, index) in &spans {
+            deleted[*index] = Some(
+                self.try_read_span(span.clone())
+                    .map_err(|error| BatchTextEditError::Edit(error.into()))?,
+            );
+        }
+        let replacement_spans = spans.into_iter().map(|(span, _)| span).collect::<Vec<_>>();
+        self.try_batch_replace(
+            &crate::model::SpanSliceBatch::new(&replacement_spans),
+            edit.content,
+        )
+        .map_err(crate::rope::batch_edit_error)?;
+        Ok(deleted.into_iter().map(Option::unwrap).collect())
     }
+
 }
 
 impl Default for SumTreeRope {

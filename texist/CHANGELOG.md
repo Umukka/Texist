@@ -2,13 +2,27 @@
 
 Version history for Texist.
 
+## `texist` 0.8.0
+
+- Standardized `TextEdit` and `TextEditBatch` on position, signed offset, and
+  content fields; edit positions now accept any model-supported `TextPosition`.
+  Checked and strict apply methods return the text removed by each edit, with
+  batch results in input order. Added model-independent `StructuralEdit` and
+  `StructuralEditBatch` values for anchor-only models, plus conversions and
+  inverse structural-edit helpers. Renamed the application capability trait
+  to `StructuralEditModel` to distinguish it from the edit value. Removed the
+  rope insert, delete, replace, and batch-replace convenience methods from the
+  public API; use `TextEdit` and `TextEditBatch` with `EditText` instead. Added
+  `StructuralEditModel::try_apply_structural_batch_unchecked` for ordered,
+  non-overlapping snapshot batches, avoiding the sort and overlap scan.
+
 ## `texist` 0.7.2
 
 - Added README examples to help choose between `RopeBst2D` and `SumTreeRope`,
   and documented the project's long-term goals.
 - Updated the standalone-rope benchmark matrix to use four distinct shared
   edit fixtures and six query workloads; refreshed the README results from the
-  aligned 0.7.2 candidate run.
+  aligned run on shipped 0.7.2.
 
 ## `texist` 0.7.1
 

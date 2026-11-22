@@ -3,17 +3,19 @@ use std::ops::Range;
 use editor_core::{AnchorBias, LineIndex, TextAnchor};
 use texist::{
     anchor::{
-        bst::{Anchor, AnchorBst, structural::StructuralAnchorBst1D},
+        bst::{structural::StructuralAnchorBst1D, Anchor, AnchorBst},
         capl::{Anchor as ChunkedAplAnchor, ChunkedApl as Capl},
     },
     bst::{BytePosition, SizeIn},
     model::{
-        AbsolutePosition, BoundsSpan, Point, PositionSliceBatch, ReadTextSpan, Row,
-        SortedAbsolutePositionBatch, SpanSliceBatch, TextOffset, TextSize,
         anchor::{
-            AnchorAffinity, AnchorHandle, BatchCreateAnchors, PositionResolution, StructuralEdit,
+            AnchorAffinity, AnchorHandle, BatchCreateAnchors, PositionResolution,
+            StructuralEditModel,
         },
         unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
+        AbsolutePosition, BoundsSpan, EditText, Point, PositionSliceBatch, ReadTextSpan, Row,
+        SortedAbsolutePositionBatch, StructuralEdit, StructuralEditBatch, TextEdit, TextEditBatch,
+        TextOffset, TextSize,
     },
     rope::{
         bst::RopeBst2D,
@@ -177,14 +179,15 @@ impl Backend for TexistAnchor {
         let pos = |at: usize| AbsolutePosition::<ByteUnit>::new(at as u32);
         let size = TextSize::new(inserted as u32);
         if let [edit] = edits {
-            let range = BoundsSpan::new(pos(edit.chars.start), pos(edit.chars.end));
-            if edit.chars.is_empty() {
-                self.model.insert(range.start, size);
-            } else if inserted == 0 {
-                self.model.delete(range);
-            } else {
-                self.model.replace(range, size);
-            }
+            let structural = StructuralEdit::new(
+                pos(edit.chars.start),
+                TextOffset::new(i32::try_from(edit.chars.len()).expect("edit width fits i32")),
+                size,
+            );
+            StructuralEditModel::<AbsolutePosition<ByteUnit>, ByteUnit>::apply_structural_edit(
+                &mut self.model,
+                structural,
+            );
         } else {
             // A rename replaces multiple occurrences of the same spelling.
             let width = edits[0].chars.len();
@@ -194,12 +197,21 @@ impl Backend for TexistAnchor {
                 .map(|edit| pos(edit.chars.start))
                 .collect::<Box<[_]>>();
             let starts = PositionSliceBatch::new(&starts);
-            StructuralEdit::<AbsolutePosition<ByteUnit>, ByteUnit>::batch_apply_edit(
-                &mut self.model,
+            let structural = StructuralEditBatch::new(
                 &starts,
-                TextOffset::new(width as i32),
+                TextOffset::new(i32::try_from(width).expect("edit width fits i32")),
                 size,
             );
+            // SAFETY: Trace batches are documented as ascending and disjoint in
+            // original-document coordinates; each edit in this fixture shares
+            // the same offset, so its normalized ranges remain ordered.
+            unsafe {
+                StructuralEditModel::<AbsolutePosition<ByteUnit>, ByteUnit>::try_apply_structural_batch_unchecked(
+                    &mut self.model,
+                    structural,
+                )
+            }
+            .expect("structural batch edit failed");
         }
         self.anchors[retired].fill(Anchor::START_SENTINEL);
         self.line_count = updated_line_count(self.line_count, edits, added_lines);
@@ -272,9 +284,27 @@ impl Backend for ChunkedApl {
         if let [edit] = edits {
             self.model.try_replace(bounds(edit), size).unwrap();
         } else {
-            let spans = edits.iter().map(bounds).collect::<Box<[_]>>();
-            let spans = SpanSliceBatch::new(&spans);
-            self.model.try_batch_replace(&spans, size).unwrap();
+            let width = edits[0].chars.len();
+            debug_assert!(edits.iter().all(|edit| edit.chars.len() == width));
+            let starts = edits
+                .iter()
+                .map(|edit| AbsolutePosition::<ByteUnit>::new(edit.chars.start as u32))
+                .collect::<Box<[_]>>();
+            let positions = PositionSliceBatch::new(&starts);
+            let structural = StructuralEditBatch::new(
+                &positions,
+                TextOffset::new(i32::try_from(width).expect("edit width fits i32")),
+                size,
+            );
+            // SAFETY: Trace batches are ascending and disjoint in original
+            // coordinates, and all selections have the same width.
+            unsafe {
+                StructuralEditModel::<AbsolutePosition<ByteUnit>, ByteUnit>::try_apply_structural_batch_unchecked(
+                    &mut self.model,
+                    structural,
+                )
+            }
+            .expect("structural batch edit failed");
         }
         self.anchors[retired].fill(ChunkedAplAnchor::START_SENTINEL);
         self.line_count = updated_line_count(self.line_count, edits, added_lines);
@@ -331,22 +361,24 @@ impl Backend for Texist {
         retired: Range<usize>,
     ) {
         if let [edit] = edits {
-            let range = span(edit.chars.start, edit.chars.end);
-            if edit.chars.is_empty() {
-                self.rope
-                    .insert_or_panic(Position::new(edit.chars.start as u32), text);
-            } else if text.is_empty() {
-                self.rope.delete_or_panic(range);
-            } else {
-                self.rope.replace_or_panic(range, text);
-            }
+            self.rope.apply_edit(TextEdit::new(
+                CharUnit::position(edit.chars.start as u32),
+                CharUnit::offset(i32::try_from(edit.chars.len()).expect("edit width fits i32")),
+                text,
+            ));
         } else {
-            let spans = edits
+            let width = edits[0].chars.len();
+            debug_assert!(edits.iter().all(|edit| edit.chars.len() == width));
+            let starts = edits
                 .iter()
-                .map(|e| span(e.chars.start, e.chars.end))
+                .map(|edit| CharUnit::position(edit.chars.start as u32))
                 .collect::<Box<[_]>>();
-            let spans = SpanSliceBatch::new(&spans);
-            self.rope.batch_replace_or_panic(&spans, text);
+            let starts = PositionSliceBatch::new(&starts);
+            self.rope.apply_batch(TextEditBatch::new(
+                &starts,
+                CharUnit::offset(i32::try_from(width).expect("edit width fits i32")),
+                text,
+            ));
         }
         self.anchors[retired].fill(Anchor::START_SENTINEL);
         self.line_count = updated_line_count(self.line_count, edits, added_lines);
@@ -432,16 +464,24 @@ impl Backend for TexistLocalAplRope {
         retired: Range<usize>,
     ) {
         if let [edit] = edits {
-            self.rope
-                .try_replace(span(edit.chars.start, edit.chars.end), text)
-                .unwrap();
+            self.rope.apply_edit(TextEdit::new(
+                CharUnit::position(edit.chars.start as u32),
+                CharUnit::offset(i32::try_from(edit.chars.len()).expect("edit width fits i32")),
+                text,
+            ));
         } else {
-            let spans = edits
+            let width = edits[0].chars.len();
+            debug_assert!(edits.iter().all(|edit| edit.chars.len() == width));
+            let starts = edits
                 .iter()
-                .map(|edit| span(edit.chars.start, edit.chars.end))
+                .map(|edit| CharUnit::position(edit.chars.start as u32))
                 .collect::<Box<[_]>>();
-            let spans = SpanSliceBatch::new(&spans);
-            self.rope.try_batch_replace(&spans, text).unwrap();
+            let starts = PositionSliceBatch::new(&starts);
+            self.rope.apply_batch(TextEditBatch::new(
+                &starts,
+                CharUnit::offset(i32::try_from(width).expect("edit width fits i32")),
+                text,
+            ));
         }
         self.anchors[retired].fill(LocalAplAnchor::START_SENTINEL);
         self.line_count = updated_line_count(self.line_count, edits, added_lines);

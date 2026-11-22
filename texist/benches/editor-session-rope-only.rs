@@ -16,7 +16,10 @@ use criterion::{
 use editor_core::LineIndex;
 use ropey::Rope;
 use texist::{
-    model::{AbsolutePosition, BoundsSpan, ReadTextSpan, SpanSliceBatch, unit::CharUnit},
+    model::{
+        AbsolutePosition, BoundsSpan, EditText, PositionSliceBatch, ReadTextSpan, TextEdit,
+        TextEditBatch, unit::CharUnit,
+    },
     rope::{bst::RopeBst2D, sumtree_rope::SumTreeRope},
 };
 
@@ -44,36 +47,50 @@ fn span(range: Range<usize>) -> BoundsSpan<AbsolutePosition<CharUnit>> {
     )
 }
 
-type SpanBatch<'a> = SpanSliceBatch<'a, BoundsSpan<AbsolutePosition<CharUnit>>>;
-
 fn replace_sumtree(rope: &mut SumTreeRope, range: Range<usize>, text: &str) {
-    let bounds = span(range.clone());
-    if range.is_empty() {
-        rope.insert_or_panic::<CharUnit>(AbsolutePosition::new(range.start as u32), text);
-    } else if text.is_empty() {
-        rope.delete_or_panic::<CharUnit>(bounds);
-    } else {
-        rope.replace_or_panic::<CharUnit>(bounds, text);
-    }
+    rope.apply_edit(TextEdit::new(
+        CharUnit::position(range.start as u32),
+        CharUnit::offset(i32::try_from(range.len()).expect("edit width fits i32")),
+        text,
+    ));
 }
 
-fn replace_sumtree_batch(rope: &mut SumTreeRope, spans: &SpanBatch<'_>, text: &str) {
-    rope.try_batch_replace::<CharUnit>(spans, text).unwrap();
+fn replace_sumtree_batch(rope: &mut SumTreeRope, ranges: &[Range<usize>], text: &str) {
+    let width = ranges[0].len();
+    debug_assert!(ranges.iter().all(|range| range.len() == width));
+    let starts = ranges
+        .iter()
+        .map(|range| CharUnit::position(range.start as u32))
+        .collect::<Box<[_]>>();
+    let starts = PositionSliceBatch::new(&starts);
+    rope.apply_batch(TextEditBatch::new(
+        &starts,
+        CharUnit::offset(i32::try_from(width).expect("edit width fits i32")),
+        text,
+    ));
 }
 
 fn replace_bst(rope: &mut RopeBst2D, range: Range<usize>, text: &str) {
-    let bounds = span(range.clone());
-    if range.is_empty() {
-        rope.insert_or_panic::<CharUnit, _>(AbsolutePosition::new(range.start as u32), text);
-    } else if text.is_empty() {
-        rope.delete_or_panic::<CharUnit, _>(bounds);
-    } else {
-        rope.replace_or_panic::<CharUnit, _>(bounds, text);
-    }
+    rope.apply_edit(TextEdit::new(
+        CharUnit::position(range.start as u32),
+        CharUnit::offset(i32::try_from(range.len()).expect("edit width fits i32")),
+        text,
+    ));
 }
 
-fn replace_bst_batch(rope: &mut RopeBst2D, spans: &SpanBatch<'_>, text: &str) {
-    rope.batch_replace_or_panic::<CharUnit, _>(spans, text);
+fn replace_bst_batch(rope: &mut RopeBst2D, ranges: &[Range<usize>], text: &str) {
+    let width = ranges[0].len();
+    debug_assert!(ranges.iter().all(|range| range.len() == width));
+    let starts = ranges
+        .iter()
+        .map(|range| CharUnit::position(range.start as u32))
+        .collect::<Box<[_]>>();
+    let starts = PositionSliceBatch::new(&starts);
+    rope.apply_batch(TextEditBatch::new(
+        &starts,
+        CharUnit::offset(i32::try_from(width).expect("edit width fits i32")),
+        text,
+    ));
 }
 
 macro_rules! texist_backend {
@@ -90,9 +107,7 @@ macro_rules! texist_backend {
             }
 
             fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) {
-                let spans = ranges.iter().cloned().map(span).collect::<Box<[_]>>();
-                let batch = SpanSliceBatch::new(&spans);
-                ($replace_batch)(self, &batch, text);
+                ($replace_batch)(self, ranges, text);
             }
 
             fn read(&self, range: Range<usize>) -> String {

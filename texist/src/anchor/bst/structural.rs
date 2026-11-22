@@ -7,17 +7,17 @@
 use std::ops::Range;
 use unyk::num::AdditiveIdentity;
 
-use super::{AnchorBst, LeafEdit, preserves_start_cut};
+use super::{preserves_start_cut, AnchorBst, LeafEdit};
 
 use crate::{
     bst::{
-        BytePosition, EditError, LineLookup, LineSummary, SizeIn, TextSegment, replacement_byte_len,
+        replacement_byte_len, BytePosition, EditError, LineLookup, LineSummary, SizeIn, TextSegment,
     },
     model::{
+        anchor::{PositionResolution, SpanResolution, StructuralEditModel},
+        unit::ByteUnit,
         BatchStructuralOffsetEditError, PositionError, StructuralOffsetEditError, TextOffset,
         TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
-        anchor::{PositionResolution, SpanResolution, StructuralEdit},
-        unit::ByteUnit,
     },
     sumtree::{Segment, Summary},
 };
@@ -616,7 +616,7 @@ fn structural_offset_bounds(
     Ok((base.min(end), upper))
 }
 
-impl<P: TextPosition> StructuralEdit<P, ByteUnit> for StructuralAnchorBst1D
+impl<P: TextPosition> StructuralEditModel<P, ByteUnit> for StructuralAnchorBst1D
 where
     Self: PositionResolution<P, ByteUnit>,
 {
@@ -699,6 +699,32 @@ where
             StructuralSegment1D::new(new_size.raw),
             new_size.raw != 0,
             new_size.raw,
+            || StructuralSegment1D::new(0),
+        )
+        .map_err(Into::into)
+    }
+
+    unsafe fn try_apply_structural_batch_unchecked<B: TextPositionBatch<Member = P>>(
+        &mut self,
+        edit: crate::model::StructuralEditBatch<'_, B, ByteUnit>,
+    ) -> Result<(), BatchStructuralOffsetEditError> {
+        let original_size = self.bst.byte_len();
+        let mut ranges = Vec::with_capacity(edit.positions.len() as usize);
+        for i in 0..edit.positions.len() {
+            let base = self.try_resolve_position(edit.positions.get(i))?.raw;
+            ranges.push(structural_offset_bounds(base, edit.offset, original_size)?);
+        }
+        let mut size = original_size;
+        for &(start, end) in ranges.iter().rev() {
+            size = (size - (end - start))
+                .checked_add(edit.new_size.raw)
+                .ok_or(EditError::SizeOverflow)?;
+        }
+        self.apply_segment_ranges::<ByteUnit, true>(
+            &ranges,
+            StructuralSegment1D::new(edit.new_size.raw),
+            edit.new_size.raw != 0,
+            edit.new_size.raw,
             || StructuralSegment1D::new(0),
         )
         .map_err(Into::into)

@@ -114,12 +114,18 @@ directly on endpoint entries and can cross chunk boundaries.
 
 ## Checked edits
 
-Import `model::EditText` for checked rope methods such as `try_insert`,
-`try_replace`, and `try_apply_edit`. The plain names panic on invalid input.
-`TextEdit`
-holds a base position, signed selection offset, and replacement text.
-`TextEditBatch` shares one offset and replacement across positions in the
-original document. Use `replace` or `batch_replace` for explicit bounds.
+Import `model::EditText` and pass a `TextEdit` to `try_apply_edit` (or a
+`TextEditBatch` to `try_apply_batch`). A zero offset inserts at the base
+position; an empty replacement deletes the selected text. The plain `apply_*`
+methods panic if an edit fails.
+`TextEdit` holds a position of any model-supported kind, a signed selection
+offset, and replacement content. `TextEditBatch` shares an offset and content
+across positions in the original document. Applying either form returns the
+text removed by the edit; batch results follow the input position order.
+`StructuralEdit` and `StructuralEditBatch` carry the same position and
+offset data plus the new size, without content, for anchor-only models. A
+`TextEdit` can produce that structural form or be constructed from it and
+matching text.
 `TextLength` measures
 the document as a `TextSize<U>`, and `VisitRowStarts` visits consecutive
 LF-delimited row starts on models that support line lookup.
@@ -162,7 +168,7 @@ and length the caller has already established.
 
 The editor-session and anchor-only results below are from the November 22,
 2026 run against shipped Texist 0.7.0 commit `4c5d609`. The standalone-rope
-table uses the latest aligned 10-workload run on the Texist 0.7.2 candidate.
+table uses the latest aligned 10-workload run on shipped Texist 0.7.2.
 Timing tables show Criterion point estimates in milliseconds. Each editor-session
 suite has 14 replay cases; the rope-only suite has four distinct edit cases
 and six query workloads. Replay timings exclude construction, which is

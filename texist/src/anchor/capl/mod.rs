@@ -7,17 +7,17 @@ use std::{cmp, num::NonZeroU32};
 use unyk::collections::SlabPool;
 
 use crate::model::{
-    AbsolutePosition, AnchorCreationError, BatchStructuralOffsetEditError, BoundsSpan,
-    DestroyAnchorError, Extent, InvalidHandle, PositionError, StructuralOffsetEditError,
-    TextOffset, TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
     anchor::{
         AnchorAffinity, AnchorHandle, AnchorModel, BatchCreateAnchors, BatchCreatePairs,
         BatchStructuralEditError, CoincidentAnchorAccess, CoincidentAnchorsHandle, CreateAnchor,
         CreatePair, DestroyAnchor, DestroyPair, PairAffinity, PairAnchors, PairHandle,
-        PositionOperations, PositionResolution, SpanResolution, StructuralEdit,
-        StructuralEditError, StructuralSpanEdit,
+        PositionOperations, PositionResolution, SpanResolution, StructuralEditError,
+        StructuralEditModel, StructuralSpanEdit,
     },
     unit::ByteUnit,
+    AbsolutePosition, AnchorCreationError, BatchStructuralOffsetEditError, BoundsSpan,
+    DestroyAnchorError, Extent, InvalidHandle, PositionError, StructuralOffsetEditError,
+    TextOffset, TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
 };
 
 use super::relocate::ChunkEdit;
@@ -398,6 +398,28 @@ impl ChunkedApl {
         Ok(())
     }
 
+    fn replace_batch_ordered_unchecked(
+        &mut self,
+        edits: Vec<(u32, u32)>,
+        inserted: Size,
+    ) -> Result<(), EditError> {
+        let mut size = self.size;
+        for &(start, end) in edits.iter().rev() {
+            if end > self.size {
+                return Err(EditError::OutOfBounds);
+            }
+            let removed = end.checked_sub(start).ok_or(EditError::OutOfBounds)?;
+            size = size
+                .checked_sub(removed)
+                .and_then(|size| size.checked_add(inserted.raw))
+                .ok_or(EditError::SizeOverflow)?;
+        }
+        for (start, end) in edits.into_iter().rev() {
+            self.replace_valid(start, end, inserted.raw);
+        }
+        Ok(())
+    }
+
     fn replace_valid(&mut self, start: u32, end: u32, inserted: u32) {
         let deleting = start != end;
         if !deleting && inserted == 0 {
@@ -712,7 +734,7 @@ impl ChunkedApl {
     }
 }
 
-impl<P: TextPosition> StructuralEdit<P, ByteUnit> for ChunkedApl
+impl<P: TextPosition> StructuralEditModel<P, ByteUnit> for ChunkedApl
 where
     Self: PositionResolution<P, ByteUnit>,
 {
@@ -746,6 +768,22 @@ where
             edits.push(normalized(BoundsSpan::new(at, end)));
         }
         self.replace_batch(edits, inserted)
+            .map_err(|error| crate::bst::EditError::from(error).into())
+    }
+
+    unsafe fn try_apply_structural_batch_unchecked<B: TextPositionBatch<Member = P>>(
+        &mut self,
+        edit: crate::model::StructuralEditBatch<'_, B, ByteUnit>,
+    ) -> Result<(), BatchStructuralOffsetEditError> {
+        let mut edits = Vec::with_capacity(edit.positions.len() as usize);
+        for i in 0..edit.positions.len() {
+            let at = self.try_resolve_position(edit.positions.get(i))?;
+            let end = at
+                .checked_shift(edit.offset)
+                .ok_or(PositionError::OutOfBounds)?;
+            edits.push(normalized(BoundsSpan::new(at, end)));
+        }
+        self.replace_batch_ordered_unchecked(edits, edit.new_size)
             .map_err(|error| crate::bst::EditError::from(error).into())
     }
 

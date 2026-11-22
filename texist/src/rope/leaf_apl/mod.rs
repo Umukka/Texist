@@ -180,6 +180,28 @@ where
     }
 }
 
+impl<U: TextUnit> PositionResolution<AbsolutePosition<U>, U> for LeafAplSumTreeRope
+where
+    TextMetadata: SizeIn<U>,
+{
+    fn try_resolve_position(
+        &self,
+        position: AbsolutePosition<U>,
+    ) -> Result<AbsolutePosition<U>, PositionError> {
+        (position.raw <= self.tree.size_in::<U>())
+            .then_some(position)
+            .ok_or(PositionError::OutOfBounds)
+    }
+
+    fn resolve_position(&self, position: AbsolutePosition<U>) -> AbsolutePosition<U> {
+        assert!(
+            position.raw <= self.tree.size_in::<U>(),
+            "position is out of bounds"
+        );
+        position
+    }
+}
+
 impl<U: TextUnit> ReadTextPosition<AbsolutePosition<U>, U> for LeafAplSumTreeRope
 where
     TextMetadata: SizeIn<U>,

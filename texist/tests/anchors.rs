@@ -16,7 +16,7 @@ use texist::{
             AnchorAffinity, AnchorHandle, CoincidentAnchorAccess, CreateAnchor, CreatePair,
             DestroyAnchor, DestroyPair, PairAffinity, PairAnchors, PositionOperations,
             PositionQuery, PositionQueryResult, PositionResolution, SpanOperations, SpanQuery,
-            SpanResolution, StructuralEdit,
+            SpanResolution, StructuralEditModel,
         },
         unit::ByteUnit,
     },
@@ -363,7 +363,7 @@ fn batch_edits_use_original_positions() {
         model.create_anchor(pos(8), AnchorAffinity::After),
     ];
     let anchors = PositionSliceBatch::new(&anchors);
-    <StructuralAnchorBst1D as StructuralEdit<Anchor, ByteUnit>>::batch_apply_edit(
+    <StructuralAnchorBst1D as StructuralEditModel<Anchor, ByteUnit>>::batch_apply_edit(
         &mut model,
         &anchors,
         TextOffset::new(2),

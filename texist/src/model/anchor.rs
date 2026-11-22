@@ -4,7 +4,10 @@
 //! and deletion-edge inclusion independently for each anchor. Coincident group
 //! handles identify anchors on one boundary, rather than arbitrary collections.
 
-use super::{AbsolutePosition, BoundsSpan, TextOffset, TextPosition, TextSize, TextSpan, TextUnit};
+use super::{
+    AbsolutePosition, BoundsSpan, StructuralEdit, StructuralEditBatch, TextOffset, TextPosition,
+    TextSize, TextSpan, TextUnit,
+};
 use crate::model::{
     AnchorCreationError, BatchAnchorCreationError, BatchStructuralOffsetEditError,
     DestroyAnchorError, InvalidHandle, PositionError, StructuralOffsetEditError, TextPositionBatch,
@@ -18,7 +21,7 @@ pub trait AnchorModel: Sized {
     type Anchor: AnchorHandle;
     /// The model's identity for a pair owning two endpoint anchors.
     type Pair: PairHandle;
-    /// The model's identity for anchors sharing a boundary.
+    /// The models for anchors sharing a boundary.
     type CoincidentAnchors: CoincidentAnchorsHandle;
 }
 
@@ -196,7 +199,7 @@ pub trait DestroyPair: AnchorModel {
 pub trait PairAnchors: AnchorModel {
     /// Return the endpoint identities owned by a live pair without transferring ownership.
     fn try_pair_anchors(&self, pair: Self::Pair)
-    -> Result<BoundsSpan<Self::Anchor>, InvalidHandle>;
+        -> Result<BoundsSpan<Self::Anchor>, InvalidHandle>;
 
     fn pair_anchors(&self, pair: Self::Pair) -> BoundsSpan<Self::Anchor> {
         self.try_pair_anchors(pair).expect("pair anchors failed")
@@ -650,7 +653,7 @@ pub trait SpanOperations<S: TextSpan, U: TextUnit>: AnchorModel {
 /// Replace a signed selection using length-only structural metadata.
 ///
 /// This capability does not supply replacement text or line-break metadata.
-pub trait StructuralEdit<P: TextPosition, U: TextUnit>: AnchorModel {
+pub trait StructuralEditModel<P: TextPosition, U: TextUnit>: AnchorModel {
     /// Replace the range from the position to the displaced position.
     fn try_apply_edit(
         &mut self,
@@ -667,6 +670,40 @@ pub trait StructuralEdit<P: TextPosition, U: TextUnit>: AnchorModel {
         new_size: TextSize<U>,
     ) -> Result<(), BatchStructuralOffsetEditError>;
 
+    /// Apply a snapshot batch whose resolved selections are already ordered and disjoint.
+    /// Implementations may skip sorting and overlap validation.
+    ///
+    /// Invalid positions, bounds, size overflow, and model storage limits are still
+    /// reported where the implementation can check them without sorting the batch.
+    ///
+    /// # Safety
+    /// In original-document coordinates, the normalized selection ranges produced by
+    /// `positions` and `selection_offset` must be in nondecreasing order and must not
+    /// overlap. Repeated zero-width selections at the same position are allowed.
+    /// Violating this requirement may corrupt the model's structural invariants.
+    unsafe fn try_apply_structural_batch_unchecked<B: TextPositionBatch<Member = P>>(
+        &mut self,
+        edit: StructuralEditBatch<'_, B, U>,
+    ) -> Result<(), BatchStructuralOffsetEditError> {
+        self.try_batch_apply_edit(edit.positions, edit.offset, edit.new_size)
+    }
+
+    /// Apply content-free edit data to this anchor model.
+    fn try_apply_structural_edit(
+        &mut self,
+        edit: StructuralEdit<P, U>,
+    ) -> Result<(), StructuralOffsetEditError> {
+        self.try_apply_edit(edit.base, edit.offset, edit.new_size)
+    }
+
+    /// Apply a content-free snapshot batch to this anchor model.
+    fn try_apply_structural_batch<B: TextPositionBatch<Member = P>>(
+        &mut self,
+        edit: StructuralEditBatch<'_, B, U>,
+    ) -> Result<(), BatchStructuralOffsetEditError> {
+        self.try_batch_apply_edit(edit.positions, edit.offset, edit.new_size)
+    }
+
     fn apply_edit(&mut self, pos: P, selection_offset: TextOffset<U>, new_size: TextSize<U>) {
         self.try_apply_edit(pos, selection_offset, new_size)
             .expect("structural edit failed");
@@ -679,6 +716,21 @@ pub trait StructuralEdit<P: TextPosition, U: TextUnit>: AnchorModel {
         new_size: TextSize<U>,
     ) {
         self.try_batch_apply_edit(positions, selection_offset, new_size)
+            .expect("structural edit batch failed");
+    }
+
+    /// Apply content-free edit data, panicking if it fails.
+    fn apply_structural_edit(&mut self, edit: StructuralEdit<P, U>) {
+        self.try_apply_structural_edit(edit)
+            .expect("structural edit failed");
+    }
+
+    /// Apply a content-free snapshot batch, panicking if it fails.
+    fn apply_structural_batch<B: TextPositionBatch<Member = P>>(
+        &mut self,
+        edit: StructuralEditBatch<'_, B, U>,
+    ) {
+        self.try_apply_structural_batch(edit)
             .expect("structural edit batch failed");
     }
 }

@@ -800,7 +800,7 @@ fn leaf_replacements_keep_before_cut_pairs_and_refresh_changed_metadata() {
 fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
     use crate::{
         bst::EditError,
-        model::{DeleteTextError, EditText, anchor::PairAnchors},
+        model::{EditText, ReplaceTextError, TextEdit, TextOffset, anchor::PairAnchors},
     };
 
     let mut rope = RopeBst2D::from_text("abcdefg");
@@ -836,8 +836,11 @@ fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
         Err(EditError::ReferenceOverflow)
     );
     assert_eq!(
-        EditText::try_delete(&mut rope, span(1, 5)),
-        Err(DeleteTextError::StorageLimit)
+        EditText::try_apply_edit(
+            &mut rope,
+            TextEdit::new(pos(1), TextOffset::new(4), ""),
+        ),
+        Err(ReplaceTextError::StorageLimit)
     );
     assert_eq!(text(&rope), "abcdefg");
     assert_eq!(rope.resolve_position(interior), pos(3));
@@ -912,7 +915,14 @@ fn checked_creation_and_edits_report_unicode_and_batch_errors() {
         Err(BatchTextEditError::OverlappingEdits)
     );
     assert_eq!(
-        EditText::try_batch_replace(&mut rope, &SpanSliceBatch::new(&[span(0, 99)]), "x"),
+        EditText::try_apply_batch(
+            &mut rope,
+            TextEditBatch::new(
+                &PositionSliceBatch::new(&[pos(0)]),
+                TextOffset::new(99),
+                "x",
+            ),
+        ),
         Err(BatchTextEditError::Edit(ReplaceTextError::OutOfBounds))
     );
 
