@@ -3,11 +3,11 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: texist/scripts/perf-iteration.sh <bench-target> <backend> <exact-criterion-id>
+Usage: scripts/perf-iteration.sh <bench-target> <backend> <exact-criterion-id>
 
 Targets: editor-session-anchor-only, editor-session-combined, editor-session-rope-only
 Runs one exact Criterion case under Linux perf and reports counters per measured
-Criterion iteration. Results are saved under texist/benchmarks/per-iteration/.
+Criterion iteration. Results are saved under benchmarks/per-iteration/.
 Set PERF_MEASUREMENT_TIME (default: 10 seconds) and PERF_SAMPLE_SIZE (default: 10).
 EOF
 }

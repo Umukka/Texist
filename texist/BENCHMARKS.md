@@ -7,13 +7,13 @@ root:
 ./texist/scripts/benchmark-ultimate.sh
 ```
 
-The runner stores timing and memory reports under `texist/benchmarks/`. It runs
-from the crate directory, so Criterion writes to its default
+The runner stores timing and memory reports under `texist/benchmarks/`. It
+changes into the crate directory before running benchmarks, so Criterion writes to its default
 `texist/target/criterion/`; benchmark code does not configure its output
 directory. Timing runs generate Criterion SVG plots and HTML reports there.
 
 Use `fish texist/scripts/benchmark-ultimate.fish` from Fish, or
-`.\texist\scripts\benchmark-ultimate.ps1` from PowerShell. From Windows Command Prompt,
+`texist\scripts\benchmark-ultimate.ps1` from PowerShell. From Windows Command Prompt,
 run `texist\scripts\benchmark-ultimate.bat`. Hardware-counter profiling is
 available separately through the `perf-*` scripts on Linux.
 
@@ -56,9 +56,21 @@ maintains anchors, tracks selection and fold state, resolves feature endpoints,
 and assembles viewport snapshots.
 The reference editor validates those results in both suites. Text content
 and Unicode index validation apply to the rope suite.
+Both session targets include focused BST boundary-navigation workloads on the
+`structural_medium` and `navigation_large` fixtures. Each workload uses one
+boundary cursor for 256 local-jitter, monotone, or scattered offsets; cursor
+construction is included in the timing. SumTree's ordinary multi-chunk range
+reads also use its moving coordinate cursor to locate the end leaf from the
+start leaf, so the existing `range_reads` suite measures that path in context.
+
+```fish
+env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-anchor-only -- 'boundary_navigation/structural_medium'
+env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-combined -- 'boundary_navigation/structural_medium'
+```
 
 Time either full session matrix from the repository root. Each target has
 14 replay configurations.
+
 
 ```bash
 mkdir -p texist/benchmarks
@@ -81,9 +93,9 @@ env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path t
 ```
 
 Criterion uses 10 samples, a one-second warm-up, and a three-second target
-measurement time per case. Criterion samples use its default `target/criterion/`
-directory relative to the benchmark process's working directory. The all-suite
-runner starts from `texist/`, so its samples are in `texist/target/criterion/`.
+measurement time per case. Criterion samples use its default
+`texist/target/criterion/` directory relative to the benchmark process's working
+directory. The all-suite runner changes into the crate directory before running.
 
 ### Validation and profiling
 
@@ -114,8 +126,7 @@ that change a cached position.
 On Linux, `texist/scripts/perf-bench.sh` runs one existing Criterion benchmark under
 `perf stat`, repeating the process three times by default. It records cycles,
 instructions, cache references and misses, branches, and branch misses in
-`texist/benchmarks/perf/`. Criterion samples and HTML reports use Criterion's
-default `texist/target/criterion/` directory in the runner. Pass the script's backend name and a Criterion filter to profile one
+`texist/benchmarks/perf/`. The launcher changes into `texist/` before running Cargo, so Criterion samples and HTML reports use `texist/target/criterion/`. Pass the script's backend name and a Criterion filter to profile one
 implementation and workload. In editor-session suites, setting the selected
 backend skips reference validation and avoids constructing other models, so
 their setup does not swamp the hardware counters. Normal benchmark runs still

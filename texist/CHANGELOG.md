@@ -1,5 +1,23 @@
 # Changelog
 
+Version history for Texist.
+
+## `texist` 0.7.0
+
+- Removed BST-specific delta propagation (`DeltaSegment` and the delta-root
+  constructors). `DeltaSummary` remains available to SumTree and leaf APL.
+- Moved oversized-leaf tracking into edit-local scratch storage instead of
+  retaining a queue in every BST.
+- Changed BST's unsafe unchecked node and union accessors to use debug-only
+  invariant assertions and unchecked storage access.
+- Removed repeated bounds checks after typed positions and spans are resolved,
+  and replaced guaranteed-success SumTree lookups with in-bounds traversal paths.
+- Added BST boundary-navigation workloads that use a cursor for repeated local,
+  monotone, and scattered nearest-boundary queries. Added a SumTree coordinate
+  cursor and use it to find end leaves in multi-chunk range reads.
+- Removed explicit whole-tree BST rebalancing and trailing-slab release APIs,
+  together with their benchmark scheduling and configuration.
+
 ## 0.6.1
 
 - Added unit-scoped `position`, `offset`, and `size` constructors to `ByteUnit`,
@@ -10,7 +28,7 @@
 - Added single-model Linux hardware-counter profiling for each benchmark suite.
 - Added all-suite launchers for Bash, Fish, and PowerShell/Windows Command
   Prompt that run timing and memory profiles. Criterion SVG plots and HTML
-  reports are written under `texist/target/criterion/`.
+  reports are written under `target/criterion/`.
 - Added an exact-case profiler that normalizes hardware counters by Criterion's
   measured iteration count, with documented setup and harness overhead.
 - Added a matrix runner for per-operation perf counters across every applicable
@@ -168,7 +186,7 @@
   frame-to-edit ratios, and anchor density sweeps. The anchor target measures
   anchor maintenance and queries without text storage or line indexing and
   includes chunked APL. Published results include replay, setup, and uncached
-  feature resolution measurements. [Benchmark results](https://codeberg.org/umukka/Texist/src/branch/main/README.md#benchmarks)
+  feature resolution measurements. [Benchmark results](README.md#benchmarks)
 
 ## 0.1.0
 

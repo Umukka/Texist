@@ -7,11 +7,8 @@ use std::{
 use texist::{
     anchor::bst::{
         Anchor, Pair,
-        structural::{
-            StructuralAnchorBst1D, StructuralAnchorBst2D, StructuralSegment1D, StructuralSegment2D,
-        },
+        structural::{StructuralAnchorBst1D, StructuralAnchorBst2D, StructuralSegment2D},
     },
-    bst::DeltaSegment,
     model::{
         AbsolutePosition, BoundsSpan, Extent, OffsetSpan, Point, PositionSliceBatch, Row,
         SpanSliceBatch, TextOffset, TextSize,
@@ -377,10 +374,7 @@ fn batch_edits_use_original_positions() {
 }
 
 #[test]
-fn structural_edits_propagate_wide_and_opposing_deltas() {
-    let mut segment = StructuralSegment1D::new(u32::MAX - 1);
-    assert_eq!(segment.mutate_with_delta(10), 1);
-
+fn structural_edits_preserve_wide_and_opposing_deltas() {
     let mut model = StructuralAnchorBst1D::with_size(TextSize::new(20));
     let left = model.create_anchor(pos(10), AnchorAffinity::Before);
     let right = model.create_anchor(pos(16), AnchorAffinity::After);
@@ -453,30 +447,6 @@ fn overlapping_batch_is_rejected_before_mutation() {
     assert_eq!(model.size(), TextSize::new(8));
     let resolved: AbsolutePosition<ByteUnit> = model.resolve_position(anchor);
     assert_eq!(resolved.raw, 6);
-}
-
-#[test]
-fn rebalancing_the_anchor_model_preserves_anchors_and_pairs() {
-    let mut model = StructuralAnchorBst1D::with_size(TextSize::new(80));
-    assert!(!model.rebalance_tree());
-    let old_root = model.create_anchor(pos(50), AnchorAffinity::Before);
-    let pair = model.create_pair(span(10, 20), PairAffinity::Outer);
-    let endpoints = model.pair_anchors(pair);
-    let anchors: Vec<_> = (11..=16)
-        .map(|at| model.create_anchor(pos(at), AnchorAffinity::After))
-        .collect();
-
-    assert!(model.rebalance_tree());
-    assert!(!model.rebalance_tree());
-    assert_eq!(model.pair_anchors(pair), endpoints);
-    assert_eq!(resolve(&model, old_root), 50);
-    for (anchor, at) in anchors.into_iter().zip(11..=16) {
-        assert_eq!(resolve(&model, anchor), at);
-    }
-
-    model.insert(pos(5), TextSize::new(3));
-    let bounds: BoundsSpan<AbsolutePosition<ByteUnit>> = model.resolve_span(pair);
-    assert_eq!(bounds, span(13, 23));
 }
 
 #[test]

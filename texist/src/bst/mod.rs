@@ -7,18 +7,12 @@
 //! are derived from topology. Removing a subdivision merges text; deleting a text range
 //! is a separate operation. Handles must belong to this tree and remain live.
 //!
-//! Callers can explicitly rebalance the whole tree.
 
 use crate::model::unit::TextUnit;
-pub use crate::sumtree::{DeltaSummary, Summary as TextSummary};
+pub use crate::sumtree::Summary as TextSummary;
 use crate::sumtree::{Segment, Summary};
 use std::{
-    cmp,
-    collections::HashSet,
-    marker::PhantomData,
-    mem::ManuallyDrop,
-    num::NonZeroU32,
-    ops::{AddAssign, Range},
+    cmp, collections::HashSet, marker::PhantomData, mem::ManuallyDrop, num::NonZeroU32, ops::Range,
     ptr,
 };
 use unyk::{
@@ -91,14 +85,6 @@ pub struct Bst<S: TextSegment, const MAX_WEIGHT: u32 = { u32::MAX }> {
     nodes: SlabArray<Option<Node<S>>>,
     /// Stable boundary identities, reference counts, and current node locations.
     boundaries: SlabPool<BoundaryEntry>,
-    delta_edits: Option<DeltaEdits<S, MAX_WEIGHT>>,
-    /// Leaves to split once the current edit no longer holds their indices.
-    oversized: Vec<NodeIndex>,
-}
-
-struct DeltaEdits<S: TextSegment, const MAX_WEIGHT: u32> {
-    update_ancestors: fn(&mut Bst<S, MAX_WEIGHT>, NodeIndex, &S::Summary, &S::Summary),
-    apply_batch: fn(&mut Bst<S, MAX_WEIGHT>, &[LeafEdit], &mut dyn FnMut(S, &[LeafEdit]) -> S),
 }
 
 /// Walk neighboring cuts during a sequence of nearby queries in one coordinate unit.
@@ -281,21 +267,35 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         &self,
         start: u32,
         end: u32,
-        mut visit: impl FnMut(&S, Range<u32>),
+        visit: impl FnMut(&S, Range<u32>),
     ) where
         S: BytePosition<U>,
         S::Summary: SizeIn<U>,
     {
         let (start, end) = (start.min(end), start.max(end));
         assert!(end <= self.size_in::<U>(), "span is out of bounds");
+        self.visit_segments_in_bounds::<U>(start, end, visit);
+    }
+
+    /// Visit a normalized span whose endpoints are already known to be in bounds.
+    pub(crate) fn visit_segments_in_bounds<U: TextUnit>(
+        &self,
+        start: u32,
+        end: u32,
+        mut visit: impl FnMut(&S, Range<u32>),
+    ) where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        debug_assert!(start <= end);
         if start != end {
             self.visit_segments_under::<U, false>(NodeIndex::ROOT, 0, start, end, &mut visit)
                 .expect("invalid text span");
         }
     }
 
-    /// Visit checked byte ranges without performing a separate validation traversal.
-    pub(crate) fn try_visit_segments_in_span<U: TextUnit>(
+    /// Visit a normalized span after its document bounds have already been validated.
+    pub(crate) fn try_visit_segments_in_bounds<U: TextUnit>(
         &self,
         start: u32,
         end: u32,
@@ -306,9 +306,6 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         S::Summary: SizeIn<U>,
     {
         debug_assert!(start <= end);
-        if end > self.size_in::<U>() {
-            return Err(EditError::OutOfBounds);
-        }
         if start != end {
             self.visit_segments_under::<U, true>(NodeIndex::ROOT, 0, start, end, &mut visit)?;
         }
@@ -648,15 +645,16 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         size.checked_add(summary.size_in())
             .ok_or(EditError::SizeOverflow)?;
         self.check_byte_growth(summary.size())?;
+        let mut oversized = Vec::new();
         match self.locate_insertion::<U>(position) {
             InsertionSite::Cut(node, _) => {
-                self.insert_at_known_cut::<Right>(node, inserted);
+                self.insert_at_known_cut::<Right>(node, inserted, &mut oversized);
             }
             InsertionSite::Leaf(node, local) => {
-                self.try_insert_at_leaf::<U>(node, local, inserted)?
+                self.try_insert_at_leaf::<U>(node, local, inserted, &mut oversized)?
             }
         }
-        self.normalize_storage()
+        self.normalize_storage(&mut oversized)
     }
 
     pub(crate) fn locate_insertion<U: TextUnit>(&self, position: u32) -> InsertionSite
@@ -680,14 +678,17 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         node: NodeIndex,
         local: u32,
         inserted: S,
+        oversized: &mut Vec<NodeIndex>,
     ) -> Result<(), EditError>
     where
         S: BytePosition<U>,
     {
         let at = self.leaf_byte_position::<U>(node, local)?;
-        self.update_leaf_segment(node, |segment| {
-            segment.replace_byte_range(at..at, Some(inserted))
-        });
+        self.update_leaf_segment(
+            node,
+            |segment| segment.replace_byte_range(at..at, Some(inserted)),
+            oversized,
+        );
         Ok(())
     }
 
@@ -745,12 +746,13 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             return Err(EditError::InvalidBranch);
         }
         self.check_byte_growth(inserted.summary().size())?;
+        let mut oversized = Vec::new();
         if B::SIBLING_OFFSET == Left::SIBLING_OFFSET {
-            self.insert_at_known_cut::<Left>(node, inserted);
+            self.insert_at_known_cut::<Left>(node, inserted, &mut oversized);
         } else {
-            self.insert_at_known_cut::<Right>(node, inserted);
+            self.insert_at_known_cut::<Right>(node, inserted, &mut oversized);
         }
-        self.normalize_storage()
+        self.normalize_storage(&mut oversized)
     }
 
     #[inline]
@@ -796,10 +798,15 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 
     /// Insert beside a known cut after checking the document size.
     /// The caller selects Left or Right and the cut remains in its slot.
-    pub(crate) fn insert_at_known_cut<B: Branch>(&mut self, cut: NodeIndex, inserted: S) {
+    pub(crate) fn insert_at_known_cut<B: Branch>(
+        &mut self,
+        cut: NodeIndex,
+        inserted: S,
+        oversized: &mut Vec<NodeIndex>,
+    ) {
         let (node, _) = self.fringe_leaf::<B>(cut);
         if B::SIBLING_OFFSET == Left::SIBLING_OFFSET {
-            self.update_leaf_segment(node, |segment| S::merge(segment, inserted));
+            self.update_leaf_segment(node, |segment| S::merge(segment, inserted), oversized);
         } else {
             self.replace_leaf_bytes(
                 LeafEdit {
@@ -807,6 +814,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                     bytes: 0..0,
                 },
                 Some(inserted),
+                oversized,
             );
         }
     }
@@ -870,10 +878,17 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     }
 
     /// Apply a validated leaf-local edit after checking the resulting size.
-    pub(crate) fn replace_leaf_bytes(&mut self, edit: LeafEdit, replacement: Option<S>) {
-        self.update_leaf_segment(edit.leaf, |segment| {
-            segment.replace_byte_range(edit.bytes, replacement)
-        });
+    pub(crate) fn replace_leaf_bytes(
+        &mut self,
+        edit: LeafEdit,
+        replacement: Option<S>,
+        oversized: &mut Vec<NodeIndex>,
+    ) {
+        self.update_leaf_segment(
+            edit.leaf,
+            |segment| segment.replace_byte_range(edit.bytes, replacement),
+            oversized,
+        );
     }
 
     /// Plan the rightmost run of sorted edits that can leave cuts in place.
@@ -907,6 +922,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     where
         S: Clone,
     {
+        let mut oversized = Vec::new();
         if !SIZE_CHECKED {
             let mut size = self.byte_len();
             for edit in edits {
@@ -916,8 +932,8 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             }
         }
         if let [edit] = edits {
-            self.replace_leaf_bytes(edit.clone(), replacement);
-            return self.normalize_storage();
+            self.replace_leaf_bytes(edit.clone(), replacement, &mut oversized);
+            return self.normalize_storage(&mut oversized);
         }
 
         let mut remaining = edits.len();
@@ -937,18 +953,8 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 )
             }
         };
-        if let Some(deltas) = &self.delta_edits {
-            (deltas.apply_batch)(self, edits, &mut update_leaf);
-        } else {
-            self.apply_leaf_edits(
-                NodeIndex::ROOT,
-                edits,
-                &mut update_leaf,
-                None::<fn(&S::Summary, &S::Summary) -> i64>,
-                |_, _| {},
-            );
-        }
-        self.normalize_storage()
+        self.apply_leaf_edits(NodeIndex::ROOT, edits, &mut update_leaf, &mut oversized);
+        self.normalize_storage(&mut oversized)
     }
 
     /// Share descent, collecting edits right to left until a cut needs repair.
@@ -1019,63 +1025,43 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     }
 
     /// Apply edited leaves in document order and refresh their shared ancestors.
-    fn apply_leaf_edits<D: AddAssign>(
+    fn apply_leaf_edits(
         &mut self,
         node: NodeIndex,
         edits: &[LeafEdit],
         update_leaf: &mut (impl FnMut(S, &[LeafEdit]) -> S + ?Sized),
-        between: Option<impl Fn(&S::Summary, &S::Summary) -> D + Copy>,
-        apply_delta: impl Fn(&mut S::Summary, &D) + Copy,
-    ) -> Option<D> {
+        oversized: &mut Vec<NodeIndex>,
+    ) {
         if edits.is_empty() {
-            return None;
+            return;
         }
         if unsafe { self.get_node_unchecked(node) }.is_leaf() {
-            let mut entry = unsafe { self.take_node_unchecked(node) };
-            let previous =
-                between.map(|_| std::mem::replace(&mut entry.local_summary, S::Summary::ZERO));
+            let entry = unsafe { self.take_node_unchecked(node) };
             let leaf = Node::new_leaf(update_leaf(entry.into_leaf_segment(), edits));
-            self.track_leaf_weight(node, &leaf);
-            let delta = between
-                .zip(previous)
-                .map(|(between, previous)| between(&previous, &leaf.local_summary));
+            self.track_leaf_weight(node, &leaf, oversized);
             // SAFETY: Taking the old leaf left this slot allocated.
             *self.node_slot_mut(node) = Some(leaf);
-            return delta;
+            return;
         }
 
         let (right, left) = edits.split_at(edits.partition_point(|edit| edit.leaf > node));
-        let left = self.apply_leaf_edits(node.left(), left, update_leaf, between, apply_delta);
-        let right = self.apply_leaf_edits(node.right(), right, update_leaf, between, apply_delta);
-        let delta = match (left, right) {
-            (Some(mut left), Some(right)) => {
-                left += right;
-                Some(left)
-            }
-            (left, right) => left.or(right),
-        };
-        if let Some(delta) = delta.as_ref() {
-            apply_delta(
-                &mut unsafe { self.get_node_mut_unchecked(node) }.local_summary,
-                delta,
-            );
-        } else {
-            self.refresh_node(node);
-        }
-        delta
+        self.apply_leaf_edits(node.left(), left, update_leaf, oversized);
+        self.apply_leaf_edits(node.right(), right, update_leaf, oversized);
+        self.refresh_node(node);
     }
 
     /// Replace an occupied leaf and refresh only its ancestor path.
-    fn update_leaf_segment(&mut self, node: NodeIndex, update: impl FnOnce(S) -> S) {
+    fn update_leaf_segment(
+        &mut self,
+        node: NodeIndex,
+        update: impl FnOnce(S) -> S,
+        oversized: &mut Vec<NodeIndex>,
+    ) {
         let mut entry = unsafe { self.take_node_unchecked(node) };
         let previous = std::mem::replace(&mut entry.local_summary, S::Summary::ZERO);
         let leaf = Node::new_leaf(update(entry.into_leaf_segment()));
-        self.track_leaf_weight(node, &leaf);
-        let mut refresh = !previous.same_summary(&leaf.local_summary);
-        if refresh && let Some(deltas) = &self.delta_edits {
-            (deltas.update_ancestors)(self, node, &previous, &leaf.local_summary);
-            refresh = false;
-        }
+        self.track_leaf_weight(node, &leaf, oversized);
+        let refresh = !previous.same_summary(&leaf.local_summary);
         // SAFETY: Taking the old leaf left this slot allocated.
         *self.node_slot_mut(node) = Some(leaf);
         if refresh {
@@ -1085,39 +1071,6 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 current = parent;
             }
         }
-    }
-
-    fn update_ancestors_by_delta(
-        &mut self,
-        mut node: NodeIndex,
-        before: &S::Summary,
-        after: &S::Summary,
-    ) where
-        S::Summary: DeltaSummary,
-    {
-        let delta = after.delta(before);
-        while let Some(parent) = node.parent() {
-            unsafe { self.get_node_mut_unchecked(parent) }
-                .local_summary
-                .apply_delta(&delta);
-            node = parent;
-        }
-    }
-
-    fn apply_batch_by_delta(
-        &mut self,
-        edits: &[LeafEdit],
-        update_leaf: &mut dyn FnMut(S, &[LeafEdit]) -> S,
-    ) where
-        S::Summary: DeltaSummary,
-    {
-        self.apply_leaf_edits(
-            NodeIndex::ROOT,
-            edits,
-            update_leaf,
-            Some(|before: &S::Summary, after: &S::Summary| after.delta(before)),
-            S::Summary::apply_delta,
-        );
     }
 
     /// Find an exact existing cut at an absolute position in U without retaining it.
@@ -1860,31 +1813,13 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         );
         let nodes = SlabArray::with_first(Some(Node::new_leaf(segment)));
         let boundaries = SlabPool::new();
-        let mut tree = Self {
-            nodes,
-            boundaries,
-            delta_edits: None,
-            oversized: Vec::new(),
-        };
+        let mut tree = Self { nodes, boundaries };
+        let mut oversized = Vec::new();
         if tree.byte_len() > MAX_WEIGHT {
-            tree.oversized.push(NodeIndex::ROOT);
-            tree.normalize_storage()
+            oversized.push(NodeIndex::ROOT);
+            tree.normalize_storage(&mut oversized)
                 .unwrap_or_else(|error| panic!("{error}"));
         }
-        tree
-    }
-
-    /// Construct a tree that uses additive summary deltas for leaf-local edits.
-    pub fn with_delta_root(segment: S) -> Self
-    where
-        S: DeltaSegment,
-        S::Summary: DeltaSummary,
-    {
-        let mut tree = Self::with_root(segment);
-        tree.delta_edits = Some(DeltaEdits {
-            update_ancestors: Self::update_ancestors_by_delta,
-            apply_batch: Self::apply_batch_by_delta,
-        });
         tree
     }
 
@@ -1984,75 +1919,6 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             || u64::from(unsafe { self.get_node_unchecked(left) }.weight())
                 + u64::from(unsafe { self.get_node_unchecked(right) }.weight())
                 <= u64::from(MAX_WEIGHT)
-    }
-}
-
-impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
-    /// Repack the entire tree into a complete, left-filled shape.
-    ///
-    /// Boundary handles, coordinates, and leaf contents survive the rebuild.
-    /// Allocated storage is retained for later cuts. Returns whether the shape changed.
-    pub fn rebalance_tree(&mut self) -> bool {
-        self.rebalance_subtree(NodeIndex::ROOT)
-    }
-
-    fn rebalance_subtree(&mut self, root: NodeIndex) -> bool {
-        let (count, highest) = self.subtree_slots(root);
-        let height = count.ilog2();
-        let first_on_last_level = 1_u64 << height;
-        let deepest_count = count as u64 + 1 - first_on_last_level;
-        let compact_highest = (u64::from(root.get()) << height) + deepest_count - 1;
-        if compact_highest == u64::from(highest) {
-            return false;
-        }
-
-        // The complete shape occupies the shallowest slots and cannot need
-        // an index beyond the old high-water mark of this subtree.
-        debug_assert!(compact_highest < u64::from(highest));
-        let mut entries = Vec::with_capacity(count);
-        self.take_subtree_in_order(root, &mut entries);
-        self.install_complete_subtree(root, &mut entries);
-        self.refresh_ancestor_heights(root);
-        true
-    }
-
-    fn subtree_slots(&self, node: NodeIndex) -> (usize, u32) {
-        if unsafe { self.get_node_unchecked(node) }.is_leaf() {
-            return (1, node.get());
-        }
-        let (left_count, left_last) = self.subtree_slots(node.left());
-        let (right_count, right_last) = self.subtree_slots(node.right());
-        (1 + left_count + right_count, left_last.max(right_last))
-    }
-
-    fn take_subtree_in_order(&mut self, index: NodeIndex, entries: &mut Vec<Option<Node<S>>>) {
-        let node = unsafe { self.take_node_unchecked(index) };
-        if node.is_leaf() {
-            entries.push(Some(node));
-            return;
-        }
-        self.take_subtree_in_order(index.left(), entries);
-        entries.push(Some(node));
-        self.take_subtree_in_order(index.right(), entries);
-    }
-
-    fn install_complete_subtree(&mut self, index: NodeIndex, entries: &mut [Option<Node<S>>]) {
-        if entries.len() == 1 {
-            *self.node_slot_mut(index) = entries[0].take();
-            return;
-        }
-        let left_count = complete_left_len(entries.len());
-        let (left, rest) = entries.split_at_mut(left_count);
-        let (entry, right) = rest.split_first_mut().unwrap();
-        let node = entry.take().unwrap();
-        let boundary = node.get_boundary().expect("in-order cut");
-        self.install_complete_subtree(index.left(), left);
-        self.install_complete_subtree(index.right(), right);
-
-        // SAFETY: Repacking moves nodes without releasing their boundary entries.
-        self.boundary_entry_mut(boundary).node = index;
-        *self.node_slot_mut(index) = Some(node);
-        self.refresh_node(index);
     }
 }
 
@@ -2180,6 +2046,15 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         self.create_boundary_at_position::<U>(pos)
     }
 
+    /// Create a boundary at a position whose document bounds were already checked.
+    pub(crate) fn create_boundary_at_in_bounds<U: TextUnit>(&mut self, pos: u32) -> BoundaryHandle
+    where
+        S::Summary: SizeIn<U>,
+        S: BytePosition<U>,
+    {
+        self.create_boundary_at_position::<U>(pos)
+    }
+
     /// Create or retain a cut after checking bounds, split position and capacity.
     pub fn try_create_boundary_at_absolute_position<U: TextUnit>(
         &mut self,
@@ -2195,7 +2070,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         self.try_create_boundary_in_bounds::<U>(pos)
     }
 
-    fn try_create_boundary_in_bounds<U: TextUnit>(
+    pub(crate) fn try_create_boundary_in_bounds<U: TextUnit>(
         &mut self,
         pos: u32,
     ) -> Result<BoundaryHandle, EditError>
@@ -2343,6 +2218,19 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         {
             return Err(EditError::OutOfBounds);
         }
+        self.try_create_boundary_at_known_sorted_positions_in_bounds::<U>(positions, out)
+    }
+
+    /// The caller checks output capacity, sorted order, and document bounds.
+    pub(crate) fn try_create_boundary_at_known_sorted_positions_in_bounds<U: TextUnit>(
+        &mut self,
+        positions: &[u32],
+        out: OutputBuffer<'_, BoundaryHandle>,
+    ) -> Result<(), EditError>
+    where
+        S::Summary: SizeIn<U>,
+        S: BytePosition<U>,
+    {
         let mut splits = Vec::new();
         self.check_boundary_batch::<U>(NodeIndex::ROOT, 0, positions, &mut splits)?;
         let mut splits = splits.as_slice();
@@ -2719,24 +2607,27 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     }
 
     #[inline]
-    fn track_leaf_weight(&mut self, index: NodeIndex, leaf: &Node<S>) {
+    fn track_leaf_weight(&self, index: NodeIndex, leaf: &Node<S>, oversized: &mut Vec<NodeIndex>) {
         if MAX_WEIGHT != u32::MAX && leaf.weight() > MAX_WEIGHT {
-            self.oversized.push(index);
+            oversized.push(index);
         }
     }
 
     /// Split oversized leaves after the caller has finished using its edit indices.
-    pub(crate) fn normalize_storage(&mut self) -> Result<(), EditError> {
-        if MAX_WEIGHT == u32::MAX || self.oversized.is_empty() {
+    pub(crate) fn normalize_storage(
+        &mut self,
+        oversized: &mut Vec<NodeIndex>,
+    ) -> Result<(), EditError> {
+        if MAX_WEIGHT == u32::MAX || oversized.is_empty() {
             return Ok(());
         }
-        let mut pending = std::mem::take(&mut self.oversized);
+        let mut pending = std::mem::take(oversized);
         let mut plans = Vec::new();
         for &index in &pending {
             self.plan_storage_under(index, &mut plans);
         }
         pending.clear();
-        self.oversized = pending;
+        *oversized = pending;
         if plans.is_empty() {
             return Ok(());
         }
@@ -2829,6 +2720,36 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         }
         debug_assert!(plans.next().is_none());
         self.install_complete_subtree(NodeIndex::ROOT, &mut entries);
+    }
+
+    fn take_subtree_in_order(&mut self, index: NodeIndex, entries: &mut Vec<Option<Node<S>>>) {
+        let node = unsafe { self.take_node_unchecked(index) };
+        if node.is_leaf() {
+            entries.push(Some(node));
+            return;
+        }
+        self.take_subtree_in_order(index.left(), entries);
+        entries.push(Some(node));
+        self.take_subtree_in_order(index.right(), entries);
+    }
+
+    fn install_complete_subtree(&mut self, index: NodeIndex, entries: &mut [Option<Node<S>>]) {
+        if entries.len() == 1 {
+            *self.node_slot_mut(index) = entries[0].take();
+            return;
+        }
+        let left_count = complete_left_len(entries.len());
+        let (left, rest) = entries.split_at_mut(left_count);
+        let (entry, right) = rest.split_first_mut().unwrap();
+        let node = entry.take().unwrap();
+        let boundary = node.get_boundary().expect("in-order cut");
+        self.install_complete_subtree(index.left(), left);
+        self.install_complete_subtree(index.right(), right);
+
+        // SAFETY: Storage repacking moves nodes without releasing their boundaries.
+        self.boundary_entry_mut(boundary).node = index;
+        *self.node_slot_mut(index) = Some(node);
+        self.refresh_node(index);
     }
 
     /// Locate an absolute coordinate, retaining a cut or splitting its containing leaf.
@@ -3087,11 +3008,9 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 }
 
 impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
-    // Keep slot and tagged-union guards uniform across build modes. A custom
-    // segment can panic mid-edit; if the caller catches it, later access must
-    // fail as a panic rather than become unchecked memory access.
     /// Borrow a node slot, panicking if the topology index is not allocated.
     #[inline]
+    #[cfg(test)]
     fn node_slot(&self, index: NodeIndex) -> &Option<Node<S>> {
         self.nodes.get_strict(index.as_usize())
     }
@@ -3134,6 +3053,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 
     /// Borrow an optional node at an allocated topology index.
     #[inline]
+    #[cfg(test)]
     fn get_node(&self, idx: NodeIndex) -> Option<&Node<S>> {
         self.node_slot(idx).as_ref()
     }
@@ -3144,7 +3064,13 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// idx must identify an allocated, occupied slot in this tree.
     #[inline]
     unsafe fn get_node_unchecked(&self, idx: NodeIndex) -> &Node<S> {
-        self.get_node(idx).expect("missing BST node")
+        // SAFETY: The caller guarantees that idx is an allocated, occupied slot.
+        unsafe {
+            self.nodes
+                .get_unchecked(idx.as_usize())
+                .as_ref()
+                .unwrap_unchecked()
+        }
     }
 
     /// Borrow the two adjacent child slots with one slab lookup.
@@ -3154,17 +3080,14 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     #[inline]
     unsafe fn get_children_unchecked(&self, parent: NodeIndex) -> (&Node<S>, &Node<S>) {
         let (depth, left) = SlabArray::<Option<Node<S>>>::decode_index(parent.left().as_usize());
-        let slab = self.nodes.get_slab_strict(depth);
-        (
-            slab[left].as_ref().expect("missing BST node"),
-            slab[left + 1].as_ref().expect("missing BST node"),
-        )
-    }
-
-    /// Mutably borrow an optional node at an allocated topology index.
-    #[inline]
-    fn get_node_mut(&mut self, idx: NodeIndex) -> Option<&mut Node<S>> {
-        self.node_slot_mut(idx).as_mut()
+        // SAFETY: Both children are allocated and occupied by the caller's precondition.
+        let slab = unsafe { self.nodes.get_slab_unchecked(depth) };
+        unsafe {
+            (
+                slab.get_unchecked(left).as_ref().unwrap_unchecked(),
+                slab.get_unchecked(left + 1).as_ref().unwrap_unchecked(),
+            )
+        }
     }
 
     /// Mutably borrow an occupied node without bounds or occupancy checks.
@@ -3174,7 +3097,13 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// not overlap any other live reference into that node.
     #[inline]
     unsafe fn get_node_mut_unchecked(&mut self, idx: NodeIndex) -> &mut Node<S> {
-        self.get_node_mut(idx).expect("missing BST node")
+        // SAFETY: The caller guarantees that idx is an allocated, occupied slot.
+        unsafe {
+            self.nodes
+                .get_mut_unchecked(idx.as_usize())
+                .as_mut()
+                .unwrap_unchecked()
+        }
     }
 
     /// Remove and return a node from an allocated slot, leaving that slot empty.
@@ -3190,7 +3119,13 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// relationships that require the now-empty slot before ordinary traversal.
     #[inline]
     unsafe fn take_node_unchecked(&mut self, idx: NodeIndex) -> Node<S> {
-        self.take_node(idx).expect("missing BST node")
+        // SAFETY: The caller guarantees that idx is an allocated, occupied slot.
+        unsafe {
+            self.nodes
+                .get_mut_unchecked(idx.as_usize())
+                .take()
+                .unwrap_unchecked()
+        }
     }
 }
 
@@ -3264,10 +3199,10 @@ impl<S: TextSegment> Node<S> {
         self.local_summary.size()
     }
 
-    /// Read the initialized leaf arm. In abort builds the caller proves the tag.
+    /// Read the leaf arm selected by the node tag.
     #[inline]
     unsafe fn leaf_unchecked(&self) -> &S {
-        assert!(self.is_leaf(), "expected a BST leaf");
+        debug_assert!(self.is_leaf(), "expected a BST leaf");
         unsafe { &*self.data.leaf }
     }
 
@@ -3282,7 +3217,7 @@ impl<S: TextSegment> Node<S> {
 
     #[inline]
     unsafe fn replace_boundary_unchecked(&mut self, boundary: BoundaryHandle) {
-        assert!(self.is_internal(), "expected an internal BST node");
+        debug_assert!(self.is_internal(), "expected an internal BST node");
         self.data.internal = boundary;
     }
 
@@ -3293,7 +3228,7 @@ impl<S: TextSegment> Node<S> {
     /// must establish both children before traversing the new internal node.
     #[inline]
     unsafe fn take_segment_unchecked(&mut self, boundary: BoundaryHandle, new_height: u8) -> S {
-        assert!(self.is_leaf() && new_height != 0, "expected a BST leaf");
+        debug_assert!(self.is_leaf() && new_height != 0, "expected a BST leaf");
         self.height = new_height;
         unsafe {
             let segment = ptr::read(&*self.data.leaf);
@@ -3307,7 +3242,7 @@ impl<S: TextSegment> Node<S> {
     /// # Safety
     /// This node must be internal, so its boundary arm is initialized.
     unsafe fn get_boundary_unchecked(&self) -> BoundaryHandle {
-        assert!(self.is_internal(), "expected an internal BST node");
+        debug_assert!(self.is_internal(), "expected an internal BST node");
         unsafe { self.data.internal }
     }
 
@@ -3540,21 +3475,21 @@ impl NodeIndex {
     /// This index must not be the root, so integer division yields a nonzero index.
     #[inline]
     const unsafe fn parent_unchecked(self) -> Self {
-        assert!(self.get() > 1, "root has no parent");
+        debug_assert!(self.get() > 1, "root has no parent");
         unsafe { Self::new_unchecked(self.get() / 2) }
     }
 
     /// Compute the left child index; the caller must keep child indices representable in u32.
     #[inline]
     pub(crate) const fn left(self) -> Self {
-        assert!(self.get() <= u32::MAX / 2, "node index overflow");
+        debug_assert!(self.get() <= u32::MAX / 2, "node index overflow");
         unsafe { Self::new_unchecked(self.get() * 2) }
     }
 
     /// Compute the right child index; the caller must keep child indices representable in u32.
     #[inline]
     pub(crate) const fn right(self) -> Self {
-        assert!(self.get() <= u32::MAX / 2, "node index overflow");
+        debug_assert!(self.get() <= u32::MAX / 2, "node index overflow");
         unsafe { Self::new_unchecked(self.get() * 2 + 1) }
     }
 
@@ -3567,7 +3502,7 @@ impl NodeIndex {
     /// Compute the child chosen by B; the caller must keep its index representable in u32.
     #[inline]
     pub(crate) const fn branch<B: Branch>(self) -> Self {
-        assert!(self.get() <= u32::MAX / 2, "node index overflow");
+        debug_assert!(self.get() <= u32::MAX / 2, "node index overflow");
         unsafe { Self::new_unchecked(self.get() * 2 + B::SIBLING_OFFSET) }
     }
 
@@ -3715,18 +3650,6 @@ pub(crate) fn replacement_byte_len(
         right = range.start;
     }
     u32::try_from(size).expect("text size overflow")
-}
-
-/// A segment mutation capability that also reports the summary delta.
-pub trait DeltaSegment: TextSegment
-where
-    Self::Summary: DeltaSummary,
-{
-    /// Apply a segment mutation and return its implementation-defined summary delta.
-    fn mutate_with_delta(
-        &mut self,
-        mutation: Self::Mutation,
-    ) -> <Self::Summary as DeltaSummary>::Delta;
 }
 
 /// Conversion from a segment-local coordinate in U to a byte split position.
@@ -4054,38 +3977,6 @@ mod tests {
         assert!(catch_unwind(|| tree.resolve_boundary::<ByteUnit>(boundary)).is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| tree.release_boundary(boundary))).is_err());
         assert_tree(&tree, &HashMap::new());
-    }
-
-    #[test]
-    fn repacking_the_tree_keeps_its_cuts_and_reuses_existing_slots() {
-        let mut tree = Bst::<_>::with_root(StructuralSegment1D::new(96));
-        assert!(!tree.rebalance_tree());
-        let old_root = tree.create_boundary_at_absolute_position::<ByteUnit>(50);
-        let focus = tree.create_boundary_at_absolute_position::<ByteUnit>(10);
-        let mut expected = HashMap::from([(old_root, (50, 1)), (focus, (10, 1))]);
-        for position in 11..=22 {
-            let boundary = tree.create_boundary_at_absolute_position::<ByteUnit>(position);
-            expected.insert(boundary, (position, 1));
-        }
-        tree.retain_boundary(focus);
-        expected.get_mut(&focus).unwrap().1 += 1;
-        let (_, before) = tree.subtree_slots(NodeIndex::ROOT);
-        let allocated = tree.nodes.len();
-
-        assert!(tree.rebalance_tree());
-        let (nodes, after) = tree.subtree_slots(NodeIndex::ROOT);
-        assert_eq!(nodes, 29);
-        assert_eq!((before, after), (24_575, 29));
-        assert_eq!(tree.nodes.len(), allocated);
-        assert_ne!(tree.boundary_node(old_root), NodeIndex::ROOT);
-        assert!(!tree.rebalance_tree());
-        assert_tree(&tree, &expected);
-        assert_queries(&tree, &expected);
-
-        tree.release_boundary(focus);
-        tree.release_boundary(focus);
-        expected.remove(&focus);
-        assert_tree(&tree, &expected);
     }
 
     #[test]

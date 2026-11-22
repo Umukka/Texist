@@ -1,6 +1,6 @@
 [package]
 name = "texist"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Ropes, anchors, and combined text structures for editors"
@@ -16,7 +16,7 @@ bench-memory = []
 [dependencies]
 memchr = "2"
 str_indices = "0.4"
-unyk = { version = "0.3.1", features = ["slab-array", "slab-pool", "small-vec", "rationals", "mem"]}
+unyk = { version = "0.3.3", features = ["slab-array", "slab-pool", "small-vec", "rationals", "mem"]}
 
 [dev-dependencies]
 criterion = { version = "=0.5.1", features = ["html_reports"] }

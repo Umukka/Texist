@@ -53,7 +53,24 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
                 ..first.clone()
             });
         }
-        self.locate_split::<U>(end, false)
+        let mut cursor = self.cursor_from_leaf(
+            first.chunk,
+            SizeIn::<U>::size_in(&first.prefix),
+            first.rank,
+            first.prefix.clone(),
+            SizeIn::<U>::size_in,
+        );
+        let (chunk, local, rank) = cursor
+            .seek_with_rank(end, false)
+            .ok_or(EditError::OutOfBounds)?;
+        let byte = U::try_byte_position_in(self.get(chunk).as_ref(), local)
+            .ok_or(EditError::InvalidSplit)?;
+        Ok(Location {
+            chunk,
+            byte,
+            rank,
+            prefix: cursor.prefix_summary().clone(),
+        })
     }
 
     pub(in crate::rope) fn leaf_byte_position<U: TextUnit>(
@@ -84,11 +101,7 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
         if ordinal >= self.summary().row {
             return Err(EditError::OutOfBounds);
         }
-        let (chunk, preceding, _, prefix) = self
-            .locate_with_prefix(ordinal, true, |counts| counts.row)
-            .expect("in-bounds row");
-        let local = byte_after_lf(self.get(chunk).as_ref(), ordinal - preceding);
-        Ok(AbsolutePosition::new(prefix.size() + local as u32))
+        Ok(self.line_start_in_bounds(row))
     }
 
     pub(in crate::rope) fn try_visit_row_starts<U: TextUnit>(
@@ -102,7 +115,7 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
         if rows.start > rows.end || rows.end.saturating_sub(1) > self.summary().row {
             return Err(PositionError::OutOfBounds);
         }
-        self.visit_row_starts(rows, visit);
+        self.visit_row_starts_in_bounds(rows, visit);
         Ok(())
     }
 
@@ -116,7 +129,7 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
         if row.get() > self.summary().row {
             return Err(PositionError::OutOfBounds);
         }
-        Ok(self.row_bounds_in(row))
+        Ok(self.row_bounds_in_bounds(row))
     }
 
     pub(in crate::rope) fn try_point_bounds<U: TextUnit>(
@@ -150,9 +163,7 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
         Ok(AbsolutePosition::new(SizeIn::<U>::size_in(&prefix) + local))
     }
 
-    /// Visit a half-open range of line starts with one tree descent and one
-    /// ordered scan across the intersecting chunks.
-    pub(in crate::rope) fn visit_row_starts<U: TextUnit>(
+    fn visit_row_starts_in_bounds<U: TextUnit>(
         &self,
         rows: Range<u32>,
         mut visit: impl FnMut(AbsolutePosition<U>),
@@ -162,19 +173,12 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
         if rows.start >= rows.end {
             return;
         }
-        let row_count = self.summary().row.saturating_add(1);
-        let end = rows.end.min(row_count);
-        if rows.start >= end {
-            return;
-        }
-
         let (first_chunk, first_rank, first_local, mut at) = if rows.start == 0 {
             (self.leaf_at(0), 0, 0, 0)
         } else {
             let ordinal = rows.start - 1;
-            let (chunk, preceding, rank, prefix) = self
-                .locate_with_prefix(ordinal, true, |summary| summary.row)
-                .expect("line start is in bounds");
+            let (chunk, preceding, rank, prefix) =
+                self.locate_with_prefix_in_bounds(ordinal, true, |summary| summary.row);
             let text = self.get(chunk).as_ref();
             let local = byte_after_lf(text, ordinal - preceding);
             let at = SizeIn::<U>::size_in(&prefix)
@@ -182,7 +186,7 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
             (chunk, rank, local, at)
         };
         visit(AbsolutePosition::new(at));
-        if rows.start + 1 == end {
+        if rows.start + 1 == rows.end {
             return;
         }
         let mut row = rows.start;
@@ -197,7 +201,7 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
                 if part.ends_with('\n') {
                     row += 1;
                     visit(AbsolutePosition::new(at));
-                    if row + 1 == end {
+                    if row + 1 == rows.end {
                         return false;
                     }
                 }
@@ -208,15 +212,31 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
 
     pub(in crate::rope) fn row_bounds(&self, row: Row) -> BoundsSpan<AbsolutePosition<ByteUnit>> {
         let start = self.try_line_start(row).expect("row out of bounds");
+        self.row_bounds_from_start(row, start)
+    }
+
+    fn row_bounds_from_start(
+        &self,
+        row: Row,
+        start: AbsolutePosition<ByteUnit>,
+    ) -> BoundsSpan<AbsolutePosition<ByteUnit>> {
         let end = if row.get() == self.summary().row {
             self.summary().size()
         } else {
-            self.try_line_start(Row::new(row.get() + 1))
-                .expect("next row")
-                .raw
-                - 1
+            self.line_start_in_bounds(Row::new(row.get() + 1)).raw - 1
         };
         BoundsSpan::new(start, AbsolutePosition::new(end))
+    }
+
+    fn line_start_in_bounds(&self, row: Row) -> AbsolutePosition<ByteUnit> {
+        if row.get() == 0 {
+            return AbsolutePosition::new(0);
+        }
+        let ordinal = row.get() - 1;
+        let (chunk, preceding, _, prefix) =
+            self.locate_with_prefix_in_bounds(ordinal, true, |counts| counts.row);
+        let local = byte_after_lf(self.get(chunk).as_ref(), ordinal - preceding);
+        AbsolutePosition::new(prefix.size() + local as u32)
     }
 
     pub(in crate::rope) fn read_into<U: TextUnit>(
@@ -360,6 +380,15 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
         self.units_at_byte_pair(bounds.start.raw, bounds.end.raw)
     }
 
+    fn row_bounds_in_bounds<U: TextUnit>(&self, row: Row) -> BoundsSpan<AbsolutePosition<U>>
+    where
+        TextMetadata: SizeIn<U>,
+    {
+        let start = self.line_start_in_bounds(row);
+        let bounds = self.row_bounds_from_start(row, start);
+        self.units_at_byte_pair(bounds.start.raw, bounds.end.raw)
+    }
+
     pub(in crate::rope) fn point_bounds<U: TextUnit>(
         &self,
         point: Point<U>,
@@ -416,9 +445,7 @@ where
     fn read_position(&self, position: AbsolutePosition<U>) -> U {
         let at = position.raw;
         assert!(at < self.size_in::<U>(), "position has no text");
-        let (chunk, base) = self
-            .locate(at, true, SizeIn::<U>::size_in)
-            .expect("in bounds");
+        let (chunk, base) = self.locate_in_bounds(at, true, SizeIn::<U>::size_in);
         U::new_at_native_position_in(self.get(chunk).as_ref(), at - base)
     }
 }

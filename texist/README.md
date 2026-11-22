@@ -15,7 +15,7 @@ Add Texist to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-texist = "0.6.1"
+texist = "0.7.0"
 ```
 
 ## Example
@@ -67,9 +67,8 @@ affinity points into the deleted range. If either endpoint of a pair is
 deleted, the pair and both of its endpoint anchors are destroyed. Use handles
 only while they are live and only with their originating model.
 
-Call `rebalance_tree()` to repack the whole tree while keeping existing
-handles. Between passes, tree shape and memory use depend on the order and
-locality of subdivisions.
+BST shape follows the order and locality of subdivisions and edits. Handles
+remain stable as the tree changes.
 
 Create a CAPL with `ChunkedApl::with_size(document_size, initial_chunk_size)`.
 Both sizes are `TextSize<ByteUnit>` values.
@@ -125,7 +124,8 @@ and length the caller has already established.
 
 ## Benchmarks
 
-These results are from the November 21, 2026 run for Texist 0.6.1. Timing
+These results are from the November 21, 2026 run for the Texist 0.7.0 release
+candidate. Timing
 tables show Criterion point estimates in milliseconds. Each editor-session
 suite has 14 cases; the editor-session-rope-only suite has eight workloads. Replay timings
 exclude construction, which is measured separately. See

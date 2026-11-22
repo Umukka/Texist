@@ -526,12 +526,6 @@ summary clone and composition, and callbacks when they are material.
 | Final release | Fringe walks and, if the leaves fit together, a segment merge, ancestor repair, and relocation. |
 | Insertion and range deletion | O(V + A + R) for node visits, summary writes, and relocation, counting repeat work and cleanup visits. Model ownership work is additional. A leaf-local insertion refreshes at most O(h + 1) nodes. |
 
-Calling `rebalance_tree()` on the BST or anchor model repacks the entire
-document into a complete shape in the same implicit topology. It preserves cut
-handles and uses the earliest slots starting at the document root. Repacking
-visits the occupied nodes a constant number of times and reuses the allocated
-slab capacity for subsequent cuts. Callers choose when to pay this cost.
-
 Installing storage cuts can trigger a complete repack to avoid allocating
 disproportionately many vacant slots. Ordinary anchor creation can still make
 a deep path. In an abstract full binary tree h can grow linearly in the number
@@ -580,4 +574,4 @@ The dense navigation results show how the BST's edit cost compares with
 models that update stored offsets, while the uncached measurements expose the
 cost of reading BST contributor summaries. The anchor-density sweep keeps
 the document and navigation schedule fixed as the number of retained anchors
-changes. [Benchmark results](https://codeberg.org/umukka/Texist/src/branch/main/README.md#benchmarks)
+changes. [Benchmark results](../README.md#benchmarks)

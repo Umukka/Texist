@@ -157,7 +157,6 @@ fn interrupted_split_panics_when_traversal_encounters_a_missing_node() {
         .is_err()
     );
 
-    assert!(catch_unwind(AssertUnwindSafe(|| model.rebalance_tree())).is_err());
     drop(model);
     assert_eq!(drops.get(), 1);
 }

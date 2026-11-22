@@ -312,7 +312,7 @@ macro_rules! rope_span_read {
             fn try_read_span_into(&self, span: $span, out: &mut String) -> Result<(), PositionError> {
                 let bounds = self.try_resolve_span(span)?.normalized();
                 let start_len = out.len();
-                let result = self.bst().try_visit_segments_in_span::<$unit>(
+                let result = self.bst().try_visit_segments_in_bounds::<$unit>(
                     bounds.start.raw, bounds.end.raw, |segment, range| {
                         out.push_str(&segment.as_str()[range.start as usize..range.end as usize]);
                     },
@@ -349,9 +349,8 @@ macro_rules! rope_reads {
             {
                 let bounds = bounds.normalized();
                 let (start, end) = (bounds.start.raw, bounds.end.raw);
-                assert!(end <= self.bst().size_in::<U>(), "span is out of bounds");
                 out.reserve((end - start) as usize);
-                self.bst().visit_segments_in_span::<U>(start, end, |segment, range| {
+                self.bst().visit_segments_in_bounds::<U>(start, end, |segment, range| {
                     out.push_str(&segment.as_str()[range.start as usize..range.end as usize]);
                 });
             }

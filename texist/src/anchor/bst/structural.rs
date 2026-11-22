@@ -11,8 +11,7 @@ use super::{AnchorBst, LeafEdit, preserves_start_cut};
 
 use crate::{
     bst::{
-        BytePosition, DeltaSegment, EditError, LineLookup, LineSummary, SizeIn, TextSegment,
-        replacement_byte_len,
+        BytePosition, EditError, LineLookup, LineSummary, SizeIn, TextSegment, replacement_byte_len,
     },
     model::{
         BatchStructuralOffsetEditError, PositionError, StructuralOffsetEditError, TextOffset,
@@ -20,7 +19,7 @@ use crate::{
         anchor::{PositionResolution, SpanResolution, StructuralEdit},
         unit::ByteUnit,
     },
-    sumtree::{DeltaSummary, Segment, Summary},
+    sumtree::{Segment, Summary},
 };
 
 /// A byte-based anchor model retaining LF positions but no text.
@@ -342,25 +341,6 @@ impl Summary for StructuralSegmentSummary1D {
     }
 }
 
-impl DeltaSummary for StructuralSegmentSummary1D {
-    /// An additive summary change that can be accumulated before application.
-    type Delta = i64;
-
-    /// Return this summary's additive difference from other.
-    #[inline]
-    fn delta(&self, other: &Self) -> Self::Delta {
-        i64::from(self.size) - i64::from(other.size)
-    }
-
-    /// Apply an additive summary change; the 1D structural implementation saturates its byte length.
-    #[inline]
-    fn apply_delta(&mut self, delta: &Self::Delta) -> () {
-        self.size = i64::from(self.size)
-            .saturating_add(*delta)
-            .clamp(0, i64::from(u32::MAX)) as u32;
-    }
-}
-
 impl Segment for StructuralSegment1D {
     /// Composable metadata representing this segment's content.
     type Summary = StructuralSegmentSummary1D;
@@ -387,7 +367,7 @@ impl TextSegment for StructuralSegment1D {
     /// Apply the segment-specific mutation and keep its summary consistent with its new content.
     #[inline]
     fn mutate(&mut self, mutation: Self::Mutation) -> () {
-        self.mutate_with_delta(mutation);
+        self.summary.size = self.summary.size.saturating_add_signed(mutation);
     }
 
     /// Consume a segment and split it at a valid byte boundary, preserving order and allowing empty halves.
@@ -415,11 +395,7 @@ impl TextSegment for StructuralSegment1D {
         let new_size = (size - (range.end - range.start))
             .checked_add(inserted)
             .expect("text size overflow");
-        if let Ok(mutation) = i32::try_from(i64::from(new_size) - i64::from(size)) {
-            self.mutate_with_delta(mutation);
-        } else {
-            self.summary.size = new_size;
-        }
+        self.summary.size = new_size;
         self
     }
 
@@ -449,19 +425,6 @@ impl TextSegment for StructuralSegment1D {
                 segment
             })
             .collect()
-    }
-}
-
-impl DeltaSegment for StructuralSegment1D {
-    /// Apply a segment mutation and return its implementation-defined summary delta.
-    #[inline]
-    fn mutate_with_delta(
-        &mut self,
-        mutation: Self::Mutation,
-    ) -> <Self::Summary as DeltaSummary>::Delta {
-        let previous = self.summary.size;
-        self.summary.size = previous.saturating_add_signed(mutation);
-        i64::from(self.summary.size) - i64::from(previous)
     }
 }
 
@@ -577,7 +540,7 @@ impl StructuralAnchorBst1D {
     /// Construct an empty-anchor model containing the supplied structural byte length.
     #[inline]
     pub fn with_size(size: TextSize<ByteUnit>) -> Self {
-        Self::with_delta_root(StructuralSegment1D::new(size.raw))
+        Self::with_root(StructuralSegment1D::new(size.raw))
     }
 
     /// Return canonical byte length.
@@ -685,9 +648,16 @@ where
                 leaf,
                 bytes: start - prefix..end - prefix,
             };
-            self.bst
-                .replace_leaf_bytes(edit, (new_size.raw != 0).then_some(replacement));
-            return self.bst.normalize_storage().map_err(Into::into);
+            let mut oversized = Vec::new();
+            self.bst.replace_leaf_bytes(
+                edit,
+                (new_size.raw != 0).then_some(replacement),
+                &mut oversized,
+            );
+            return self
+                .bst
+                .normalize_storage(&mut oversized)
+                .map_err(Into::into);
         }
         self.try_delete_segment_in_bounds::<ByteUnit, true>(start, end, size, || {
             StructuralSegment1D::new(0)

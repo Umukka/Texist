@@ -3,10 +3,10 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: texist/scripts/perf-all-operations.sh [all|editor-session-rope-only|editor-session-combined|editor-session-anchor-only]
+Usage: scripts/perf-all-operations.sh [all|editor-session-rope-only|editor-session-combined|editor-session-anchor-only]
 
 Profiles every Criterion operation for every backend in the selected suite(s).
-Results are written individually under texist/benchmarks/per-iteration/.
+Results are written individually under benchmarks/per-iteration/.
 Set PERF_MEASUREMENT_TIME (default: 1 second per case) and
 PERF_SAMPLE_SIZE (default: 10). The full matrix can take several minutes.
 EOF

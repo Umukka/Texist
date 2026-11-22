@@ -21,6 +21,113 @@ pub struct SumTree<T: Segment> {
     nodes: SlabArray<Option<Node<T>>>,
 }
 
+/// A moving coordinate lookup in a sum tree.
+///
+/// Nearby or ordered lookups reuse the current leaf and walk across adjacent
+/// leaves instead of descending from the root for every position.
+pub struct SumTreeCursor<'a, T: Segment, M> {
+    tree: &'a SumTree<T>,
+    leaf: LeafIndex,
+    base: u32,
+    rank: usize,
+    prefix: T::Summary,
+    measure: M,
+}
+
+impl<T: Segment, M: Fn(&T::Summary) -> u32> SumTreeCursor<'_, T, M> {
+    /// Move to a coordinate and return its leaf and local measured offset.
+    /// At a seam, `prefer_right` selects the leaf on the right.
+    pub fn seek(&mut self, position: u32, prefer_right: bool) -> Option<(LeafIndex, u32)> {
+        self.seek_with_rank(position, prefer_right)
+            .map(|(leaf, local, _)| (leaf, local))
+    }
+
+    pub(crate) fn seek_with_rank(
+        &mut self,
+        position: u32,
+        prefer_right: bool,
+    ) -> Option<(LeafIndex, u32, usize)> {
+        if position > (self.measure)(self.tree.summary()) {
+            return None;
+        }
+        let mut prefix_dirty = false;
+        loop {
+            let weight = (self.measure)(self.tree.leaf_summary(self.leaf));
+            if position < self.base || (position == self.base && !prefer_right) {
+                let Some(previous) = self.previous_leaf() else {
+                    if prefix_dirty {
+                        self.prefix = self.tree.prefix(self.leaf).1;
+                    }
+                    return Some((self.leaf, position - self.base, self.rank));
+                };
+                self.leaf = previous;
+                self.rank -= 1;
+                self.base -= (self.measure)(self.tree.leaf_summary(previous));
+                prefix_dirty = true;
+            } else if position > self.base + weight
+                || (position == self.base + weight && prefer_right)
+            {
+                let Some(next) = self.next_leaf() else {
+                    if prefix_dirty {
+                        self.prefix = self.tree.prefix(self.leaf).1;
+                    }
+                    return Some((self.leaf, position - self.base, self.rank));
+                };
+                if !prefix_dirty {
+                    self.prefix = self.prefix.combine(self.tree.leaf_summary(self.leaf));
+                }
+                self.base += weight;
+                self.rank += 1;
+                self.leaf = next;
+            } else {
+                if prefix_dirty {
+                    self.prefix = self.tree.prefix(self.leaf).1;
+                }
+                return Some((self.leaf, position - self.base, self.rank));
+            }
+        }
+    }
+
+    /// Current leaf after the last successful seek.
+    pub fn get(&self) -> &T {
+        self.tree.get(self.leaf)
+    }
+
+    /// Measured coordinate at the start of the current leaf.
+    pub fn leaf_start(&self) -> u32 {
+        self.base
+    }
+
+    /// Ordered summary of all leaves preceding the current leaf.
+    pub fn prefix_summary(&self) -> &T::Summary {
+        &self.prefix
+    }
+
+    fn next_leaf(&self) -> Option<LeafIndex> {
+        let mut node = self.leaf.0;
+        while !node.is_left() {
+            node = node.parent()?;
+        }
+        node = node.parent()?.right();
+        while self.tree.node(node).count != 1 {
+            node = node.left();
+        }
+        Some(LeafIndex(node))
+    }
+
+    fn previous_leaf(&self) -> Option<LeafIndex> {
+        let mut node = self.leaf.0;
+        while node.is_left() {
+            node = node.parent()?;
+        }
+        node = node.parent()?.left();
+        while self.tree.node(node).count != 1 {
+            node = node.right();
+        }
+        Some(LeafIndex(node))
+    }
+}
+
 struct Node<T: Segment> {
     count: usize,
     summary: T::Summary,
@@ -129,8 +236,55 @@ impl<T: Segment> SumTree<T> {
         prefer_right: bool,
         measure: impl Fn(&T::Summary) -> u32,
     ) -> Option<(LeafIndex, u32)> {
-        self.locate_inner::<false>(position, prefer_right, measure)
-            .map(|(leaf, measured, _, _)| (leaf, measured))
+        if position > measure(self.summary()) {
+            return None;
+        }
+        let (leaf, measured, _, _) =
+            self.locate_inner_in_bounds::<false>(position, prefer_right, measure);
+        Some((leaf, measured))
+    }
+
+    /// Create a moving coordinate cursor at a position measured by `measure`.
+    pub fn cursor_at<M>(
+        &self,
+        position: u32,
+        prefer_right: bool,
+        measure: M,
+    ) -> Option<SumTreeCursor<'_, T, M>>
+    where
+        M: Fn(&T::Summary) -> u32,
+    {
+        let (leaf, base, rank, prefix) =
+            self.locate_with_prefix(position, prefer_right, &measure)?;
+        Some(SumTreeCursor {
+            tree: self,
+            leaf,
+            base,
+            rank,
+            prefix,
+            measure,
+        })
+    }
+
+    pub(crate) fn cursor_from_leaf<M>(
+        &self,
+        leaf: LeafIndex,
+        base: u32,
+        rank: usize,
+        prefix: T::Summary,
+        measure: M,
+    ) -> SumTreeCursor<'_, T, M>
+    where
+        M: Fn(&T::Summary) -> u32,
+    {
+        SumTreeCursor {
+            tree: self,
+            leaf,
+            base,
+            rank,
+            prefix,
+            measure,
+        }
     }
 
     pub(crate) fn locate_with_prefix(
@@ -139,25 +293,46 @@ impl<T: Segment> SumTree<T> {
         prefer_right: bool,
         measure: impl Fn(&T::Summary) -> u32,
     ) -> Option<(LeafIndex, u32, usize, T::Summary)> {
-        self.locate_inner::<true>(position, prefer_right, measure)
+        if position > measure(self.summary()) {
+            return None;
+        }
+        Some(self.locate_inner_in_bounds::<true>(position, prefer_right, measure))
     }
 
-    fn locate_inner<const WITH_PREFIX: bool>(
+    pub(crate) fn locate_with_prefix_in_bounds(
         &self,
         position: u32,
         prefer_right: bool,
         measure: impl Fn(&T::Summary) -> u32,
-    ) -> Option<(LeafIndex, u32, usize, T::Summary)> {
-        if position > measure(self.summary()) {
-            return None;
-        }
+    ) -> (LeafIndex, u32, usize, T::Summary) {
+        self.locate_inner_in_bounds::<true>(position, prefer_right, measure)
+    }
+
+    /// Locate a coordinate already validated against the selected summary measure.
+    pub(crate) fn locate_in_bounds(
+        &self,
+        position: u32,
+        prefer_right: bool,
+        measure: impl Fn(&T::Summary) -> u32,
+    ) -> (LeafIndex, u32) {
+        let (leaf, measured, _, _) =
+            self.locate_inner_in_bounds::<false>(position, prefer_right, measure);
+        (leaf, measured)
+    }
+
+    fn locate_inner_in_bounds<const WITH_PREFIX: bool>(
+        &self,
+        position: u32,
+        prefer_right: bool,
+        measure: impl Fn(&T::Summary) -> u32,
+    ) -> (LeafIndex, u32, usize, T::Summary) {
         let mut index = NodeIndex::ROOT;
         let mut measured = 0;
         let mut rank = 0;
         let mut prefix = T::Summary::ZERO;
         loop {
             if self.node(index).count == 1 {
-                return Some((LeafIndex(index), measured, rank, prefix));
+                return (LeafIndex(index), measured, rank, prefix);
             }
             let left = index.left();
             let left_node = self.node(left);

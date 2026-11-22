@@ -3,11 +3,11 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: texist/scripts/perf-bench.sh <bench-target> <backend> <criterion-filter> [criterion options...]
+Usage: scripts/perf-bench.sh <bench-target> <backend> <criterion-filter> [criterion options...]
 
 Targets: editor-session-anchor-only, editor-session-combined, editor-session-rope-only
 The selected benchmark executable is profiled with Linux perf stat. Results are
-saved under texist/benchmarks/perf/. Set PERF_REPEAT to change perf's process
+saved under benchmarks/perf/. Set PERF_REPEAT to change perf's process
 repeats (default: 3). Criterion options may follow the filter.
 EOF
 }

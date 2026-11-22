@@ -61,6 +61,26 @@ pub trait Backend {
     fn line_count(&self) -> usize;
 }
 
+pub trait CursorQueries: Backend {
+    fn nearest_with_cursor(&mut self, focus_id: usize, offsets: &[i32]) -> u64;
+}
+
+fn nearest_with_cursor<S, U, const MAX_WEIGHT: u32>(
+    model: &mut AnchorBst<S, MAX_WEIGHT>,
+    focus: Anchor,
+    offsets: &[i32],
+) -> u64
+where
+    S: BytePosition<U>,
+    S::Summary: SizeIn<U>,
+    U: TextUnit,
+{
+    let mut cursor = model.boundary_cursor::<U>(focus);
+    offsets.iter().fold(0, |sum, &offset| {
+        sum.wrapping_add(u64::from(cursor.nearest_at_offset(offset)))
+    })
+}
+
 // Selection offsets follow right affinity through a transaction, clamping
 // a covered endpoint to the end of the replacement.
 pub fn shifted(at: usize, edits: &[Edit], inserted: usize) -> usize {
@@ -193,6 +213,16 @@ impl Backend for TexistAnchor {
     }
     fn line_count(&self) -> usize {
         self.line_count
+    }
+}
+
+impl CursorQueries for TexistAnchor {
+    fn nearest_with_cursor(&mut self, focus_id: usize, offsets: &[i32]) -> u64 {
+        nearest_with_cursor::<_, ByteUnit, { u32::MAX }>(
+            &mut self.model,
+            self.anchors[focus_id],
+            offsets,
+        )
     }
 }
 
@@ -356,6 +386,12 @@ impl Backend for Texist {
 
     fn line_count(&self) -> usize {
         self.line_count
+    }
+}
+
+impl CursorQueries for Texist {
+    fn nearest_with_cursor(&mut self, focus_id: usize, offsets: &[i32]) -> u64 {
+        nearest_with_cursor::<_, CharUnit, 1024>(&mut self.rope, self.anchors[focus_id], offsets)
     }
 }
 

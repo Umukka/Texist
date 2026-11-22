@@ -13,8 +13,8 @@ pub mod structural;
 use crate::{
     bst::{
         BoundaryHandle, BoundaryQueryResult, Bst, BstBoundaryCursor, BytePosition, DeletionSite,
-        DeltaSegment, EditError, InsertionSite, LeafEdit, Left, LineLookup, LineSummary, NodeIndex,
-        Right, SizeIn, TextSegment,
+        EditError, InsertionSite, LeafEdit, Left, LineLookup, LineSummary, NodeIndex, Right,
+        SizeIn, TextSegment,
     },
     model::{
         AbsolutePosition, AnchorCreationError, BatchAnchorCreationError, BoundsSpan,
@@ -32,7 +32,7 @@ use crate::{
         },
         unit::{ByteUnit, TextUnit},
     },
-    sumtree::{DeltaSummary, Summary},
+    sumtree::Summary,
 };
 use std::{cmp, collections::HashSet, mem::MaybeUninit, num::NonZeroU32, ops::Range, slice};
 use unyk::{
@@ -521,13 +521,6 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         self.bst.boundary_cursor(self.boundary_of(focus))
     }
 
-    /// Repack the entire document tree into compact heap slots.
-    ///
-    /// All retained anchors and pairs remain valid. Returns whether the shape changed.
-    pub fn rebalance_tree(&mut self) -> bool {
-        self.bst.rebalance_tree()
-    }
-
     /// Borrow an anchor record, panicking if the handle has no allocated slot.
     #[inline]
     fn live_anchor_entry(&self, anchor: Anchor) -> &AnchorEntry {
@@ -574,15 +567,6 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     #[inline]
     pub fn with_root(segment: S) -> Self {
         Self::from_bst(Bst::with_root(segment))
-    }
-
-    /// Construct an empty anchor model that propagates leaf-local edits as additive deltas.
-    pub fn with_delta_root(segment: S) -> Self
-    where
-        S: DeltaSegment,
-        S::Summary: DeltaSummary,
-    {
-        Self::from_bst(Bst::with_delta_root(segment))
     }
 
     fn from_bst(bst: Bst<S, MAX_WEIGHT>) -> Self {
@@ -928,16 +912,48 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         S: BytePosition<U>,
         S::Summary: SizeIn<U>,
     {
+        self.try_create_pair_impl::<U, false>(bounds, affinity)
+    }
+
+    fn try_create_pair_in_bounds<U: TextUnit>(
+        &mut self,
+        bounds: BoundsSpan<AbsolutePosition<U>>,
+        affinity: PairAffinity,
+    ) -> Result<Pair, EditError>
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        self.try_create_pair_impl::<U, true>(bounds, affinity)
+    }
+
+    fn try_create_pair_impl<U: TextUnit, const BOUNDS_CHECKED: bool>(
+        &mut self,
+        bounds: BoundsSpan<AbsolutePosition<U>>,
+        affinity: PairAffinity,
+    ) -> Result<Pair, EditError>
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
         let reversed = bounds.start.raw > bounds.end.raw;
         let positions = [
             bounds.start.raw.min(bounds.end.raw),
             bounds.start.raw.max(bounds.end.raw),
         ];
         let mut slots = [MaybeUninit::uninit(); 2];
-        self.bst.try_create_boundary_at_sorted_positions::<U>(
-            &positions,
-            OutputBuffer::new(&mut slots),
-        )?;
+        if BOUNDS_CHECKED {
+            self.bst
+                .try_create_boundary_at_known_sorted_positions_in_bounds::<U>(
+                    &positions,
+                    OutputBuffer::new(&mut slots),
+                )?;
+        } else {
+            self.bst.try_create_boundary_at_sorted_positions::<U>(
+                &positions,
+                OutputBuffer::new(&mut slots),
+            )?;
+        }
         // The successful raw batch initialized both output slots.
         let [mut start, mut end] = slots.map(|slot| unsafe { slot.assume_init() });
         if reversed {
@@ -947,6 +963,23 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         let start = self.acquire_anchor(start, start_affinity, AnchorUser::Direct);
         let end = self.acquire_anchor(end, end_affinity, AnchorUser::Direct);
         Ok(self.own_pair(start, end))
+    }
+
+    fn create_pair_in_bounds<U: TextUnit>(
+        &mut self,
+        bounds: BoundsSpan<AbsolutePosition<U>>,
+        affinity: PairAffinity,
+    ) -> Pair
+    where
+        S: BytePosition<U>,
+        S::Summary: SizeIn<U>,
+    {
+        let (start_affinity, end_affinity) = affinity.anchors();
+        let start = self.bst.create_boundary_at_in_bounds::<U>(bounds.start.raw);
+        let end = self.bst.create_boundary_at_in_bounds::<U>(bounds.end.raw);
+        let start = self.acquire_anchor(start, start_affinity, AnchorUser::Direct);
+        let end = self.acquire_anchor(end, end_affinity, AnchorUser::Direct);
+        self.own_pair(start, end)
     }
 
     fn own_pair(&mut self, start: Anchor, end: Anchor) -> Pair {
@@ -2180,7 +2213,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         let size = self.bst.size_in::<U>();
         assert!(position <= size, "position is out of bounds");
         // Absolute inputs and offsets beyond i32 use the root search.
-        self.bst.create_boundary_at_absolute_position::<U>(position)
+        self.bst.create_boundary_at_in_bounds::<U>(position)
     }
 }
 
@@ -2262,7 +2295,8 @@ where
         affinity: AnchorAffinity,
     ) -> Result<Anchor, AnchorCreationError> {
         let at = <Self as PositionResolution<Extent<P, U>, U>>::try_resolve_position(self, pos)?;
-        AnchorBst::try_create_anchor(self, at, affinity).map_err(Into::into)
+        let boundary = self.bst.try_create_boundary_in_bounds::<U>(at.raw)?;
+        Ok(self.acquire_anchor(boundary, affinity, AnchorUser::Direct))
     }
 
     fn create_anchor(&mut self, pos: Extent<P, U>, affinity: AnchorAffinity) -> Anchor {
@@ -2283,12 +2317,14 @@ macro_rules! resolved_anchor_creation {
             /// Resolve the line or point input once, then create its anchor at that absolute coordinate.
             fn try_create_anchor(&mut self, pos: $position, affinity: AnchorAffinity) -> Result<Anchor, AnchorCreationError> {
                 let at = self.try_resolve_position(pos)?;
-                AnchorBst::try_create_anchor(self, at, affinity).map_err(Into::into)
+                let boundary = self.bst.try_create_boundary_in_bounds::<$unit>(at.raw)?;
+                Ok(self.acquire_anchor(boundary, affinity, AnchorUser::Direct))
             }
 
             fn create_anchor(&mut self, pos: $position, affinity: AnchorAffinity) -> Anchor {
                 let position = self.resolve_position(pos);
-                self.create_anchor(position, affinity)
+                let boundary = self.bst.create_boundary_at_in_bounds::<$unit>(position.raw);
+                self.acquire_anchor(boundary, affinity, AnchorUser::Direct)
             }
         }
     };
@@ -2363,13 +2399,13 @@ macro_rules! resolved_pair_creation {
             /// independently for each offset.
             fn try_create_pair(&mut self, span: $span, affinity: PairAffinity) -> Result<Pair, AnchorCreationError> {
                 let bounds = self.try_resolve_span(span)?;
-                AnchorBst::try_create_pair(self, bounds, affinity).map_err(Into::into)
+                self.try_create_pair_in_bounds::<$unit>(bounds, affinity).map_err(Into::into)
             }
 
             fn create_pair(&mut self, span: $span, affinity: PairAffinity) -> Pair {
                 // Resolve OffsetSpan and Extent once before either endpoint is created.
                 let bounds = self.resolve_span(span);
-                self.create_pair(bounds, affinity)
+                self.create_pair_in_bounds::<$unit>(bounds, affinity)
             }
         }
     };
@@ -2568,6 +2604,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         if !VALIDATED_BYTES {
             self.bst.check_byte_growth(summary.size())?;
         }
+        let mut oversized = Vec::new();
         let (node, boundary) = match site {
             InsertionSite::Cut(node, boundary) => (node, boundary),
             InsertionSite::Leaf(node, local) => {
@@ -2578,11 +2615,13 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
                             bytes: local..local,
                         },
                         Some(inserted),
+                        &mut oversized,
                     );
                 } else {
-                    self.bst.try_insert_at_leaf::<U>(node, local, inserted)?;
+                    self.bst
+                        .try_insert_at_leaf::<U>(node, local, inserted, &mut oversized)?;
                 }
-                return self.bst.normalize_storage();
+                return self.bst.normalize_storage(&mut oversized);
             }
         };
         // The cut found by the descent owns a reverse group in a completed tree.
@@ -2595,17 +2634,22 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             })
             .count();
         if after_count == 0 {
-            self.bst.insert_at_known_cut::<Right>(node, inserted);
+            self.bst
+                .insert_at_known_cut::<Right>(node, inserted, &mut oversized);
         } else if after_count == group.len() {
-            self.bst.insert_at_known_cut::<Left>(node, inserted);
+            self.bst
+                .insert_at_known_cut::<Left>(node, inserted, &mut oversized);
         } else {
             let leaf = self
                 .bst
                 .check_insertion_split::<U>(node, position, after_count)?;
             // Before anchors stay at the old cut. After anchors move to the
             // cut at the end of the inserted segment.
-            self.bst
-                .replace_leaf_bytes(LeafEdit { leaf, bytes: 0..0 }, Some(inserted));
+            self.bst.replace_leaf_bytes(
+                LeafEdit { leaf, bytes: 0..0 },
+                Some(inserted),
+                &mut oversized,
+            );
             let after_boundary = if let Ok(offset) = i32::try_from(inserted_size) {
                 self.bst.create_boundary_at_node_offset::<U>(node, offset)
             } else {
@@ -2625,7 +2669,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             }
             self.bst.release_boundary(after_boundary);
         }
-        self.bst.normalize_storage()
+        self.bst.normalize_storage(&mut oversized)
     }
 
     pub(crate) fn try_replace_segment_range<U: TextUnit>(
@@ -2667,9 +2711,13 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             .ok_or(EditError::SizeOverflow)?;
         self.check_replacement_bytes(removed_bytes, summary.size())?;
         if let Some(edit) = edit {
-            self.bst
-                .replace_leaf_bytes(edit, (inserted_size != 0).then_some(replacement));
-            return self.bst.normalize_storage();
+            let mut oversized = Vec::new();
+            self.bst.replace_leaf_bytes(
+                edit,
+                (inserted_size != 0).then_some(replacement),
+                &mut oversized,
+            );
+            return self.bst.normalize_storage(&mut oversized);
         }
         let bytes = self.bst.byte_len();
         self.try_delete_segment_in_bounds::<ByteUnit, true>(first, last, bytes, empty)?;
@@ -2771,10 +2819,14 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             };
             self.check_replacement_bytes(edit.bytes.end - edit.bytes.start, inserted_bytes)
                 .unwrap_or_else(|error| panic!("{error}"));
+            let mut oversized = Vec::new();
+            self.bst.replace_leaf_bytes(
+                edit,
+                (inserted_size != 0).then_some(replacement),
+                &mut oversized,
+            );
             self.bst
-                .replace_leaf_bytes(edit, (inserted_size != 0).then_some(replacement));
-            self.bst
-                .normalize_storage()
+                .normalize_storage(&mut oversized)
                 .unwrap_or_else(|error| panic!("{error}"));
             return;
         }
@@ -2937,7 +2989,8 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         }
         let (left, right) = match self.bst.locate_deletion::<U, VALIDATED_BYTES>(start, end)? {
             DeletionSite::Leaf(edit) if end - start < size => {
-                self.bst.replace_leaf_bytes(edit, None);
+                let mut oversized = Vec::new();
+                self.bst.replace_leaf_bytes(edit, None, &mut oversized);
                 return Ok(());
             }
             DeletionSite::Leaf(_) => (None, None),

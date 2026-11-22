@@ -273,6 +273,10 @@ impl ChunkedApl {
         if bounds.start.raw.max(bounds.end.raw) > self.size {
             return Err(EditError::OutOfBounds);
         }
+        Ok(self.create_pair_in_bounds(bounds, affinity))
+    }
+
+    fn create_pair_in_bounds(&mut self, bounds: Bounds, affinity: PairAffinity) -> Pair {
         let (a, b) = affinity.anchors();
         let start = self.create_anchor_in_bounds(bounds.start, a);
         let end = self.create_anchor_in_bounds(bounds.end, b);
@@ -293,7 +297,7 @@ impl ChunkedApl {
                 .anchors
                 .set_pair(anchor.local, id);
         }
-        Ok(pair)
+        pair
     }
 
     pub fn try_destroy_pair(&mut self, pair: Pair) -> Result<(), EditError> {
@@ -541,13 +545,11 @@ where
         affinity: AnchorAffinity,
     ) -> Result<Anchor, AnchorCreationError> {
         let position = self.try_resolve_position(position)?;
-        self.try_create_anchor(position, affinity)
-            .map_err(|error| crate::bst::EditError::from(error).into())
+        Ok(self.create_anchor_in_bounds(position, affinity))
     }
 
     fn create_anchor(&mut self, position: P, affinity: AnchorAffinity) -> Anchor {
-        self.try_create_anchor(self.resolve_position(position), affinity)
-            .unwrap_or_else(|error| panic!("{error}"))
+        self.create_anchor_in_bounds(self.resolve_position(position), affinity)
     }
 }
 
@@ -599,13 +601,11 @@ where
         affinity: PairAffinity,
     ) -> Result<Pair, AnchorCreationError> {
         let span = self.try_resolve_span(span)?;
-        self.try_create_pair(span, affinity)
-            .map_err(|error| crate::bst::EditError::from(error).into())
+        Ok(self.create_pair_in_bounds(span, affinity))
     }
 
     fn create_pair(&mut self, span: S, affinity: PairAffinity) -> Pair {
-        self.try_create_pair(self.resolve_span(span), affinity)
-            .unwrap_or_else(|error| panic!("{error}"))
+        self.create_pair_in_bounds(self.resolve_span(span), affinity)
     }
 }
 
@@ -662,32 +662,17 @@ impl CoincidentAnchorAccess for ChunkedApl {
         if group.0 > self.size {
             return Err(InvalidHandle);
         }
-        Ok(self.coincident_anchors(group))
+        Ok(self.coincident_anchors_in_bounds(group.0))
     }
 
     fn coincident_anchors(
         &self,
         group: CoincidentAnchors,
     ) -> impl ExactSizeIterator<Item = Anchor> + '_ {
-        let mut anchors = Vec::new();
-        let at = group.0;
-        if at <= self.size {
-            let (first, mut base) = self.offsets.locate(at, false);
-            let (last, _) = self.offsets.locate(at, true);
-            for chunk in first..=last {
-                let child = &self.chunks[chunk - 1];
-                for entry in child.anchors.entries() {
-                    if entry.position == at - base {
-                        anchors.push(Anchor {
-                            chunk: chunk as u32,
-                            local: entry.anchor,
-                        });
-                    }
-                }
-                base += child.size;
-            }
+        if group.0 > self.size {
+            return Vec::new().into_iter();
         }
-        anchors.into_iter()
+        self.coincident_anchors_in_bounds(group.0)
     }
 
     fn try_anchor_pair(&self, anchor: Anchor) -> Result<Option<Pair>, InvalidHandle> {
@@ -703,6 +688,27 @@ impl CoincidentAnchorAccess for ChunkedApl {
             .expect("expected a live stored anchor")
             .pair
             .map(Pair)
+    }
+}
+
+impl ChunkedApl {
+    fn coincident_anchors_in_bounds(&self, at: u32) -> std::vec::IntoIter<Anchor> {
+        let mut anchors = Vec::new();
+        let (first, mut base) = self.offsets.locate(at, false);
+        let (last, _) = self.offsets.locate(at, true);
+        for chunk in first..=last {
+            let child = &self.chunks[chunk - 1];
+            for entry in child.anchors.entries() {
+                if entry.position == at - base {
+                    anchors.push(Anchor {
+                        chunk: chunk as u32,
+                        local: entry.anchor,
+                    });
+                }
+            }
+            base += child.size;
+        }
+        anchors.into_iter()
     }
 }
 

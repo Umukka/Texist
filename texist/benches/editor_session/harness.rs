@@ -15,8 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use backend::{Backend, ChunkedApl, Core, Texist, TexistAnchor, TexistLocalAplRope};
-use criterion::{BatchSize, Criterion, PlottingBackend, Throughput};
+use backend::{Backend, ChunkedApl, Core, CursorQueries, Texist, TexistAnchor, TexistLocalAplRope};
+use criterion::{BatchSize, BenchmarkId, Criterion, PlottingBackend, Throughput};
 use replay::Replay;
 use trace::{Case, Session, Trace};
 
@@ -158,6 +158,48 @@ fn resolve_features<B: Backend>(criterion: &mut Criterion, suite: &str, trace: &
             }
         })
     });
+    group.finish();
+}
+
+fn cursor_offsets(origin: usize, length: usize) -> [(&'static str, Vec<i32>); 3] {
+    let radius = origin.min(length - origin).min(4096) as i64;
+    let local = (0..256)
+        .map(|index| ((index * 17 % 33) as i64 - 16).clamp(-radius, radius) as i32)
+        .collect();
+    let monotone = (0..256)
+        .map(|index| (-radius + (index as i64 * radius * 2 / 255)) as i32)
+        .collect();
+    let mut state = 0x8a5c_31d7_u32;
+    let scattered = (0..256)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((u64::from(state) % (length as u64 + 1)) as i64 - origin as i64)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        })
+        .collect();
+    [
+        ("local_jitter", local),
+        ("monotone", monotone),
+        ("scattered", scattered),
+    ]
+}
+
+fn bench_cursor_queries<B: CursorQueries>(
+    criterion: &mut Criterion,
+    suite: &str,
+    case: Case,
+    trace: &Trace,
+) {
+    let focus_id = trace.anchors.len() / 2;
+    let offsets = cursor_offsets(trace.anchors[focus_id], trace.chars);
+    let mut cursor_backend = B::new(trace);
+    let mut group = criterion.benchmark_group(format!("{suite}_boundary_navigation/{}", case.name));
+    for (pattern, offsets) in offsets {
+        group.throughput(Throughput::Elements(offsets.len() as u64));
+        group.bench_function(BenchmarkId::new(B::NAME, pattern), |b| {
+            b.iter(|| black_box(cursor_backend.nearest_with_cursor(focus_id, &offsets)))
+        });
+    }
     group.finish();
 }
 
@@ -405,6 +447,13 @@ fn run_pair<A: Backend, B: Backend>(suite: &str, anchor_only: bool) {
                 }
                 if !A::STORES_TEXT && backend_selected(perf_backend.as_deref(), ChunkedApl::NAME) {
                     resolve_features::<ChunkedApl>(criterion, suite, trace);
+                }
+            }
+            if matches!(case.name, "structural_medium" | "navigation_large") {
+                if anchor_only && backend_selected(perf_backend.as_deref(), TexistAnchor::NAME) {
+                    bench_cursor_queries::<TexistAnchor>(criterion, suite, case, trace);
+                } else if !anchor_only && backend_selected(perf_backend.as_deref(), Texist::NAME) {
+                    bench_cursor_queries::<Texist>(criterion, suite, case, trace);
                 }
             }
         }
