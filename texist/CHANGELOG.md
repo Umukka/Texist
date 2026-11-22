@@ -2,6 +2,14 @@
 
 Version history for Texist.
 
+## `texist` 0.7.2
+
+- Added README examples to help choose between `RopeBst2D` and `SumTreeRope`,
+  and documented the project's long-term goals.
+- Updated the standalone-rope benchmark matrix to use four distinct shared
+  edit fixtures and six query workloads; refreshed the README results from the
+  aligned 0.7.2 candidate run.
+
 ## `texist` 0.7.1
 
 - Updated benchmark reports with the latest timing, memory, and hardware-counter

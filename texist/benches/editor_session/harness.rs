@@ -1,5 +1,7 @@
 #[path = "backend.rs"]
 mod backend;
+#[path = "cases.rs"]
+mod cases;
 #[path = "../memory.rs"]
 mod memory;
 #[path = "replay.rs"]
@@ -18,91 +20,13 @@ use std::{
 use backend::{Backend, ChunkedApl, Core, CursorQueries, Texist, TexistAnchor, TexistLocalAplRope};
 use criterion::{BatchSize, BenchmarkId, Criterion, PlottingBackend, Throughput};
 use replay::Replay;
-use trace::{Case, Session, Trace};
+use trace::{Case, Trace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
     None,
     Frame,
     Persistent,
-}
-
-fn cases() -> Vec<Case> {
-    use {Policy::*, Session::*};
-    let mut cases = vec![
-        Case {
-            name: "coding_small",
-            lines: 801,
-            density: 400,
-            session: Coding,
-            frames: Option::None,
-            policy: Persistent,
-        },
-        Case {
-            name: "structural_medium",
-            lines: 10_000,
-            density: 10_000,
-            session: Intensive,
-            frames: Option::None,
-            policy: Persistent,
-        },
-        Case {
-            name: "navigation_large",
-            lines: 100_000,
-            density: 100_000,
-            session: Navigation,
-            frames: Option::None,
-            policy: Persistent,
-        },
-    ];
-    let coding = Case {
-        name: "coding_medium_persistent",
-        lines: 10_000,
-        density: 1_000,
-        session: Coding,
-        frames: Option::None,
-        policy: Persistent,
-    };
-    cases.extend([
-        coding,
-        Case {
-            name: "coding_medium_no_reuse",
-            policy: None,
-            ..coding
-        },
-        Case {
-            name: "coding_medium_frame_local",
-            policy: Frame,
-            ..coding
-        },
-    ]);
-    for (name, frames) in [
-        ("ratio_01", 1),
-        ("ratio_02", 2),
-        ("ratio_05", 5),
-        ("ratio_10", 10),
-        ("ratio_30", 30),
-    ] {
-        cases.push(Case {
-            name,
-            frames: Some(frames),
-            ..coding
-        });
-    }
-    let large = cases[2];
-    for (name, density) in [
-        ("density_100", 100),
-        ("density_1000", 1_000),
-        ("density_10000", 10_000),
-    ] {
-        cases.push(Case {
-            name,
-            density,
-            ..large
-        });
-    }
-    // navigation_large is also the 100,000-anchor control in the density sweep.
-    cases
 }
 
 fn bench<B: Backend>(
@@ -335,7 +259,7 @@ fn run_pair<A: Backend, B: Backend>(suite: &str, anchor_only: bool) {
             .configure_from_args()
     });
     let mut validated = Vec::new();
-    for case in cases() {
+    for case in cases::cases() {
         if selected.as_deref().is_some_and(|name| name != case.name) {
             continue;
         }

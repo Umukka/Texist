@@ -1,8 +1,13 @@
 //! Text storage and queries with no application anchors or editor replay.
 
+#[path = "editor_session/cases.rs"]
+mod cases;
 mod memory;
+#[allow(dead_code)]
+#[path = "editor_session/trace.rs"]
+mod trace;
 
-use std::{fmt::Write, hint::black_box, ops::Range, time::Duration};
+use std::{hint::black_box, ops::Range, time::Duration};
 
 use criterion::{
     BatchSize, BenchmarkGroup, BenchmarkId, Criterion, PlottingBackend, Throughput,
@@ -11,15 +16,23 @@ use criterion::{
 use editor_core::LineIndex;
 use ropey::Rope;
 use texist::{
-    model::{AbsolutePosition, BoundsSpan, ReadTextSpan, unit::CharUnit},
+    model::{AbsolutePosition, BoundsSpan, ReadTextSpan, SpanSliceBatch, unit::CharUnit},
     rope::{bst::RopeBst2D, sumtree_rope::SumTreeRope},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    None,
+    Frame,
+    Persistent,
+}
 
 trait Backend: Sized {
     const NAME: &'static str;
 
     fn new(text: &str) -> Self;
     fn replace(&mut self, range: Range<usize>, text: &str);
+    fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str);
     fn read(&self, range: Range<usize>) -> String;
     fn row_starts(&self, rows: Range<usize>, out: &mut Vec<usize>);
 }
@@ -31,8 +44,40 @@ fn span(range: Range<usize>) -> BoundsSpan<AbsolutePosition<CharUnit>> {
     )
 }
 
+type SpanBatch<'a> = SpanSliceBatch<'a, BoundsSpan<AbsolutePosition<CharUnit>>>;
+
+fn replace_sumtree(rope: &mut SumTreeRope, range: Range<usize>, text: &str) {
+    let bounds = span(range.clone());
+    if range.is_empty() {
+        rope.insert_or_panic::<CharUnit>(AbsolutePosition::new(range.start as u32), text);
+    } else if text.is_empty() {
+        rope.delete_or_panic::<CharUnit>(bounds);
+    } else {
+        rope.replace_or_panic::<CharUnit>(bounds, text);
+    }
+}
+
+fn replace_sumtree_batch(rope: &mut SumTreeRope, spans: &SpanBatch<'_>, text: &str) {
+    rope.try_batch_replace::<CharUnit>(spans, text).unwrap();
+}
+
+fn replace_bst(rope: &mut RopeBst2D, range: Range<usize>, text: &str) {
+    let bounds = span(range.clone());
+    if range.is_empty() {
+        rope.insert_or_panic::<CharUnit, _>(AbsolutePosition::new(range.start as u32), text);
+    } else if text.is_empty() {
+        rope.delete_or_panic::<CharUnit, _>(bounds);
+    } else {
+        rope.replace_or_panic::<CharUnit, _>(bounds, text);
+    }
+}
+
+fn replace_bst_batch(rope: &mut RopeBst2D, spans: &SpanBatch<'_>, text: &str) {
+    rope.batch_replace_or_panic::<CharUnit, _>(spans, text);
+}
+
 macro_rules! texist_backend {
-    ($rope:ty, $name:literal) => {
+    ($rope:ty, $name:literal, $replace:path, $replace_batch:path) => {
         impl Backend for $rope {
             const NAME: &'static str = $name;
 
@@ -41,7 +86,13 @@ macro_rules! texist_backend {
             }
 
             fn replace(&mut self, range: Range<usize>, text: &str) {
-                <$rope>::replace_or_panic(self, span(range), text);
+                ($replace)(self, range, text);
+            }
+
+            fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) {
+                let spans = ranges.iter().cloned().map(span).collect::<Box<[_]>>();
+                let batch = SpanSliceBatch::new(&spans);
+                ($replace_batch)(self, &batch, text);
             }
 
             fn read(&self, range: Range<usize>) -> String {
@@ -57,8 +108,13 @@ macro_rules! texist_backend {
     };
 }
 
-texist_backend!(SumTreeRope, "texist_sumtree");
-texist_backend!(RopeBst2D, "texist_rope_bst");
+texist_backend!(
+    SumTreeRope,
+    "texist_sumtree",
+    replace_sumtree,
+    replace_sumtree_batch
+);
+texist_backend!(RopeBst2D, "texist_rope_bst", replace_bst, replace_bst_batch);
 
 impl Backend for LineIndex {
     const NAME: &'static str = "editor_core_line_index";
@@ -73,6 +129,12 @@ impl Backend for LineIndex {
         }
         if !text.is_empty() {
             self.insert(range.start, text);
+        }
+    }
+
+    fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) {
+        for range in ranges.iter().rev() {
+            self.replace(range.clone(), text);
         }
     }
 
@@ -101,6 +163,12 @@ impl Backend for Rope {
         }
     }
 
+    fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) {
+        for range in ranges.iter().rev() {
+            self.replace(range.clone(), text);
+        }
+    }
+
     fn read(&self, range: Range<usize>) -> String {
         self.slice(range).into()
     }
@@ -110,50 +178,41 @@ impl Backend for Rope {
     }
 }
 
-struct Edit {
-    range: Range<usize>,
-    text: &'static str,
+struct SessionEdit<'a> {
+    ranges: Box<[Range<usize>]>,
+    text: &'a str,
 }
 
-struct EditTrace {
-    edits: Vec<Edit>,
+struct EditTrace<'a> {
+    edits: Vec<SessionEdit<'a>>,
     expected: String,
     final_chars: usize,
 }
 
-fn edit_trace(source: &str, mut chars: usize, distributed: bool) -> EditTrace {
+fn edit_trace(trace: &trace::Trace) -> EditTrace<'_> {
     let mut edits = Vec::new();
-    let mut expected = source.to_owned();
-    let middle = chars / 2;
-    let mut seed = 17u32;
-    for step in 0..256 {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let (removed, text) = match step % 8 {
-            0..=2 => (0, "λ"),
-            3..=4 => (1, ""),
-            5..=6 => (3, "名🙂"),
-            _ if distributed => (180, "    let result = \"é🙂\";\n"),
-            _ => (0, "\n    "),
-        };
-        let start = if distributed {
-            seed as usize % (chars - removed + 1)
-        } else {
-            middle + step
-        };
-        let end = start + removed;
-        let byte_start = byte_offset(&expected, start);
-        let byte_end = byte_start + byte_offset(&expected[byte_start..], removed);
-        expected.replace_range(byte_start..byte_end, text);
-        edits.push(Edit {
-            range: start..end,
+    let mut expected = trace.text.clone();
+    for action in &trace.actions {
+        if let trace::Action::Edit {
+            edits: changes,
             text,
-        });
-        chars = chars - removed + text.chars().count();
+            ..
+        } = action
+        {
+            for change in changes.iter().rev() {
+                expected.replace_range(change.bytes.clone(), text);
+            }
+            edits.push(SessionEdit {
+                ranges: changes.iter().map(|change| change.chars.clone()).collect(),
+                text,
+            });
+        }
     }
+    let final_chars = expected.chars().count();
     EditTrace {
         edits,
         expected,
-        final_chars: chars,
+        final_chars,
     }
 }
 
@@ -163,16 +222,20 @@ fn byte_offset(text: &str, scalar: usize) -> usize {
         .map_or(text.len(), |(byte, _)| byte)
 }
 
-fn replay<B: Backend>(rope: &mut B, edits: &[Edit]) {
+fn replay<B: Backend>(rope: &mut B, edits: &[SessionEdit<'_>]) {
     for edit in edits {
-        rope.replace(edit.range.clone(), edit.text);
+        match edit.ranges.as_ref() {
+            [] => {}
+            [range] => rope.replace(range.clone(), edit.text),
+            ranges => rope.replace_batch(ranges, edit.text),
+        }
     }
 }
 
 fn bench_edits<B: Backend>(
     group: &mut BenchmarkGroup<'_, WallTime>,
     source: &str,
-    trace: &EditTrace,
+    trace: &EditTrace<'_>,
 ) {
     let mut rope = B::new(source);
     replay(&mut rope, &trace.edits);
@@ -193,6 +256,15 @@ fn bench_edits<B: Backend>(
             BatchSize::PerIteration,
         );
     });
+}
+
+fn profile_memory<B: Backend>(case: &str, source: &str, trace: &EditTrace<'_>) {
+    memory::profile(
+        &format!("editor-session-rope-only/{case}"),
+        B::NAME,
+        || B::new(source),
+        |rope| replay(rope, &trace.edits),
+    );
 }
 
 fn bench_rows<B: Backend>(
@@ -263,23 +335,14 @@ fn backend_selected(name: &str) -> bool {
     std::env::var("TEXIST_PERF_BACKEND").map_or(true, |selected| selected == name)
 }
 
-fn profile_document<B: Backend>(source: &str, lines: usize, chars: usize) {
-    for (name, distributed) in [("local_edits", false), ("distributed_edits", true)] {
-        let trace = edit_trace(source, chars, distributed);
-        memory::profile(
-            &format!("editor-session-rope-only/{name}/{lines}_lines"),
-            B::NAME,
-            || B::new(source),
-            |rope| replay(rope, &trace.edits),
-        );
-    }
+fn profile_document<B: Backend>(source: &str, case: &str, lines: usize, chars: usize) {
     memory::profile(
-        &format!("editor-session-rope-only/row_starts/{lines}_lines"),
+        &format!("editor-session-rope-only/row_starts/{case}"),
         B::NAME,
         || (B::new(source), Vec::with_capacity(60)),
         |(rope, out)| {
             for i in 0..32 {
-                let start = i * (lines + 1 - 60) / 31;
+                let start = i * (lines - 60) / 31;
                 out.clear();
                 rope.row_starts(start..start + 60, out);
                 black_box(&out);
@@ -287,7 +350,7 @@ fn profile_document<B: Backend>(source: &str, lines: usize, chars: usize) {
         },
     );
     memory::profile(
-        &format!("editor-session-rope-only/range_reads/{lines}_lines"),
+        &format!("editor-session-rope-only/range_reads/{case}"),
         B::NAME,
         || B::new(source),
         |rope| {
@@ -299,15 +362,8 @@ fn profile_document<B: Backend>(source: &str, lines: usize, chars: usize) {
     );
 }
 
-fn bench_document(c: &mut Criterion, source: &str, lines: usize) {
+fn bench_document(c: &mut Criterion, source: &str, case: &str, _lines: usize) {
     let chars = source.chars().count();
-    for (name, distributed) in [("local_edits", false), ("distributed_edits", true)] {
-        let trace = edit_trace(source, chars, distributed);
-        let mut group = c.benchmark_group(format!("editor-session-rope-only/{name}/{lines}_lines"));
-        group.throughput(Throughput::Elements(trace.edits.len() as u64));
-        bench_backends!(bench_edits(&mut group, source, &trace));
-    }
-
     let starts: Vec<_> = std::iter::once(0)
         .chain(
             source
@@ -322,7 +378,7 @@ fn bench_document(c: &mut Criterion, source: &str, lines: usize) {
             start..start + 60
         })
         .collect();
-    let mut group = c.benchmark_group(format!("editor-session-rope-only/row_starts/{lines}_lines"));
+    let mut group = c.benchmark_group(format!("editor-session-rope-only/row_starts/{case}"));
     group.throughput(Throughput::Elements(windows.len() as u64 * 60));
     bench_backends!(bench_rows(&mut group, source, &windows, &starts));
     group.finish();
@@ -338,9 +394,7 @@ fn bench_document(c: &mut Criterion, source: &str, lines: usize) {
             )
         })
         .collect();
-    let mut group = c.benchmark_group(format!(
-        "editor-session-rope-only/range_reads/{lines}_lines"
-    ));
+    let mut group = c.benchmark_group(format!("editor-session-rope-only/range_reads/{case}"));
     group.throughput(Throughput::Elements(ranges.len() as u64));
     bench_backends!(bench_reads(&mut group, source, &ranges));
 }
@@ -369,16 +423,47 @@ fn main() {
             .configure_from_args()
     });
 
-    for lines in [10_000, 100_000] {
-        let mut source = String::new();
-        for line in 0..lines {
-            writeln!(source, "    let value_{line} = \"café λ🙂\"; // row {line}").unwrap();
-        }
+    let traces: Vec<_> = cases::cases()
+        .into_iter()
+        .filter(|case| {
+            matches!(
+                case.name,
+                "coding_small"
+                    | "coding_medium_persistent"
+                    | "structural_medium"
+                    | "navigation_large"
+            )
+        })
+        .map(|case| (case, trace::build(case, 60)))
+        .collect();
+    for (case, trace) in &traces {
+        let edits = edit_trace(trace);
         if let Some(criterion) = &mut criterion {
-            bench_document(criterion, &source, lines);
+            let mut group =
+                criterion.benchmark_group(format!("editor-session-rope-only/{}", case.name));
+            group.throughput(Throughput::Elements(edits.edits.len() as u64));
+            bench_backends!(bench_edits(&mut group, &trace.text, &edits));
+            group.finish();
         } else {
-            let chars = source.chars().count();
-            bench_backends!(profile_document(&source, lines, chars));
+            profile_memory::<RopeBst2D>(case.name, &trace.text, &edits);
+            profile_memory::<SumTreeRope>(case.name, &trace.text, &edits);
+            profile_memory::<LineIndex>(case.name, &trace.text, &edits);
+            profile_memory::<Rope>(case.name, &trace.text, &edits);
+        }
+    }
+    for name in ["coding_small", "structural_medium", "navigation_large"] {
+        let (case, trace) = traces
+            .iter()
+            .find(|(case, _)| case.name == name)
+            .expect("representative rope query case");
+        if let Some(criterion) = &mut criterion {
+            bench_document(criterion, &trace.text, case.name, case.lines);
+        } else {
+            let chars = trace.text.chars().count();
+            profile_document::<RopeBst2D>(&trace.text, case.name, case.lines, chars);
+            profile_document::<SumTreeRope>(&trace.text, case.name, case.lines, chars);
+            profile_document::<LineIndex>(&trace.text, case.name, case.lines, chars);
+            profile_document::<Rope>(&trace.text, case.name, case.lines, chars);
         }
     }
     if let Some(criterion) = criterion {

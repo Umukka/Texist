@@ -15,7 +15,7 @@ Add Texist to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-texist = "0.7.0"
+texist = "0.7.2"
 ```
 
 ## Example
@@ -60,6 +60,42 @@ document.destroy_anchor(anchor);
 The `model` module provides typed positions and spans, including absolute
 positions, anchor-relative extents, and bounds whose endpoints share one
 position type.
+
+### Choosing a rope backend
+
+Choose `RopeBst2D` when positions must remain stable as text changes. It stores
+anchors with the text and also supports line lookup:
+
+```rust
+use texist::{
+    model::{AbsolutePosition, anchor::{AnchorAffinity, CreateAnchor, PositionResolution}, unit::CharUnit},
+    rope::bst::RopeBst2D,
+};
+
+let mut rope = RopeBst2D::from_text("hello");
+let caret = rope.create_anchor(CharUnit::position(5), AnchorAffinity::After);
+rope.insert_or_panic::<CharUnit, _>(caret, "!");
+
+let caret_position: AbsolutePosition<CharUnit> = rope.resolve_position(caret);
+assert_eq!(caret_position, CharUnit::position(6));
+```
+
+Choose `SumTreeRope` when you need editable text and line-aware reads without
+retained anchors. Its adaptive chunks keep text storage independent of anchor
+management:
+
+```rust
+use texist::{
+    model::{BoundsSpan, ReadTextSpan, unit::CharUnit},
+    rope::sumtree_rope::SumTreeRope,
+};
+
+let mut rope = SumTreeRope::from_text("hello");
+rope.insert_or_panic(CharUnit::position(5), "!");
+
+let whole_text = BoundsSpan::new(CharUnit::position(0), CharUnit::position(6));
+assert_eq!(rope.read_span(whole_text), "hello!");
+```
 
 Anchor handles belong to the model that created them. Deleting a nonempty
 range destroys anchors strictly inside it, plus anchors at either edge whose
@@ -124,14 +160,13 @@ and length the caller has already established.
 
 ## Benchmarks
 
-These results are from the November 22, 2026 run against the shipped Texist
-0.7.0 commit `4c5d609`. Timing tables show Criterion point estimates in
-milliseconds. Each editor-session suite has 14 replay cases; the rope-only
-suite has eight workloads. Replay timings exclude construction, which is
-measured separately. Compared with the previous README report, the new run
-changes several session timings and hardware-counter winners; it supersedes
-the earlier measurements below. Memory results are mostly unchanged. See
-[benchmark workloads and reproduction](BENCHMARKS.md).
+The editor-session and anchor-only results below are from the November 22,
+2026 run against shipped Texist 0.7.0 commit `4c5d609`. The standalone-rope
+table uses the latest aligned 10-workload run on the Texist 0.7.2 candidate.
+Timing tables show Criterion point estimates in milliseconds. Each editor-session
+suite has 14 replay cases; the rope-only suite has four distinct edit cases
+and six query workloads. Replay timings exclude construction, which is
+measured separately. See [benchmark workloads and reproduction](BENCHMARKS.md).
 
 ### Rope editor sessions
 
@@ -207,22 +242,27 @@ rather than a speedup over fresh lookups.
 ### Standalone rope
 
 This suite measures text storage without application anchors. Edit timings
-exclude construction.
+exclude construction. Edit rows replay the shared session's text edits only;
+row-start rows issue 32 windows of 60 rows, and range-read rows issue 64 owned
+range reads.
 
-| Workload | Lines | Rope BST | SumTreeRope | editor-core LineIndex | Ropey 1.6.1 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Local edits | 10,000 | 0.291 | 0.102 | 0.097 | 0.118 |
-| Distributed edits | 10,000 | 0.450 | 0.186 | 0.352 | 0.392 |
-| Row starts | 10,000 | 0.153 | 0.136 | 1.357 | 4.387 |
-| Range reads | 10,000 | 0.210 | 0.132 | 0.120 | 0.082 |
-| Local edits | 100,000 | 0.217 | 0.114 | 0.109 | 0.092 |
-| Distributed edits | 100,000 | 0.504 | 0.441 | 0.355 | 0.328 |
-| Row starts | 100,000 | 0.117 | 0.145 | 1.623 | 0.666 |
-| Range reads | 100,000 | 0.030 | 0.034 | 0.065 | 0.036 |
+| Workload | Rope BST | SumTreeRope | editor-core LineIndex | Ropey 1.6.1 |
+| --- | ---: | ---: | ---: | ---: |
+| Coding small — edit replay | 0.380 | 0.236 | 0.214 | 0.176 |
+| Coding small — row starts | 0.171 | 0.186 | 1.779 | 0.600 |
+| Coding small — range reads | 0.029 | 0.030 | 0.077 | 0.058 |
+| Coding medium — edit replay | 0.432 | 0.234 | 0.242 | 0.202 |
+| Structural medium — edit replay | 3.173 | 7.490 | 2.214 | 1.893 |
+| Structural medium — row starts | 0.152 | 0.165 | 1.726 | 0.927 |
+| Structural medium — range reads | 0.034 | 0.033 | 0.060 | 0.049 |
+| Navigation large — edit replay | 0.299 | 0.141 | 0.093 | 0.103 |
+| Navigation large — row starts | 0.115 | 0.141 | 2.402 | 1.199 |
+| Navigation large — range reads | 0.030 | 0.035 | 0.104 | 0.071 |
 
-Ropey led 3 workloads, Rope BST and SumTreeRope led 2 each, and editor-core
-LineIndex led 1. The 10,000-line Ropey row-start result was much slower than
-the previous report; retain the point estimate, but treat it cautiously.
+Ropey had the lowest edit-replay median in three of four cases; editor-core
+was lowest for navigation large. Rope BST had the lowest row-start median on
+all three fixtures. Range-read medians were close between the Texist ropes;
+their intervals overlap on coding small and structural medium.
 
 ### Heap memory
 
@@ -272,6 +312,19 @@ They include startup, warm-up, harness work, and setup; an iteration can also
 contain batches of edits or queries. Compare matching workloads and interpret
 the counters with the timing measurements. See the
 [benchmark guide](BENCHMARKS.md) for commands and details.
+
+## Long-term goals
+
+Texist aims to grow from text and anchor structures into a broader foundation
+for building editors:
+
+- **Structured document trees:** develop an efficient document-tree engine for
+  Notion-style editors, where documents contain nested blocks and richer
+  structured content.
+- **Transactional undo and redo:** support grouped edits that can be committed,
+  reversed, and replayed consistently.
+- **General editor infrastructure:** build reusable components and primitives
+  that help power complete editor experiences, beyond text storage and anchors.
 
 ## Further reading
 

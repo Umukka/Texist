@@ -45,10 +45,18 @@ run_case() {
 
 if [[ $selection == all || $selection == editor-session-rope-only ]]; then
   cargo bench --locked --manifest-path Cargo.toml --bench editor-session-rope-only --no-run
-  for lines in 10000 100000; do
-    for operation in local_edits distributed_edits row_starts range_reads; do
+  rope_cases=(
+    coding_small coding_medium_persistent structural_medium navigation_large
+  )
+  for case in "${rope_cases[@]}"; do
+    for backend in texist_rope_bst texist_sumtree editor_core_line_index ropey; do
+      run_case editor-session-rope-only "$backend" "editor-session-rope-only/$case/$backend"
+    done
+  done
+  for case in coding_small structural_medium navigation_large; do
+    for operation in row_starts range_reads; do
       for backend in texist_rope_bst texist_sumtree editor_core_line_index ropey; do
-        run_case editor-session-rope-only "$backend" "editor-session-rope-only/$operation/${lines}_lines/$backend"
+        run_case editor-session-rope-only "$backend" "editor-session-rope-only/$operation/$case/$backend"
       done
     done
   done

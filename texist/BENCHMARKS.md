@@ -21,10 +21,15 @@ available separately through the `perf-*` scripts on Linux.
 
 The `editor-session-rope-only` target compares `SumTreeRope`, `RopeBst2D`,
 editor-core 0.4.1's rope-backed `LineIndex`, and Ropey 1.6.1 without application
-anchors. It measures local edits, distributed edits, 60-row windows, and
-owned text range reads on 10,000- and 100,000-line Unicode documents.
-All backends use Unicode scalar coordinates. The edit measurements exclude
-rope construction, and each workload checks its results against a UTF-8 string.
+anchors. Its four edit workloads use the same initial documents and exact text
+edit transactions as representative editor-session cases, while excluding
+anchor maintenance and editor replay. The coding-medium workload uses the
+`coding_medium_persistent` fixture; reuse, frame-ratio, and anchor-density
+variants are omitted because their rope text and edits are identical. It also
+measures 60-row windows and owned text range reads on the `coding_small`,
+`structural_medium`, and `navigation_large` documents. All backends use Unicode
+scalar coordinates. Edit measurements exclude rope construction, and each
+workload checks its results against a UTF-8 string.
 
 ```bash
 mkdir -p texist/benchmarks && cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope-only -- --noplot --color never > texist/benchmarks/editor-session-rope-only-results.txt
@@ -145,7 +150,8 @@ For rope sessions, the backend names are `texist_rope_bst`,
 `texist_sumtree_local_apl`, and `editor_core`. Standalone rope names are
 `texist_rope_bst`, `texist_sumtree`, `editor_core_line_index`, and `ropey`;
 for example, use `editor-session-rope-only` with backend `texist_rope_bst` and filter
-`editor-session-rope-only/local_edits/10000_lines/texist_rope_bst`.
+`editor-session-rope-only/coding_small/texist_rope_bst` or
+`editor-session-rope-only/row_starts/coding_small/texist_rope_bst`.
 
 Counters cover the selected benchmark process, including trace construction,
 selected-model setup, and Criterion's warm-up and timed samples. For session
@@ -166,7 +172,7 @@ backend across all three benchmark suites. From the repository root:
 texist/scripts/perf-all-operations.sh
 ```
 
-It runs 164 exact model/operation cases by default, using a one-second target
+It runs 172 exact model/operation cases by default, using a one-second target
 measurement time per case. Set `PERF_MEASUREMENT_TIME` and `PERF_SAMPLE_SIZE`
 to change the Criterion run. To run one suite, pass `editor-session-rope-only`,
 `editor-session-combined`, or `editor-session-anchor-only`. The reports and raw output
@@ -175,17 +181,17 @@ go under `texist/benchmarks/per-iteration/`.
 Each report divides whole-process perf totals by Criterion's measured iteration
 count. Counts include process startup, Criterion overhead, warm-up, and batch
 setup. Some benchmark iterations contain multiple operations: rope edit cases
-replay 256 edits, row-start cases query 32 windows, range-read cases read 64
-ranges, and editor-session cases replay the full session. Thus these measure a
-benchmark iteration, not one individual edit/query. Compare the same exact
-operation and workload across backends; use the timing estimates alongside
-these counters.
+replay the selected session's text edits, row-start cases query 32 windows,
+range-read cases read 64 ranges, and editor-session cases replay the full
+session. Thus these measure a benchmark iteration, not one individual
+edit/query. Compare the same exact operation and workload across backends; use
+the timing estimates alongside these counters.
 
 To profile a single case instead, use `perf-iteration.sh` with its exact
 Criterion ID, for example:
 
 ```fish
-texist/scripts/perf-iteration.sh editor-session-rope-only texist_rope_bst 'editor-session-rope-only/local_edits/10000_lines/texist_rope_bst'
+texist/scripts/perf-iteration.sh editor-session-rope-only texist_rope_bst 'editor-session-rope-only/coding_small/texist_rope_bst'
 ```
 
 | Default session | Initial bytes | Initial lines | Retained marks | Actions |
