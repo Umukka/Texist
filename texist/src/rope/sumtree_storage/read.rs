@@ -342,9 +342,15 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
             }
         })?;
         let last = self.locate_end::<U>(&first, start, end)?;
+        self.read_locations_into(&first, &last, out);
+        Ok(())
+    }
+
+    /// Copy a validated range without resolving its coordinates again.
+    pub(super) fn read_locations_into(&self, first: &Location, last: &Location, out: &mut String) {
         if first.chunk == last.chunk {
             out.push_str(&self.get(first.chunk).as_ref()[first.byte as usize..last.byte as usize]);
-            return Ok(());
+            return;
         }
         self.visit(first.rank..last.rank + 1, |id, chunk| {
             let start = if id == first.chunk {
@@ -359,7 +365,6 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
             };
             out.push_str(&chunk.as_ref()[start..end]);
         });
-        Ok(())
     }
 
     pub(in crate::rope) fn units_at_byte<U: TextUnit>(&self, byte: u32) -> AbsolutePosition<U>

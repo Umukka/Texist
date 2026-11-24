@@ -109,13 +109,11 @@ impl EditRecord {
             start = end;
         }
 
-        let mut order: Vec<_> = self.edits.iter().enumerate().collect();
-        order.sort_by(|(left_index, left), (right_index, right)| {
-            right.at.cmp(&left.at).then(right_index.cmp(left_index))
-        });
-
-        order
+        // The descending undo order is exactly the reverse of the
+        // ascending (position, input index) order already computed above.
+        ascending
             .into_iter()
+            .rev()
             .map(|(index, edit)| {
                 let inserted = &self.inserts[edit.inserted.clone()];
                 let offset = i32::try_from(inserted.len())

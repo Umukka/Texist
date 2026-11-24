@@ -7,7 +7,7 @@ use crate::{
         AbsolutePosition, BatchTextEditError, BoundsSpan, EditText, FromTextReader, Point,
         PositionError, ReadTextPosition, ReadTextSpan, ReplaceTextError, Row, TextEdit,
         TextEditBatch, TextLength, TextLineCount, TextLineIndex, TextPosition, TextPositionBatch,
-        TextSize, TextSpanBatch, VisitTextLines, WriteText,
+        TextSize, VisitTextLines, WriteText,
         anchor::PositionResolution,
         unit::{ByteUnit, CharUnit, TextUnit},
     },
@@ -56,17 +56,6 @@ impl SumTreeRope {
         TextSize::new(self.index.size_in())
     }
 
-    pub(crate) fn try_replace<U: TextUnit>(
-        &mut self,
-        span: BoundsSpan<AbsolutePosition<U>>,
-        text: impl AsRef<str>,
-    ) -> Result<(), EditError>
-    where
-        TextMetadata: SizeIn<U>,
-    {
-        self.index.try_replace(span, text)
-    }
-
     #[cfg(test)]
     pub(crate) fn delete_or_panic<U: TextUnit>(&mut self, span: BoundsSpan<AbsolutePosition<U>>)
     where
@@ -96,17 +85,6 @@ impl SumTreeRope {
         TextMetadata: SizeIn<U>,
     {
         self.index.try_insert(at, text)
-    }
-
-    pub(crate) fn try_batch_replace<U: TextUnit>(
-        &mut self,
-        spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
-        text: impl AsRef<str>,
-    ) -> Result<(), EditError>
-    where
-        TextMetadata: SizeIn<U>,
-    {
-        self.index.try_batch_replace(spans, text)
     }
 
     pub fn visit_row_starts<U: TextUnit>(
@@ -244,13 +222,9 @@ where
         let end = position
             .checked_shift(edit.offset)
             .ok_or(ReplaceTextError::OutOfBounds)?;
-        let bounds = BoundsSpan::new(position, end);
-        let deleted = self
-            .try_read_span(bounds.clone())
-            .map_err(ReplaceTextError::from)?;
-        self.try_replace(bounds, edit.content)
-            .map_err(crate::rope::replace_error)?;
-        Ok(deleted.into_boxed_str())
+        self.index
+            .replace_returning_removed(BoundsSpan::new(position, end), edit.content)
+            .map_err(crate::rope::replace_error)
     }
 
     fn try_apply_batch<B: TextPositionBatch>(
@@ -269,24 +243,11 @@ where
             let end = position
                 .checked_shift(edit.offset)
                 .ok_or(BatchTextEditError::Edit(ReplaceTextError::OutOfBounds))?;
-            spans.push((BoundsSpan::new(position, end).normalized(), index as usize));
+            spans.push(BoundsSpan::new(position, end).normalized());
         }
-        spans.sort_by_key(|(span, _)| (span.start.raw, span.end.raw));
-        let mut deleted: Vec<Option<Box<str>>> = (0..count).map(|_| None).collect();
-        for (span, index) in &spans {
-            deleted[*index] = Some(
-                self.try_read_span(span.clone())
-                    .map_err(|error| BatchTextEditError::Edit(error.into()))?
-                    .into_boxed_str(),
-            );
-        }
-        let replacement_spans = spans.into_iter().map(|(span, _)| span).collect::<Vec<_>>();
-        self.try_batch_replace(
-            &crate::model::SpanSliceBatch::new(&replacement_spans),
-            edit.content,
-        )
-        .map_err(crate::rope::batch_edit_error)?;
-        Ok(deleted.into_iter().map(Option::unwrap).collect())
+        self.index
+            .batch_returning_removed(&crate::model::SpanSliceBatch::new(&spans), edit.content)
+            .map_err(crate::rope::batch_edit_error)
     }
 }
 

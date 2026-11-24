@@ -15,7 +15,7 @@ Add Texist to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-texist = "0.9.0"
+texist = "0.9.1"
 ```
 
 ## Example
@@ -212,11 +212,14 @@ assert_eq!(
 ## Benchmarks
 
 The timing and heap results below are from the November 24, 2026 benchmark run
-using the 0.9.0 release-candidate code. Timing tables show Criterion point
+using the 0.9.1 release-candidate code. Timing tables show Criterion point
 estimates in milliseconds. Each editor-session replay has 14 cases; the
 standalone-rope suite has four edit cases and six query workloads. Replay
 timings exclude construction, which is measured separately. The hardware
-counter report is from the November 23 run. See
+counter summary uses the supplied per-iteration report, restricted to the
+current benchmark matrix. All comparisons use matching workloads, not
+Criterion historical change percentages. Point-estimate rankings use unrounded values and may include results with
+overlapping confidence intervals. See
 [benchmark workloads and reproduction](BENCHMARKS.md).
 
 ### Rope editor sessions
@@ -227,23 +230,25 @@ case name specifies otherwise. Both combined Texist models are included.
 
 | Case | Rope BST | SumTree Local APL | editor-core 0.4.1 |
 | --- | ---: | ---: | ---: |
-| Coding small (801 lines, 400 anchors) | 1.505 | 1.371 | 5.777 |
-| Structural medium (10k lines, 10k anchors) | 13.668 | 25.192 | 39.242 |
-| Navigation large (100k lines, 100k anchors) | 3.666 | 3.929 | 45.044 |
-| Coding medium, persistent reuse | 1.876 | 1.342 | 8.167 |
-| Coding medium, no reuse | 8.601 | 9.562 | 71.287 |
-| Coding medium, frame-local reuse | 3.250 | 3.542 | 25.679 |
-| Frame/edit ratio 1 | 1.224 | 0.889 | 4.710 |
-| Frame/edit ratio 2 | 1.257 | 0.999 | 4.639 |
-| Frame/edit ratio 5 | 1.225 | 1.048 | 4.629 |
-| Frame/edit ratio 10 | 1.383 | 0.955 | 4.531 |
-| Frame/edit ratio 30 | 1.512 | 1.133 | 4.540 |
-| Navigation, 100 anchors | 2.974 | 3.407 | 31.954 |
-| Navigation, 1,000 anchors | 3.824 | 3.604 | 31.156 |
-| Navigation, 10,000 anchors | 2.971 | 3.359 | 30.873 |
+| Coding small (801 lines, 400 anchors) | 1.524 | 0.908 | 8.624 |
+| Structural medium (10k lines, 10k anchors) | 17.050 | 15.034 | 41.203 |
+| Navigation large (100k lines, 100k anchors) | 4.123 | 2.407 | 36.549 |
+| Coding medium, persistent reuse | 0.948 | 0.959 | 4.317 |
+| Coding medium, no reuse | 4.383 | 6.149 | 40.609 |
+| Coding medium, frame-local reuse | 1.781 | 3.864 | 14.143 |
+| Frame/edit ratio 1 | 0.721 | 0.826 | 2.730 |
+| Frame/edit ratio 2 | 0.761 | 0.647 | 2.906 |
+| Frame/edit ratio 5 | 0.822 | 0.685 | 2.766 |
+| Frame/edit ratio 10 | 2.151 | 0.633 | 7.676 |
+| Frame/edit ratio 30 | 0.839 | 0.738 | 2.843 |
+| Navigation, 100 anchors | 1.822 | 3.792 | 16.899 |
+| Navigation, 1,000 anchors | 1.868 | 2.250 | 22.782 |
+| Navigation, 10,000 anchors | 1.863 | 3.466 | 17.324 |
 
 Rope BST had the lower Texist point estimate in 7 cases; SumTree Local APL
-was lower in 7. Rope BST was faster than editor-core in all 14 replay cases.
+was lower in 7. Both Texist backends had lower point estimates than
+editor-core in all 14 replay cases. In the 100,000-anchor navigation case, SumTree Local APL was
+about 15.2× faster than editor-core and 1.7× faster than Rope BST.
 
 ### Anchor-only sessions
 
@@ -252,39 +257,40 @@ indexing. Each backend receives the same row starts.
 
 | Case | Anchor BST | Chunked APL | editor-core 0.4.1 |
 | --- | ---: | ---: | ---: |
-| Coding small (801 lines, 400 anchors) | 0.431 | 0.405 | 0.594 |
-| Structural medium (10k lines, 10k anchors) | 7.600 | 6.321 | 12.118 |
-| Navigation large (100k lines, 100k anchors) | 0.523 | 0.390 | 26.258 |
-| Coding medium, persistent reuse | 0.310 | 0.250 | 1.165 |
-| Coding medium, no reuse | 2.328 | 1.139 | 1.121 |
-| Coding medium, frame-local reuse | 0.586 | 0.378 | 0.718 |
-| Frame/edit ratio 1 | 0.295 | 0.298 | 0.820 |
-| Frame/edit ratio 2 | 0.312 | 0.249 | 0.673 |
-| Frame/edit ratio 5 | 0.408 | 0.314 | 0.817 |
-| Frame/edit ratio 10 | 0.375 | 0.314 | 0.967 |
-| Frame/edit ratio 30 | 0.505 | 0.619 | 0.996 |
-| Navigation, 100 anchors | 0.311 | 0.343 | 0.273 |
-| Navigation, 1,000 anchors | 0.392 | 0.446 | 0.355 |
-| Navigation, 10,000 anchors | 0.330 | 0.346 | 0.948 |
+| Coding small (801 lines, 400 anchors) | 0.304 | 0.339 | 0.373 |
+| Structural medium (10k lines, 10k anchors) | 6.785 | 5.333 | 4.541 |
+| Navigation large (100k lines, 100k anchors) | 0.379 | 0.346 | 13.504 |
+| Coding medium, persistent reuse | 0.256 | 0.178 | 0.573 |
+| Coding medium, no reuse | 1.140 | 0.975 | 1.054 |
+| Coding medium, frame-local reuse | 0.589 | 0.330 | 0.718 |
+| Frame/edit ratio 1 | 0.239 | 0.261 | 0.637 |
+| Frame/edit ratio 2 | 0.353 | 0.276 | 0.891 |
+| Frame/edit ratio 5 | 0.396 | 0.301 | 0.828 |
+| Frame/edit ratio 10 | 0.438 | 0.335 | 0.809 |
+| Frame/edit ratio 30 | 0.597 | 0.521 | 1.046 |
+| Navigation, 100 anchors | 0.362 | 0.383 | 0.354 |
+| Navigation, 1,000 anchors | 0.401 | 0.395 | 0.395 |
+| Navigation, 10,000 anchors | 0.390 | 0.464 | 0.983 |
 
-Chunked APL had the lowest point estimate in 9 cases, Anchor BST in 2, and
+Chunked APL had the lowest point estimate in 8 cases, Anchor BST in 3, and
 editor-core in 3. On the 100,000-anchor navigation case, Chunked APL was about
-67× faster than editor-core.
+39× faster than editor-core. Editor-core led structural medium and the two
+lowest-density navigation cases.
 
 ### BST boundary cursor
 
 These measurements time 256 nearest-boundary queries using one cursor, with
-cursor construction included. Nearby and monotone query sequences are quick;
-scattered queries can walk many intervening cuts. The benchmark has no
-cursorless comparison, so these numbers characterize the cursor workloads
+cursor construction included. Nearby and monotone queries reuse the current
+bracket; scattered queries can fall back to a tree search after a bounded cut
+traversal. The benchmark has no cursorless comparison, so these numbers characterize the cursor workloads
 rather than a speedup over fresh lookups.
 
 | Model and fixture | Local jitter | Monotone | Scattered |
 | --- | ---: | ---: | ---: |
-| Anchor BST, structural medium | 19.279 µs | 7.481 µs | 11.191 ms |
-| Anchor BST, navigation large | 30.240 µs | 8.360 µs | 89.253 ms |
-| Rope BST, structural medium | 31.246 µs | 14.966 µs | 20.968 ms |
-| Rope BST, navigation large | 53.540 µs | 18.283 µs | 302.350 ms |
+| Anchor BST, structural medium | 15.709 µs | 5.890 µs | 66.164 µs |
+| Anchor BST, navigation large | 39.541 µs | 11.335 µs | 98.158 µs |
+| Rope BST, structural medium | 44.216 µs | 18.953 µs | 159.190 µs |
+| Rope BST, navigation large | 48.674 µs | 11.759 µs | 98.503 µs |
 
 ### Standalone rope
 
@@ -296,21 +302,24 @@ matching the Texist edit API.
 
 | Workload | Rope BST | SumTree Rope | editor-core LineIndex | Ropey 1.6.1 |
 | --- | ---: | ---: | ---: | ---: |
-| Coding small — edit replay | 0.459 | 0.278 | 0.472 | 0.333 |
-| Coding small — row starts | 0.121 | 0.110 | 1.543 | 0.753 |
-| Coding small — range reads | 0.026 | 0.025 | 0.075 | 0.055 |
-| Coding medium — edit replay | 0.504 | 0.322 | 0.451 | 0.389 |
-| Structural medium — edit replay | 4.206 | 7.238 | 3.589 | 3.155 |
-| Structural medium — row starts | 0.110 | 0.136 | 1.832 | 0.695 |
-| Structural medium — range reads | 0.038 | 0.041 | 0.068 | 0.061 |
-| Navigation large — edit replay | 0.233 | 0.146 | 0.128 | 0.115 |
-| Navigation large — row starts | 0.124 | 0.120 | 1.402 | 0.718 |
-| Navigation large — range reads | 0.040 | 0.040 | 0.073 | 0.058 |
+| Coding small — edit replay | 0.349 | 0.157 | 0.301 | 0.215 |
+| Coding small — row starts | 0.061 | 0.083 | 1.163 | 0.398 |
+| Coding small — range reads | 0.020 | 0.016 | 0.043 | 0.048 |
+| Coding medium — edit replay | 0.334 | 0.224 | 0.365 | 0.232 |
+| Structural medium — edit replay | 3.432 | 1.906 | 4.207 | 2.224 |
+| Structural medium — row starts | 0.066 | 0.229 | 0.962 | 0.849 |
+| Structural medium — range reads | 0.019 | 0.023 | 0.050 | 0.061 |
+| Navigation large — edit replay | 0.196 | 0.111 | 0.106 | 0.109 |
+| Navigation large — row starts | 0.070 | 0.086 | 1.663 | 0.842 |
+| Navigation large — range reads | 0.027 | 0.036 | 0.054 | 0.036 |
 
-With removed-text collection included for every backend, Ropey had the lowest
-edit median in two cases, SumTree Rope in two. SumTree Rope had the lowest
-row-start and range-read medians in two of three fixtures; Rope BST led the
-other fixture in each group.
+With removed-text collection included for every backend, SumTree Rope had the
+lowest edit point estimate in three cases; editor-core LineIndex led the large
+document edit replay. SumTree Rope was lower than Ropey in nine of ten
+workloads. Rope BST led all three row-start workloads and two of three
+range-read workloads; SumTree Rope led the remaining range-read workload.
+The row-start comparison measures the benchmarked bulk APIs, not isolated
+row lookups.
 
 ### Heap memory
 
@@ -321,14 +330,14 @@ full new size on reallocations.
 
 | Workload | Backend | Setup live | Operation live | Operation peak | Operation allocations | Allocation calls |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Rope navigation, 100k anchors | Rope BST | 44.19 | 44.20 | 44.20 | 0.012 | 138 |
+| Rope navigation, 100k anchors | Rope BST | 44.21 | 44.22 | 44.22 | 0.012 | 138 |
 | Rope navigation, 100k anchors | SumTree Local APL | 11.27 | 11.58 | 11.58 | 0.532 | 478 |
 | Rope navigation, 100k anchors | editor-core | 5.08 | 5.11 | 5.11 | 0.034 | 37 |
 | Anchor navigation, 100k anchors | Anchor BST | 13.84 | 13.84 | 13.84 | <0.001 | 2 |
 | Anchor navigation, 100k anchors | Chunked APL | 7.24 | 7.24 | 7.24 | <0.001 | 2 |
 | Anchor navigation, 100k anchors | editor-core | 2.39 | 2.39 | 2.39 | <0.001 | 2 |
-| Standalone rope, navigation large | Rope BST | 2.91 | 3.42 | 3.42 | 0.639 | 380 |
-| Standalone rope, navigation large | SumTree Rope | 2.48 | 2.69 | 2.70 | 0.571 | 143 |
+| Standalone rope, navigation large | Rope BST | 2.90 | 3.42 | 3.42 | 0.639 | 380 |
+| Standalone rope, navigation large | SumTree Rope | 2.48 | 2.68 | 2.70 | 0.571 | 143 |
 | Standalone rope, navigation large | editor-core LineIndex | 2.69 | 2.73 | 2.73 | 0.034 | 35 |
 | Standalone rope, navigation large | Ropey | 2.69 | 2.73 | 2.73 | 0.034 | 35 |
 
@@ -345,20 +354,20 @@ misses across the listed workloads.
 
 | Operation group | Workloads | Fewest cache misses | Fewest branch misses |
 | --- | ---: | --- | --- |
-| Standalone local edits | 2 document sizes | SumTree Rope (1), Ropey (1) | SumTree Rope (1), Ropey (1) |
-| Standalone distributed edits | 2 document sizes | SumTree Rope (1), editor-core (1) | SumTree Rope (2) |
-| Standalone row starts | 2 document sizes | Rope BST (2) | Rope BST (2) |
-| Standalone range reads | 2 document sizes | SumTree Rope (1), Ropey (1) | SumTree Rope (1), Rope BST (1) |
-| Combined-session replay | 14 workloads | Rope BST (2), SumTree Local APL (6), editor-core (6) | Rope BST (5), SumTree Local APL (9) |
-| Combined-session setup | 3 document sizes | editor-core (3) | editor-core (3) |
-| Rope feature resolution | 5 fixtures | editor-core (5) | editor-core (5) |
-| Anchor-session replay | 14 workloads | editor-core (11), Chunked APL (2), Anchor BST (1) | Anchor BST (7), editor-core (6), Chunked APL (1) |
-| Anchor-session setup | 3 document sizes | editor-core (3) | editor-core (3) |
-| Anchor feature resolution | 5 fixtures | editor-core (5) | editor-core (5) |
+| Standalone edit replay | 4 | SumTree Rope (3), editor-core LineIndex (1) | SumTree Rope (4) |
+| Standalone row starts | 3 | Rope BST (1), SumTree Rope (2) | Rope BST (2), SumTree Rope (1) |
+| Standalone range reads | 3 | Rope BST (3) | Rope BST (3) |
+| Combined-session replay | 14 | Rope BST (2), SumTree Local APL (8), editor-core (4) | Rope BST (4), SumTree Local APL (10) |
+| Combined-session setup | 3 | editor-core (3) | editor-core (3) |
+| Rope feature resolution | 5 | editor-core (5) | editor-core (5) |
+| Anchor-session replay | 14 | Anchor BST (1), Chunked APL (6), editor-core (7) | Anchor BST (7), Chunked APL (2), editor-core (5) |
+| Anchor-session setup | 3 | editor-core (3) | editor-core (3) |
+| Anchor feature resolution | 5 | editor-core (5) | editor-core (5) |
 
-These are per-Criterion-iteration counts from the November 23 whole-process
-`perf stat` run. They include startup, warm-up, harness work, and setup; an
-iteration can also contain batches of edits or queries. Compare matching
+These are per-Criterion-iteration counts from the supplied whole-process
+`perf stat` report. Of its 368 reports, 172 match the current matrix above;
+legacy suite names and superseded standalone fixtures are excluded. Counts
+include startup, warm-up, harness work, and setup; an iteration can also contain batches of edits or queries. Compare matching
 workloads and interpret the counters with the timing measurements. See the
 [benchmark guide](BENCHMARKS.md) for commands and details.
 

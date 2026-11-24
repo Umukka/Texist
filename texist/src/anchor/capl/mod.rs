@@ -392,10 +392,46 @@ impl ChunkedApl {
                 .ok_or(EditError::SizeOverflow)?;
             right = start;
         }
+        if self.try_local_insert_batch(&edits, inserted.raw, size) {
+            return Ok(());
+        }
         for (start, end) in edits.into_iter().rev() {
             self.replace_valid(start, end, inserted.raw);
         }
         Ok(())
+    }
+
+    // Conservative fast path: all insertions lie strictly inside one chunk.
+    // No deletion or pair invalidation; chunk seams use the original path.
+    fn try_local_insert_batch(
+        &mut self,
+        edits: &[(u32, u32)],
+        inserted: u32,
+        final_size: u32,
+    ) -> bool {
+        if edits.len() < 2 || inserted == 0 || edits.iter().any(|(a, b)| a != b) {
+            return false;
+        }
+        let (chunk, base) = self.offsets.locate(edits[0].0, false);
+        let old_size = self.chunks[chunk - 1].size;
+        if edits[0].0 <= base || edits.last().unwrap().0 >= base + old_size {
+            return false;
+        }
+        let child = &mut self.chunks[chunk - 1];
+        child.anchors.relocate(
+            |local, affinity| {
+                let absolute = base + local;
+                let count = edits.partition_point(|&(at, _)| {
+                    at < absolute || (at == absolute && affinity == AnchorAffinity::After)
+                });
+                Some(local + inserted * count as u32)
+            },
+            |_| unreachable!("insertion cannot remove anchors"),
+        );
+        child.size = old_size + (final_size - self.size);
+        self.offsets.update(chunk, old_size, child.size);
+        self.size = final_size;
+        true
     }
 
     fn replace_batch_ordered_unchecked(

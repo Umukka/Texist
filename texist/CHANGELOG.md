@@ -2,6 +2,26 @@
 
 Version history for Texist.
 
+## 0.9.1
+
+- Optimized SumTree replacement to preserve topology when leaf counts match,
+  retain cached summaries during reconstruction, and prefer local subtree
+  compaction over rebuilding the entire tree.
+- Added adaptive cursor traversal to SumTree and BST, with tree-search
+  fallback for distant queries; the BST budget includes invisible storage cuts.
+- Reduced SumTree prefix and ancestor-refresh work, including early termination
+  when counts and summaries remain equivalent.
+- Added in-place paths for eligible SumTree rope batches, reusing resolved
+  ranges, text buffers, and inserted-text metadata where possible.
+- Added anchor-aware in-place batch editing to Leaf APL, sharing relocation
+  and summary updates within eligible leaves.
+- Grouped eligible CAPL insertion batches by chunk to share anchor relocation
+  and Fenwick updates; other edits retain the general path.
+- Optimized shared Unicode measurement and line-break lookup, and removed
+  redundant sorting from undo preparation.
+- Refreshed README timing, heap, and hardware-counter results for the 0.9.1
+  benchmark matrix. Comparisons use matching workloads within each report.
+
 ## 0.9.0
 
 - Removed the inverse structural-edit helpers from `TextEdit` and

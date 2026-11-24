@@ -14,7 +14,7 @@ use crate::{
         batch_edit_error, replace_error,
         sumtree_storage::{
             ChunkCounts, RopeChunk,
-            edit::{PreparedEdit, TextEdit as PreparedTextEdit},
+            edit::{PreparedEdit, TextEdit as PreparedTextEdit, replace_with_summary},
         },
         text::TextMetadata,
     },
@@ -61,16 +61,20 @@ impl LeafAplSumTreeRope {
             .prepare_batch(spans, text)
             .map_err(batch_edit_error)?;
         let inserted = text.len() as i64;
-        for plan in self
+        let inserted_summary = ChunkCounts::from_text(text);
+        // Groups are planned against the snapshot. Right-to-left commit keeps
+        // earlier leaf ranks and byte coordinates valid.
+        for group in self
             .tree
-            .plan_batch(&edits, text, MAX_LEAF_BYTES)
+            .batch_groups(&edits, text, MAX_LEAF_BYTES)
             .into_iter()
             .rev()
         {
             let mut shift = 0;
-            let positions: Vec<_> = plan
+            let positions: Vec<_> = group
                 .edits
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|span| {
                     shift += inserted - i64::from(span.end - span.start);
                     (span, shift)
@@ -78,6 +82,43 @@ impl LeafAplSumTreeRope {
                 .collect();
             let relocate = |byte, affinity| relocate_batch(&positions, byte, affinity);
             let mut removed = Vec::new();
+            if group.chunks.len() == 1 {
+                let index = self.tree.leaf_at(group.chunks.start);
+                let base = self.tree.prefix(index).1.size();
+                let old_size = self.tree.get(index).text.len();
+                let new_size = (old_size as i64 + shift) as usize;
+                if new_size <= MAX_LEAF_BYTES {
+                    self.tree.update_delta(index, |leaf| {
+                        self.slots[leaf.slot].relocate(
+                            &mut self.anchors,
+                            |position, affinity| {
+                                relocate(base + position, affinity).map(|byte| byte - base)
+                            },
+                            &mut removed,
+                        );
+                        let mut ranges = group.edits.iter().rev();
+                        let first = ranges.next().expect("nonempty batch group");
+                        let mut delta = replace_with_summary(
+                            &mut leaf.text,
+                            first.start - base..first.end - base,
+                            text,
+                            &inserted_summary,
+                        );
+                        for range in ranges {
+                            delta += replace_with_summary(
+                                &mut leaf.text,
+                                range.start - base..range.end - base,
+                                text,
+                                &inserted_summary,
+                            );
+                        }
+                        delta
+                    });
+                    self.release_removed(removed);
+                    continue;
+                }
+            }
+            let plan = self.tree.reconstruct_group(group, text, MAX_LEAF_BYTES);
             if plan.leaves.len() == 1 && plan.chunks.len() == 1 {
                 let index = self.tree.leaf_at(plan.leaves.start);
                 let base = self.tree.prefix(index).1.size();

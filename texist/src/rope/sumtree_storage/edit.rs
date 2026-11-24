@@ -8,7 +8,7 @@ use crate::{
         AbsolutePosition, BoundsSpan, TextSpanBatch,
         unit::{ByteUnit, TextUnit},
     },
-    sumtree::{LeafIndex, Segment, SumTree, Summary},
+    sumtree::{DeltaSummary, LeafIndex, Segment, SumTree, Summary},
 };
 use std::ops::Range;
 
@@ -60,6 +60,7 @@ impl SumTree<RopeChunk> {
     }
 
     /// Replace normalized bounds and maintain the chunk size thresholds.
+    #[cfg(test)]
     pub(in crate::rope) fn try_replace<U: TextUnit>(
         &mut self,
         span: BoundsSpan<AbsolutePosition<U>>,
@@ -74,23 +75,35 @@ impl SumTree<RopeChunk> {
         Ok(())
     }
 
-    /// Replace disjoint spans expressed in the original document coordinates.
-    ///
-    /// Spans may touch and may be supplied in any order. The replacement text is
-    /// inserted once at every span. Text chunks are updated from right to left so
-    /// earlier original coordinates remain valid during the operation.
-    pub(in crate::rope) fn try_batch_replace<U: TextUnit>(
+    /// Resolve once, extract removed text, and apply the prepared mutation.
+    pub(in crate::rope) fn replace_returning_removed<U: TextUnit>(
         &mut self,
-        spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
-        text: impl AsRef<str>,
-    ) -> Result<(), EditError>
+        span: BoundsSpan<AbsolutePosition<U>>,
+        text: &str,
+    ) -> Result<Box<str>, EditError>
     where
         TextMetadata: SizeIn<U>,
     {
-        let text = text.as_ref();
-        let ranges = self.prepare_batch(spans, text)?;
-        self.apply_batch(&ranges, text);
-        Ok(())
+        let span = span.normalized();
+        let (start, end) = (span.start.raw, span.end.raw);
+        if end > self.size_in::<U>() {
+            return Err(EditError::OutOfBounds);
+        }
+        let first = self.locate_split::<U>(start, true)?;
+        if start == end && text.is_empty() {
+            return Ok(Box::from(""));
+        }
+        let last = if start == end {
+            first.clone()
+        } else {
+            self.locate_end::<U>(&first, start, end)?
+        };
+        let prepared = self.prepare_located_edit(&first, &last, text, MAX_LEAF_WEIGHT)?;
+        let mut removed =
+            String::with_capacity((last.absolute_byte() - first.absolute_byte()) as usize);
+        self.read_locations_into(&first, &last, &mut removed);
+        self.apply_edit(prepared);
+        Ok(removed.into_boxed_str())
     }
 }
 
@@ -99,6 +112,18 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
         &self,
         spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
         text: &str,
+    ) -> Result<Vec<BatchEdit>, EditError>
+    where
+        TextMetadata: SizeIn<U>,
+    {
+        self.prepare_batch_with(spans, text, |_, _, _| {})
+    }
+
+    fn prepare_batch_with<U: TextUnit>(
+        &self,
+        spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
+        text: &str,
+        mut capture: impl FnMut(usize, &super::read::Location, &super::read::Location),
     ) -> Result<Vec<BatchEdit>, EditError>
     where
         TextMetadata: SizeIn<U>,
@@ -112,7 +137,7 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
             let last = if start == end {
                 first.clone()
             } else {
-                self.locate_split::<U>(end, true)?
+                self.locate_end::<U>(&first, start, end)?
             };
             let bytes = first.absolute_byte()..last.absolute_byte();
             let end_rank = if bytes.is_empty() {
@@ -122,6 +147,7 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
             } else {
                 last.rank + 1
             };
+            capture(index as usize, &first, &last);
             ranges.push(BatchEdit {
                 bytes,
                 chunks: first.rank..end_rank,
@@ -146,24 +172,75 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
 }
 
 impl SumTree<RopeChunk> {
-    pub(in crate::rope) fn apply_batch(&mut self, edits: &[BatchEdit], text: &str) {
-        for plan in self
-            .plan_batch(edits, text, MAX_LEAF_WEIGHT)
-            .into_iter()
-            .rev()
-        {
+    pub(in crate::rope) fn batch_returning_removed<U: TextUnit>(
+        &mut self,
+        spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
+        text: &str,
+    ) -> Result<Vec<Box<str>>, EditError>
+    where
+        TextMetadata: SizeIn<U>,
+    {
+        let mut removed = Vec::with_capacity(spans.len() as usize);
+        let ranges = self.prepare_batch_with(spans, text, |_, first, last| {
+            let mut value =
+                String::with_capacity((last.absolute_byte() - first.absolute_byte()) as usize);
+            self.read_locations_into(first, last, &mut value);
+            removed.push(value.into_boxed_str());
+        })?;
+        self.apply_batch(&ranges, text);
+        Ok(removed)
+    }
+
+    fn apply_batch(&mut self, edits: &[BatchEdit], text: &str) {
+        // Group and expand against the original snapshot. Resolve leaf ranks
+        // afresh when committing: a structural edit may relocate heap slots.
+        let groups = self.batch_groups(edits, text, MAX_LEAF_WEIGHT);
+        let inserted_summary = ChunkCounts::from_text(text);
+        for group in groups.into_iter().rev() {
+            if group.chunks.len() == 1 {
+                let leaf = self.leaf_at(group.chunks.start);
+                let base = self.prefix(leaf).1.size();
+                let old_size = self.get(leaf).as_ref().len();
+                let removed: usize = group.edits.iter().map(Range::len).sum();
+                let new_size = old_size - removed + text.len() * group.edits.len();
+                if new_size <= MAX_LEAF_WEIGHT
+                    && (new_size >= MAX_LEAF_WEIGHT / 4 || self.chunk_count() == 1)
+                {
+                    self.update_delta(leaf, |chunk| {
+                        let mut edits = group.edits.iter().rev();
+                        let first = edits.next().expect("nonempty batch group");
+                        let mut delta = replace_with_summary(
+                            &mut chunk.text,
+                            first.start - base..first.end - base,
+                            text,
+                            &inserted_summary,
+                        );
+                        for edit in edits {
+                            delta += replace_with_summary(
+                                &mut chunk.text,
+                                edit.start - base..edit.end - base,
+                                text,
+                                &inserted_summary,
+                            );
+                        }
+                        delta
+                    });
+                    continue;
+                }
+            }
+            let plan = self.reconstruct_group(group, text, MAX_LEAF_WEIGHT);
             self.replace(plan.leaves, plan.chunks);
         }
     }
 }
 
 impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
-    pub(in crate::rope) fn plan_batch(
+    pub(in crate::rope) fn batch_groups(
         &self,
         edits: &[BatchEdit],
         text: &str,
         max_leaf_bytes: usize,
-    ) -> Vec<BatchReplacement> {
+    ) -> Vec<BatchGroup> {
         let mut groups: Vec<BatchGroup> = Vec::new();
         for edit in edits {
             if edit.bytes.is_empty() && text.is_empty() {
@@ -233,41 +310,44 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
             groups = merged;
         }
 
-        let mut replacements = Vec::with_capacity(groups.len());
-        for group in groups {
-            let bytes = self.group_bytes(&group.chunks);
-            let mut replacement = String::with_capacity(
-                bytes.len() - group.edits.iter().map(Range::len).sum::<usize>()
-                    + text.len() * group.edits.len(),
-            );
-            let mut edits = group.edits.iter().peekable();
-            let mut base = bytes.start;
-            let mut cursor = base;
-            self.visit(group.chunks.clone(), |_, chunk| {
-                let original = chunk.as_ref();
-                let end = base + original.len() as u32;
-                while edits.peek().is_some_and(|edit| edit.start <= end) {
-                    let edit = edits.next().unwrap();
-                    replacement.push_str(
-                        &original[(cursor - base) as usize..(edit.start - base) as usize],
-                    );
-                    replacement.push_str(text);
-                    cursor = edit.end;
-                }
-                if cursor < end {
-                    replacement.push_str(&original[(cursor - base) as usize..]);
-                    cursor = end;
-                }
-                base = end;
-            });
-            debug_assert!(edits.next().is_none());
-            replacements.push(BatchReplacement {
-                leaves: group.chunks,
-                chunks: split_text(replacement, max_leaf_bytes),
-                edits: group.edits,
-            });
+        groups
+    }
+
+    pub(in crate::rope) fn reconstruct_group(
+        &self,
+        group: BatchGroup,
+        text: &str,
+        max_leaf_bytes: usize,
+    ) -> BatchReplacement {
+        let bytes = self.group_bytes(&group.chunks);
+        let mut replacement = String::with_capacity(
+            bytes.len() - group.edits.iter().map(Range::len).sum::<usize>()
+                + text.len() * group.edits.len(),
+        );
+        let mut edits = group.edits.iter().peekable();
+        let mut base = bytes.start;
+        let mut cursor = base;
+        self.visit(group.chunks.clone(), |_, chunk| {
+            let original = chunk.as_ref();
+            let end = base + original.len() as u32;
+            while edits.peek().is_some_and(|edit| edit.start <= end) {
+                let edit = edits.next().unwrap();
+                replacement
+                    .push_str(&original[(cursor - base) as usize..(edit.start - base) as usize]);
+                replacement.push_str(text);
+                cursor = edit.end;
+            }
+            if cursor < end {
+                replacement.push_str(&original[(cursor - base) as usize..]);
+                cursor = end;
+            }
+            base = end;
+        });
+        debug_assert!(edits.next().is_none());
+        BatchReplacement {
+            leaves: group.chunks,
+            chunks: split_text(replacement, max_leaf_bytes),
         }
-        replacements
     }
 
     fn group_bytes(&self, chunks: &Range<usize>) -> Range<u32> {
@@ -282,6 +362,7 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
 }
 
 impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
+    #[cfg(test)]
     pub(in crate::rope) fn prepare_edit<'a, U: TextUnit>(
         &self,
         span: BoundsSpan<AbsolutePosition<U>>,
@@ -314,6 +395,17 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
             self.locate_end::<U>(&first, start, end)?
         };
 
+        self.prepare_located_edit(&first, &last, text, max_leaf_bytes)
+            .map(Some)
+    }
+
+    fn prepare_located_edit<'a>(
+        &self,
+        first: &super::read::Location,
+        last: &super::read::Location,
+        text: &'a str,
+        max_leaf_bytes: usize,
+    ) -> Result<PreparedEdit<'a>, EditError> {
         let low = first.rank;
         let high = last.rank;
         let byte_start = first.absolute_byte();
@@ -329,11 +421,11 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
             if new_size <= max_leaf_bytes
                 && (new_size >= max_leaf_bytes / 4 || self.chunk_count() == 1)
             {
-                return Ok(Some(PreparedEdit {
+                return Ok(PreparedEdit {
                     bytes: byte_start..byte_end,
                     inserted,
                     action: TextEdit::InPlace(first.chunk, first.byte..last.byte, text),
-                }));
+                });
             }
         }
 
@@ -341,11 +433,11 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
         let suffix = &self.get(last.chunk).as_ref()[last.byte as usize..];
         let (range, chunks) =
             self.prepare_chunks(low..high + 1, prefix, text, suffix, max_leaf_bytes);
-        Ok(Some(PreparedEdit {
+        Ok(PreparedEdit {
             bytes: byte_start..byte_end,
             inserted,
             action: TextEdit::ReplaceChunks(range, chunks),
-        }))
+        })
     }
 }
 
@@ -412,12 +504,11 @@ pub(in crate::rope) struct BatchEdit {
 pub(in crate::rope) struct BatchReplacement {
     pub(in crate::rope) leaves: Range<usize>,
     pub(in crate::rope) chunks: Vec<RopeChunk>,
-    pub(in crate::rope) edits: Vec<Range<u32>>,
 }
 
-struct BatchGroup {
-    chunks: Range<usize>,
-    edits: Vec<Range<u32>>,
+pub(in crate::rope) struct BatchGroup {
+    pub(in crate::rope) chunks: Range<usize>,
+    pub(in crate::rope) edits: Vec<Range<u32>>,
 }
 
 pub(in crate::rope) enum TextEdit<'a> {
@@ -443,4 +534,78 @@ impl SumTree<RopeChunk> {
             ChunkCounts::replace_text(&mut chunk.text, range, text)
         });
     }
+}
+
+#[cfg(test)]
+mod optimized_edit_tests {
+    use super::*;
+    use crate::model::{ReadTextSpan, SpanSliceBatch};
+
+    fn span(start: u32, end: u32) -> BoundsSpan<AbsolutePosition<ByteUnit>> {
+        BoundsSpan::new(AbsolutePosition::new(start), AbsolutePosition::new(end))
+    }
+
+    #[test]
+    fn batch_preserves_input_order_and_snapshot_coordinates() {
+        let source = "aé🙂\n".repeat(600);
+        let mut tree = SumTree::<RopeChunk>::from_text(source.clone());
+        let ranges = [span(8, 11), span(1, 3), span(0, 0), span(0, 0)];
+        let removed = tree
+            .batch_returning_removed(&SpanSliceBatch::new(&ranges), "Z")
+            .unwrap();
+        assert_eq!(
+            removed.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
+            ["aé", "é", "", ""]
+        );
+        let mut expected = source;
+        for (a, b) in [(8, 11), (1, 3), (0, 0), (0, 0)] {
+            expected.replace_range(a..b, "Z");
+        }
+        assert_eq!(tree.read_span(span(0, expected.len() as u32)), expected);
+        assert_eq!(*tree.summary(), ChunkCounts::from_text(&expected));
+    }
+
+    #[test]
+    fn cross_leaf_and_local_groups_match_flat_string() {
+        let source = "abc\n".repeat(3000);
+        let mut tree = SumTree::<RopeChunk>::from_text(source.clone());
+        let ranges = [span(9000, 9004), span(100, 104), span(1800, 6500)];
+        let removed = tree
+            .batch_returning_removed(&SpanSliceBatch::new(&ranges), "🙂\n")
+            .unwrap();
+        assert_eq!(&*removed[0], &source[9000..9004]);
+        assert_eq!(&*removed[1], &source[100..104]);
+        assert_eq!(&*removed[2], &source[1800..6500]);
+        let mut expected = source;
+        for (a, b) in [(9000, 9004), (1800, 6500), (100, 104)] {
+            expected.replace_range(a..b, "🙂\n");
+        }
+        assert_eq!(tree.read_span(span(0, expected.len() as u32)), expected);
+        assert_eq!(*tree.summary(), ChunkCounts::from_text(&expected));
+    }
+
+    #[test]
+    fn overlapping_batch_leaves_document_unchanged() {
+        let mut tree = SumTree::<RopeChunk>::from_text("abcdef");
+        let ranges = [span(1, 4), span(3, 5)];
+        assert!(
+            tree.batch_returning_removed(&SpanSliceBatch::new(&ranges), "x")
+                .is_err()
+        );
+        assert_eq!(tree.read_span(span(0, 6)), "abcdef");
+    }
+}
+
+/// Reuse immutable insertion counts across a batch.
+pub(in crate::rope) fn replace_with_summary(
+    buffer: &mut String,
+    range: Range<u32>,
+    text: &str,
+    inserted: &ChunkCounts,
+) -> super::ChunkDelta {
+    let range = range.start as usize..range.end as usize;
+    let old = ChunkCounts::from_text(&buffer[range.clone()]);
+    let delta = inserted.delta(&old);
+    buffer.replace_range(range, text);
+    delta
 }

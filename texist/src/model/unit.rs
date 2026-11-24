@@ -178,8 +178,9 @@ impl TextUnit for Utf16Unit {
     }
 
     fn try_measure_str(s: &str) -> Option<u32> {
-        s.chars()
-            .try_fold(0u32, |size, ch| size.checked_add(ch.len_utf16() as u32))
+        let scalars = str_indices::chars::count(s);
+        let astral = str_indices::utf16::count_surrogates(s);
+        u32::try_from(scalars.checked_add(astral)?).ok()
     }
 }
 
@@ -227,6 +228,6 @@ impl TextUnit for CharUnit {
     }
 
     fn try_measure_str(s: &str) -> Option<u32> {
-        u32::try_from(s.chars().count()).ok()
+        u32::try_from(str_indices::chars::count(s)).ok()
     }
 }

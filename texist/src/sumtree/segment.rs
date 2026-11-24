@@ -44,6 +44,7 @@ pub trait Segment {
 
 /// Plan ordered cuts before moving or splitting any leaf contents.
 pub(crate) fn split_offsets(weight: u32, max_weight: u32, floor: impl Fn(u32) -> u32) -> Vec<u32> {
+    assert!(max_weight != 0, "maximum weight must be positive");
     if weight <= max_weight {
         return Vec::new();
     }
@@ -56,7 +57,7 @@ pub(crate) fn split_offsets(weight: u32, max_weight: u32, floor: impl Fn(u32) ->
         if cut <= start {
             cut = floor(start + max_weight);
         }
-        debug_assert!(
+        assert!(
             (start + 1..=start + max_weight).contains(&cut),
             "no legal storage split"
         );

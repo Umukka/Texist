@@ -104,31 +104,56 @@ impl<S: TextSegment, U: TextUnit, const MAX_WEIGHT: u32> BstBoundaryCursor<'_, S
 where
     S::Summary: SizeIn<U>,
 {
-    /// Return the nearest cut or document edge, preferring the lower position on ties.
-    /// The displacement is measured from the original focus. Nearby queries reuse
-    /// the current bracket, and longer moves walk the intervening cuts.
+    /// Return the nearest cut or document edge, preferring
+    /// the lower position on ties.
+    ///
+    /// The displacement is measured from the original focus.
+    /// Nearby queries reuse the current bracket; distant
+    /// queries fall back to a tree search.
     pub fn nearest_at_offset(&mut self, offset: i32) -> u32 {
+        const MAX_CURSOR_STEPS: usize = 8;
+
         let position = self
             .origin
             .checked_add_signed(offset)
             .expect("position is out of bounds");
+
         assert!(position <= self.size, "position is out of bounds");
+
+        // Count all traversed cuts, including invisible
+        // storage cuts.
+        let mut budget = MAX_CURSOR_STEPS;
+
         while let Some((node, at)) = self.left {
             if at <= position {
                 break;
             }
+
+            let Ok(next) = self.adjacent_bounded::<Left>(node, at, &mut budget) else {
+                return self.reseek(position);
+            };
+
             self.right = self.left;
-            self.left = self.adjacent::<Left>(node, at);
+            self.left = next;
         }
+
         while let Some((node, at)) = self.right {
             if at >= position {
                 break;
             }
+
+            let Ok(next) = self.adjacent_bounded::<Right>(node, at, &mut budget) else {
+                return self.reseek(position);
+            };
+
             self.left = self.right;
-            self.right = self.adjacent::<Right>(node, at);
+            self.right = next;
         }
+
         let left = self.left.map_or(0, |(_, at)| at);
+
         let right = self.right.map_or(self.size, |(_, at)| at);
+
         if position - left <= right - position {
             left
         } else {
@@ -136,22 +161,87 @@ where
         }
     }
 
-    fn adjacent<B: Branch>(&self, mut node: NodeIndex, mut at: u32) -> Option<(NodeIndex, u32)> {
+    /// Reconstruct the cursor bracket using an absolute
+    /// tree query rather than walking intervening cuts.
+    fn reseek(&mut self, position: u32) -> u32 {
+        let query = self.bst.query_position::<U>(position);
+
+        let left = position - query.left.distance;
+        let right = position + query.right.distance;
+
+        self.left = query
+            .left
+            .boundary
+            .map(|handle| (self.bst.boundary_node(handle), left));
+
+        self.right = query
+            .right
+            .boundary
+            .map(|handle| (self.bst.boundary_node(handle), right));
+
+        if let Some(exact) = query.at {
+            self.left = Some((self.bst.boundary_node(exact), position));
+
+            return position;
+        }
+
+        if query.left.distance <= query.right.distance {
+            left
+        } else {
+            right
+        }
+    }
+
+    /// Find the adjacent visible boundary without a
+    /// practical traversal limit.
+    fn adjacent<B: Branch>(&self, node: NodeIndex, at: u32) -> Option<(NodeIndex, u32)> {
+        let mut budget = usize::MAX;
+
+        self.adjacent_bounded::<B>(node, at, &mut budget)
+            .expect("unbounded traversal")
+    }
+
+    /// Find the adjacent visible boundary while counting
+    /// all traversed cuts against a shared budget.
+    ///
+    /// Ok(Some(...)): a visible boundary was found.
+    /// Ok(None): the document edge was reached.
+    /// Err(()): the traversal budget was exhausted.
+    fn adjacent_bounded<B: Branch>(
+        &self,
+        mut node: NodeIndex,
+        mut at: u32,
+        budget: &mut usize,
+    ) -> Result<Option<(NodeIndex, u32)>, ()> {
         loop {
+            if *budget == 0 {
+                return Err(());
+            }
+
+            *budget -= 1;
+
             let (leaf, entry) = self.bst.fringe_leaf::<B>(node);
-            node = Bst::<S, MAX_WEIGHT>::adjacent_ancestor::<B>(leaf)?;
+
+            let Some(next) = Bst::<S, MAX_WEIGHT>::adjacent_ancestor::<B>(leaf) else {
+                return Ok(None);
+            };
+
+            node = next;
+
             let distance = entry.local_summary.size_in();
+
             if B::SIBLING_OFFSET == Left::SIBLING_OFFSET {
                 at -= distance;
             } else {
                 at += distance;
             }
+
             if self
                 .bst
                 .visible_boundary(unsafe { self.bst.get_node_unchecked(node) })
                 .is_some()
             {
-                return Some((node, at));
+                return Ok(Some((node, at)));
             }
         }
     }

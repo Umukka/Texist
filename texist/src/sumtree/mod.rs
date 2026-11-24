@@ -10,6 +10,7 @@ use std::{mem::MaybeUninit, ops::Range};
 use unyk::{collections::SlabArray, num::AdditiveIdentity};
 
 /// A leaf slot in the current tree topology. Structural edits can move leaves.
+/// Reacquire indices after replacement unless their placement is tracked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LeafIndex(NodeIndex);
 
@@ -51,8 +52,21 @@ impl<T: Segment, M: Fn(&T::Summary) -> u32> SumTreeCursor<'_, T, M> {
         if position > (self.measure)(self.tree.summary()) {
             return None;
         }
+        const MAX_STEPS: usize = 8;
+        let mut steps = 0;
         let mut prefix_dirty = false;
         loop {
+            if steps == MAX_STEPS {
+                let (leaf, base, rank, prefix) =
+                    self.tree
+                        .locate_with_prefix(position, prefer_right, &self.measure)?;
+                self.leaf = leaf;
+                self.base = base;
+                self.rank = rank;
+                self.prefix = prefix;
+                return Some((leaf, position - base, rank));
+            }
+            steps += 1;
             let weight = (self.measure)(self.tree.leaf_summary(self.leaf));
             if position < self.base || (position == self.base && !prefer_right) {
                 let Some(previous) = self.previous_leaf() else {
@@ -141,12 +155,13 @@ impl<T: Segment> Node<T> {
         (self.count == 1).then(|| unsafe { self.data.assume_init_ref() })
     }
 
-    fn into_leaf(mut self) -> T {
-        assert_eq!(self.count, 1, "expected a leaf");
-        self.count = 0;
-        // The old tag established that the arm was initialized; clearing it
-        // transfers ownership without dropping the payload twice.
-        unsafe { self.data.assume_init_read() }
+    fn new_leaf(value: T) -> Self {
+        let summary = value.summary();
+        Self {
+            count: 1,
+            summary,
+            data: MaybeUninit::new(value),
+        }
     }
 }
 
@@ -231,6 +246,7 @@ impl<T: Segment> SumTree<T> {
     }
 
     /// Locate a coordinate using an additive measure of the summary.
+    /// The measure must be additive, nonnegative, and fit in u32.
     /// At a seam, prefer the right leaf when requested. Also return the measured
     /// prefix before the leaf.
     pub fn locate(
@@ -333,8 +349,9 @@ impl<T: Segment> SumTree<T> {
         let mut measured = 0;
         let mut rank = 0;
         let mut prefix = T::Summary::ZERO;
+        let mut current = self.node(index);
         loop {
-            if self.node(index).count == 1 {
+            if current.count == 1 {
                 return (LeafIndex(index), measured, rank, prefix);
             }
             let left = index.left();
@@ -342,6 +359,7 @@ impl<T: Segment> SumTree<T> {
             let seam = measured + measure(&left_node.summary);
             if position < seam || (position == seam && !prefer_right) {
                 index = left;
+                current = left_node;
             } else {
                 measured = seam;
                 if WITH_PREFIX {
@@ -349,41 +367,44 @@ impl<T: Segment> SumTree<T> {
                     prefix = prefix.combine(&left_node.summary);
                 }
                 index = index.right();
+                current = self.node(index);
             }
         }
     }
 
     /// Get a leaf by its ordinal in sequence order.
     pub fn leaf_at(&self, mut ordinal: usize) -> LeafIndex {
-        assert!(ordinal < self.leaf_count(), "leaf ordinal out of bounds");
         let mut index = NodeIndex::ROOT;
-        loop {
-            if self.node(index).count == 1 {
-                return LeafIndex(index);
-            }
+        let mut current = self.node(index);
+        assert!(ordinal < current.count, "leaf ordinal out of bounds");
+        while current.count != 1 {
             let left = index.left();
-            let count = self.node(left).count;
-            if ordinal < count {
+            let left_node = self.node(left);
+            if ordinal < left_node.count {
                 index = left;
+                current = left_node;
             } else {
+                ordinal -= left_node.count;
                 index = index.right();
-                ordinal -= count;
+                current = self.node(index);
             }
         }
+        LeafIndex(index)
     }
 
     /// Return a leaf's ordinal and the ordered summary of preceding leaves.
     pub fn prefix(&self, id: LeafIndex) -> (usize, T::Summary) {
-        let mut index = id.0;
+        let mut i = id.0.as_usize();
         let mut ordinal = 0;
         let mut summary = T::Summary::ZERO;
-        while let Some(parent) = index.parent() {
-            if !index.is_left() {
-                let preceding = self.node(parent.left());
-                ordinal += preceding.count;
-                summary = preceding.summary.combine(&summary);
+        loop {
+            i = (i >> i.trailing_zeros()) - 1;
+            if i == 0 {
+                break;
             }
-            index = parent;
+            let preceding = self.nodes[i].as_ref().expect("occupied prefix contributor");
+            ordinal += preceding.count;
+            summary = preceding.summary.combine(&summary);
         }
         (ordinal, summary)
     }
@@ -445,7 +466,13 @@ impl<T: Segment> SumTree<T> {
     ) {
         assert!(range.start < range.end && range.end <= self.leaf_count());
         assert!(!values.is_empty());
-        let final_count = self.leaf_count() - range.len() + values.len();
+        if range.len() == values.len() {
+            self.replace_equal_under(NodeIndex::ROOT, range, &mut values.into_iter(), &mut placed);
+            return;
+        }
+        let final_count = (self.leaf_count() - range.len())
+            .checked_add(values.len())
+            .expect("leaf count overflow");
         let compact = NodeIndex::ROOT
             .complete_highest_slot(final_count - 1)
             .expect("node index overflow");
@@ -463,18 +490,76 @@ impl<T: Segment> SumTree<T> {
             return;
         }
 
-        // Rebuild directly into the compact shape when a local split would
-        // address disproportionately many empty heap slots.
-        let mut old = Vec::with_capacity(self.leaf_count());
-        self.take_leaves(NodeIndex::ROOT, &mut old);
-        old.splice(range.start..range.start + 1, values);
-        self.reserve(compact);
-        self.build(
-            NodeIndex::ROOT,
-            final_count,
-            &mut old.into_iter(),
-            &mut placed,
+        // Find the smallest ancestor whose compact replacement fits the budget.
+        // Track the original leaf's ordinal within that ancestor as we ascend.
+        let mut ancestor = index;
+        let mut local_rank = 0;
+        let added = values.len() - 1;
+        let (count, highest) = loop {
+            let count = self
+                .node(ancestor)
+                .count
+                .checked_add(added)
+                .expect("leaf count overflow");
+            if let Ok(highest) = ancestor.complete_highest_slot(count - 1) {
+                if highest <= budget {
+                    break (count, highest);
+                }
+            }
+            let parent = ancestor.parent().expect("compact root fits budget");
+            if !ancestor.is_left() {
+                local_rank += self.node(parent.left()).count;
+            }
+            ancestor = parent;
+        };
+        let mut old = Vec::with_capacity(count);
+        self.take_leaf_nodes(ancestor, &mut old);
+        drop(old.splice(
+            local_rank..local_rank + 1,
+            values.into_iter().map(Node::new_leaf),
+        ));
+        self.reserve(highest);
+        self.build_nodes(ancestor, count, &mut old.into_iter(), &mut placed);
+        self.refresh_ancestors(ancestor);
+    }
+
+    // Visit the affected range once; keep every existing leaf slot unchanged.
+    fn replace_equal_under(
+        &mut self,
+        index: NodeIndex,
+        range: Range<usize>,
+        values: &mut impl Iterator<Item = T>,
+        placed: &mut impl FnMut(LeafIndex, &T),
+    ) -> bool {
+        if range.is_empty() {
+            return false;
+        }
+        if self.node(index).count == 1 {
+            let value = values.next().expect("replacement leaf");
+            placed(LeafIndex(index), &value);
+            let replacement = Node::new_leaf(value);
+            let changed = !self.node(index).summary.same_summary(&replacement.summary);
+            self.nodes[index.as_usize()] = Some(replacement);
+            return changed;
+        }
+        let middle = self.node(index.left()).count;
+        let left = self.replace_equal_under(
+            index.left(),
+            range.start.min(middle)..range.end.min(middle),
+            values,
+            placed,
         );
+        let right = self.replace_equal_under(
+            index.right(),
+            range.start.saturating_sub(middle)..range.end.saturating_sub(middle),
+            values,
+            placed,
+        );
+        if left || right {
+            self.refresh(index)
+        } else {
+            false
+        }
     }
 
     fn node(&self, index: NodeIndex) -> &Node<T> {
@@ -507,56 +592,74 @@ impl<T: Segment> SumTree<T> {
                 .complete_highest_slot(count - 1)
                 .expect("node index overflow"),
         );
-        self.build(index, count, &mut values.into_iter(), placed);
+        self.build_nodes(
+            index,
+            count,
+            &mut values.into_iter().map(Node::new_leaf),
+            placed,
+        );
     }
 
-    fn build(
+    fn build_nodes(
         &mut self,
         index: NodeIndex,
         count: usize,
-        entries: &mut impl Iterator<Item = T>,
+        entries: &mut impl Iterator<Item = Node<T>>,
         placed: &mut impl FnMut(LeafIndex, &T),
     ) {
         if count == 1 {
-            let value = entries.next().expect("leaf");
-            placed(LeafIndex(index), &value);
-            self.nodes[index.as_usize()] = Some(Node {
-                count,
-                summary: value.summary(),
-                data: MaybeUninit::new(value),
-            });
+            let node = entries.next().expect("leaf");
+            placed(LeafIndex(index), node.leaf().expect("leaf"));
+            self.nodes[index.as_usize()] = Some(node);
         } else {
             let left = complete_left_len(2 * count - 1).div_ceil(2);
-            self.build(index.left(), left, entries, placed);
-            self.build(index.right(), count - left, entries, placed);
+            self.build_nodes(index.left(), left, entries, placed);
+            self.build_nodes(index.right(), count - left, entries, placed);
             self.refresh(index);
         }
     }
 
-    fn refresh(&mut self, index: NodeIndex) {
+    // Returns whether the aggregate visible to the parent changed.
+    fn refresh(&mut self, index: NodeIndex) -> bool {
         let a = self.node(index.left());
         let b = self.node(index.right());
-        self.nodes[index.as_usize()] = Some(Node {
-            count: a.count + b.count,
-            summary: a.summary.combine(&b.summary),
+        let count = a.count + b.count;
+        let summary = a.summary.combine(&b.summary);
+        let slot = &mut self.nodes[index.as_usize()];
+        if let Some(node) = slot.as_mut() {
+            if node.count > 1 {
+                if node.count == count && node.summary.same_summary(&summary) {
+                    return false;
+                }
+                node.count = count;
+                node.summary = summary;
+                return true;
+            }
+        }
+        *slot = Some(Node {
+            count,
+            summary,
             data: MaybeUninit::uninit(),
         });
+        true
     }
 
     fn refresh_ancestors(&mut self, mut index: NodeIndex) {
         while let Some(parent) = index.parent() {
-            self.refresh(parent);
+            if !self.refresh(parent) {
+                break;
+            }
             index = parent;
         }
     }
 
-    fn take_leaves(&mut self, index: NodeIndex, values: &mut Vec<T>) {
+    fn take_leaf_nodes(&mut self, index: NodeIndex, values: &mut Vec<Node<T>>) {
         let node = self.take(index);
         if node.count == 1 {
-            values.push(node.into_leaf());
+            values.push(node);
         } else {
-            self.take_leaves(index.left(), values);
-            self.take_leaves(index.right(), values);
+            self.take_leaf_nodes(index.left(), values);
+            self.take_leaf_nodes(index.right(), values);
         }
     }
 
@@ -585,7 +688,9 @@ impl<T: Segment> SumTree<T> {
             placed,
         );
         match (left, right) {
-            (true, true) => self.refresh(index),
+            (true, true) => {
+                self.refresh(index);
+            }
             (true, false) => self.promote::<Left>(index.left(), index, placed),
             (false, true) => self.promote::<Right>(index.right(), index, placed),
             (false, false) => unreachable!("an uncovered leaf must survive"),
@@ -694,5 +799,89 @@ mod tests {
 
         drop(tree);
         assert!(drops.borrow().iter().all(|&drops| drops == 1));
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Ordered([u32; 2]);
+
+    // Polynomial rolling summary: concatenation is associative but not commutative.
+    impl AdditiveIdentity for Ordered {
+        const ZERO: Self = Self([0, 0]);
+        fn is_zero(&self) -> bool {
+            *self == Self::ZERO
+        }
+    }
+    impl Summary for Ordered {
+        fn size(&self) -> u32 {
+            self.0[1]
+        }
+        fn combine(&self, other: &Self) -> Self {
+            Self([
+                self.0[0]
+                    .wrapping_mul(31u32.wrapping_pow(other.0[1]))
+                    .wrapping_add(other.0[0]),
+                self.0[1] + other.0[1],
+            ])
+        }
+        fn same_summary(&self, _other: &Self) -> bool {
+            // The hash can collide; do not use it to claim semantic equivalence.
+            false
+        }
+    }
+    struct Item(u32, Rc<std::cell::Cell<usize>>);
+    impl Segment for Item {
+        type Summary = Ordered;
+        fn summary(&self) -> Ordered {
+            self.1.set(self.1.get() + 1);
+            Ordered([self.0, 1])
+        }
+    }
+
+    #[test]
+    fn cached_summaries_and_order_survive_replacement() {
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let mut expected: Vec<u32> = (1..65).collect();
+        let mut tree = SumTree::new(expected.iter().map(|&n| Item(n, calls.clone())).collect());
+        for step in 0..160 {
+            let start = if step < 80 {
+                expected.len() - 1
+            } else {
+                step * 17 % expected.len()
+            };
+            let removed = if step < 80 {
+                1
+            } else {
+                (expected.len() - start).min(3)
+            };
+            let added = if step % 3 == 0 { removed } else { 4 };
+            let new: Vec<u32> = (0..added).map(|n| (1000 + step * 10 + n) as u32).collect();
+            let before = calls.get();
+            tree.replace(
+                start..start + removed,
+                new.iter().map(|&n| Item(n, calls.clone())).collect(),
+            );
+            assert_eq!(calls.get() - before, added);
+            expected.splice(start..start + removed, new);
+            let mut prefix = Ordered::ZERO;
+            for (rank, &n) in expected.iter().enumerate() {
+                let id = tree.leaf_at(rank);
+                assert_eq!(tree.get(id).0, n);
+                assert_eq!(tree.prefix(id), (rank, prefix.clone()));
+                prefix = prefix.combine(&Ordered([n, 1]));
+            }
+            assert_eq!(tree.summary(), &prefix);
+            let mut cursor = tree.cursor_at(0, true, Summary::size).unwrap();
+            for at in [expected.len() as u32, 0, (expected.len() / 2) as u32, 1] {
+                for right in [false, true] {
+                    let (id, base, rank, summary) =
+                        tree.locate_with_prefix(at, right, Summary::size).unwrap();
+                    assert_eq!(
+                        cursor.seek_with_rank(at, right),
+                        Some((id, at - base, rank))
+                    );
+                    assert_eq!(cursor.prefix_summary(), &summary);
+                }
+            }
+        }
     }
 }

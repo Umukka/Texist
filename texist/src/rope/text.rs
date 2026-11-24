@@ -12,6 +12,11 @@ use crate::{
 /// multi-unit scalar is treated as preceding that scalar; this cannot change
 /// the count because LF is a one-byte ASCII scalar.
 pub(crate) fn line_breaks_before<U: TextUnit>(text: &str, position: u32) -> u32 {
+    // Fast path for valid split positions. Keep the original fallback for
+    // native coordinates inside a scalar and for custom TextUnit semantics.
+    if let Some(byte) = U::try_byte_position_in(text, position) {
+        return memchr::memchr_iter(b'\n', &text.as_bytes()[..byte as usize]).count() as u32;
+    }
     let mut units = 0_u32;
     let mut line_breaks = 0_u32;
     for ch in text.chars() {
