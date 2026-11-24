@@ -3,19 +3,19 @@ use std::ops::Range;
 use editor_core::{AnchorBias, LineIndex, TextAnchor};
 use texist::{
     anchor::{
-        bst::{structural::StructuralAnchorBst1D, Anchor, AnchorBst},
+        bst::{Anchor, AnchorBst, structural::StructuralAnchorBst1D},
         capl::{Anchor as ChunkedAplAnchor, ChunkedApl as Capl},
     },
     bst::{BytePosition, SizeIn},
     model::{
+        AbsolutePosition, BoundsSpan, EditText, Point, PositionSliceBatch, ReadTextSpan, Row,
+        SortedAbsolutePositionBatch, StructuralEdit, StructuralEditBatch, TextEdit, TextEditBatch,
+        TextOffset, TextSize,
         anchor::{
             AnchorAffinity, AnchorHandle, BatchCreateAnchors, PositionResolution,
             StructuralEditModel,
         },
         unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
-        AbsolutePosition, BoundsSpan, EditText, Point, PositionSliceBatch, ReadTextSpan, Row,
-        SortedAbsolutePositionBatch, StructuralEdit, StructuralEditBatch, TextEdit, TextEditBatch,
-        TextOffset, TextSize,
     },
     rope::{
         bst::RopeBst2D,
@@ -274,15 +274,17 @@ impl Backend for ChunkedApl {
         added_lines: usize,
         retired: Range<usize>,
     ) {
-        let bounds = |edit: &Edit| {
-            BoundsSpan::new(
-                AbsolutePosition::<ByteUnit>::new(edit.chars.start as u32),
-                AbsolutePosition::<ByteUnit>::new(edit.chars.end as u32),
-            )
-        };
         let size = TextSize::new(inserted as u32);
         if let [edit] = edits {
-            self.model.try_replace(bounds(edit), size).unwrap();
+            let structural = StructuralEdit::new(
+                AbsolutePosition::<ByteUnit>::new(edit.chars.start as u32),
+                TextOffset::new(i32::try_from(edit.chars.len()).expect("edit width fits i32")),
+                size,
+            );
+            StructuralEditModel::<AbsolutePosition<ByteUnit>, ByteUnit>::apply_structural_edit(
+                &mut self.model,
+                structural,
+            );
         } else {
             let width = edits[0].chars.len();
             debug_assert!(edits.iter().all(|edit| edit.chars.len() == width));

@@ -282,13 +282,13 @@ where
     fn try_apply_edit<P: TextPosition>(
         &mut self,
         edit: ModelTextEdit<'_, P, U>,
-    ) -> Result<String, ReplaceTextError>
+    ) -> Result<Box<str>, ReplaceTextError>
     where
         Self:
             PositionResolution<P, U> + crate::model::ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
     {
         let position = self
-            .try_resolve_position(edit.position)
+            .try_resolve_position(edit.base)
             .map_err(ReplaceTextError::from)?;
         let end = position
             .checked_shift(edit.offset)
@@ -298,13 +298,13 @@ where
             .try_read_span(bounds.clone())
             .map_err(ReplaceTextError::from)?;
         self.try_replace(bounds, edit.content)?;
-        Ok(deleted)
+        Ok(deleted.into_boxed_str())
     }
 
     fn try_apply_batch<B: TextPositionBatch>(
         &mut self,
         edit: TextEditBatch<'_, B, U>,
-    ) -> Result<Vec<String>, BatchTextEditError>
+    ) -> Result<Vec<Box<str>>, BatchTextEditError>
     where
         Self: PositionResolution<B::Member, U>
             + crate::model::ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
@@ -321,11 +321,12 @@ where
             spans.push((BoundsSpan::new(position, end).normalized(), index as usize));
         }
         spans.sort_by_key(|(span, _)| (span.start.raw, span.end.raw));
-        let mut deleted: Vec<Option<String>> = (0..count).map(|_| None).collect();
+        let mut deleted: Vec<Option<Box<str>>> = (0..count).map(|_| None).collect();
         for (span, index) in &spans {
             deleted[*index] = Some(
                 self.try_read_span(span.clone())
-                    .map_err(|error| BatchTextEditError::Edit(error.into()))?,
+                    .map_err(|error| BatchTextEditError::Edit(error.into()))?
+                    .into_boxed_str(),
             );
         }
         let replacement_spans = spans.into_iter().map(|(span, _)| span).collect::<Vec<_>>();
@@ -335,5 +336,4 @@ where
         )?;
         Ok(deleted.into_iter().map(Option::unwrap).collect())
     }
-
 }

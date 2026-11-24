@@ -7,6 +7,9 @@ use std::{cmp, num::NonZeroU32};
 use unyk::collections::SlabPool;
 
 use crate::model::{
+    AbsolutePosition, AnchorCreationError, BatchStructuralOffsetEditError, BoundsSpan,
+    DestroyAnchorError, Extent, InvalidHandle, PositionError, StructuralOffsetEditError,
+    TextOffset, TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
     anchor::{
         AnchorAffinity, AnchorHandle, AnchorModel, BatchCreateAnchors, BatchCreatePairs,
         BatchStructuralEditError, CoincidentAnchorAccess, CoincidentAnchorsHandle, CreateAnchor,
@@ -15,9 +18,6 @@ use crate::model::{
         StructuralEditModel, StructuralSpanEdit,
     },
     unit::ByteUnit,
-    AbsolutePosition, AnchorCreationError, BatchStructuralOffsetEditError, BoundsSpan,
-    DestroyAnchorError, Extent, InvalidHandle, PositionError, StructuralOffsetEditError,
-    TextOffset, TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
 };
 
 use super::relocate::ChunkEdit;
@@ -133,7 +133,7 @@ impl StructuralSpanEdit<ByteUnit> for ChunkedApl {
         span: Bounds,
         inserted: Size,
     ) -> Result<(), StructuralEditError> {
-        self.try_replace(span, inserted)
+        self.try_replace_bounds(span, inserted)
             .map_err(structural_edit_error)
     }
 
@@ -323,27 +323,27 @@ impl ChunkedApl {
         Self: PositionResolution<P, ByteUnit>,
     {
         let at = self.resolve_position(at);
-        self.try_replace(BoundsSpan::at(at), inserted)
+        self.try_replace_bounds(BoundsSpan::at(at), inserted)
             .unwrap_or_else(|error| panic!("{error}"));
     }
 
-    pub fn delete<S: TextSpan>(&mut self, span: S)
+    pub fn delete_span<S: TextSpan>(&mut self, span: S)
     where
         Self: SpanResolution<S, ByteUnit>,
     {
-        self.replace(span, Size::new(0));
+        self.replace_span(span, Size::new(0));
     }
 
-    pub fn replace<S: TextSpan>(&mut self, span: S, inserted: Size)
+    pub fn replace_span<S: TextSpan>(&mut self, span: S, inserted: Size)
     where
         Self: SpanResolution<S, ByteUnit>,
     {
-        self.try_replace(self.resolve_span(span), inserted)
+        self.try_replace_bounds(self.resolve_span(span), inserted)
             .unwrap_or_else(|error| panic!("{error}"));
     }
 
     /// Replace the normalized range. Invalid input leaves the model unchanged.
-    pub fn try_replace(&mut self, bounds: Bounds, inserted: Size) -> Result<(), EditError> {
+    pub fn try_replace_bounds(&mut self, bounds: Bounds, inserted: Size) -> Result<(), EditError> {
         let (start, end) = normalized(bounds);
         if end > self.size {
             return Err(EditError::OutOfBounds);
@@ -746,12 +746,12 @@ where
     ) -> Result<(), StructuralOffsetEditError> {
         let at = self.try_resolve_position(pos)?;
         let end = at.checked_shift(offset).ok_or(PositionError::OutOfBounds)?;
-        self.try_replace(BoundsSpan::new(at, end), inserted)
+        self.try_replace_bounds(BoundsSpan::new(at, end), inserted)
             .map_err(|error| crate::bst::EditError::from(error).into())
     }
 
     fn apply_edit(&mut self, pos: P, offset: TextOffset<ByteUnit>, inserted: Size) {
-        self.try_replace(offset_span(self.resolve_position(pos), offset), inserted)
+        self.try_replace_bounds(offset_span(self.resolve_position(pos), offset), inserted)
             .unwrap_or_else(|error| panic!("{error}"));
     }
 

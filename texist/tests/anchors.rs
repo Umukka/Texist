@@ -89,7 +89,7 @@ fn deterministic_pair_lifecycle_matches_numeric_reference() {
                 mode => {
                     let inserted = if mode == 2 { next(4) } else { 0 };
                     let (start, end) = if mode == 2 { (a, a) } else { (start, end) };
-                    model.replace(span(start, end), TextSize::new(inserted));
+                    model.replace_span(span(start, end), TextSize::new(inserted));
                     if start != end {
                         let selected = |position, affinity| {
                             (start < position && position < end)
@@ -236,7 +236,7 @@ fn deletion_affinity_edges_and_pair_ownership() {
     let inner = model.create_pair(span(3, 7), PairAffinity::Inner);
     let inner_endpoints = model.pair_anchors(inner);
     expected.extend([outer_endpoints.start, outer_endpoints.end]);
-    model.delete(span(7, 3));
+    model.delete_span(span(7, 3));
     assert_eq!(model.size(), TextSize::new(6));
     assert_eq!(live_anchors(&mut model), expected);
     for destroyed in [
@@ -266,12 +266,12 @@ fn empty_and_full_document_deletion() {
     let start_inside = model.create_anchor(start, AnchorAffinity::After);
     let end = model.create_anchor(Anchor::END_SENTINEL, AnchorAffinity::After);
     let end_inside = model.create_anchor(end, AnchorAffinity::Before);
-    model.delete(span(4, 4));
+    model.delete_span(span(4, 4));
     assert_eq!(
         live_anchors(&mut model),
         HashSet::from([start, start_inside, end, end_inside])
     );
-    model.delete(span(0, 8));
+    model.delete_span(span(0, 8));
     assert_eq!(model.size(), TextSize::new(0));
     assert_eq!(live_anchors(&mut model), HashSet::from([start, end]));
     assert_eq!(
@@ -384,7 +384,7 @@ fn structural_edits_preserve_wide_and_opposing_deltas() {
     assert_eq!(resolve(&model, left), u32::MAX - 10);
     assert_eq!(resolve(&model, right), u32::MAX - 4);
 
-    model.delete(span(1, u32::MAX - 11));
+    model.delete_span(span(1, u32::MAX - 11));
     assert_eq!(model.size(), TextSize::new(12));
     assert_eq!(resolve(&model, left), 2);
     assert_eq!(resolve(&model, right), 8);
@@ -485,7 +485,7 @@ fn windowed_pair_queries_match_the_full_query_after_edits() {
         assert_eq!(model.query_span_contains_pairs(window.clone()).0, expected);
         assert_eq!(model.query_span_contains(window).pairs.0, expected);
     }
-    model.delete(span(47, 53));
+    model.delete_span(span(47, 53));
     model.insert(pos(22), TextSize::new(3));
     let window = span(48, 68);
     let expected = model.query_span(window.clone()).contains.pairs.0;

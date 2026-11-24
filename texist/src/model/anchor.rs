@@ -39,6 +39,7 @@ pub trait CoincidentAnchorAccess: AnchorModel {
         anchor: Self::Anchor,
     ) -> Result<Self::CoincidentAnchors, InvalidHandle>;
 
+    #[inline(always)]
     fn coincident_anchors_of(&self, anchor: Self::Anchor) -> Self::CoincidentAnchors {
         self.try_coincident_anchors_of(anchor)
             .expect("coincident anchors of failed")
@@ -50,6 +51,7 @@ pub trait CoincidentAnchorAccess: AnchorModel {
         group: Self::CoincidentAnchors,
     ) -> Result<impl ExactSizeIterator<Item = Self::Anchor> + '_, InvalidHandle>;
 
+    #[inline(always)]
     fn coincident_anchors(
         &self,
         group: Self::CoincidentAnchors,
@@ -61,6 +63,7 @@ pub trait CoincidentAnchorAccess: AnchorModel {
     /// Return the pair owning this endpoint, or None for an independently owned anchor.
     fn try_anchor_pair(&self, anchor: Self::Anchor) -> Result<Option<Self::Pair>, InvalidHandle>;
 
+    #[inline(always)]
     fn anchor_pair(&self, anchor: Self::Anchor) -> Option<Self::Pair> {
         self.try_anchor_pair(anchor).expect("anchor pair failed")
     }
@@ -80,6 +83,7 @@ pub trait CreateAnchor<P: TextPosition>: AnchorModel {
         affinity: AnchorAffinity,
     ) -> Result<Self::Anchor, AnchorCreationError>;
 
+    #[inline(always)]
     fn create_anchor(&mut self, pos: P, affinity: AnchorAffinity) -> Self::Anchor {
         self.try_create_anchor(pos, affinity)
             .expect("create anchor failed")
@@ -115,6 +119,7 @@ pub trait BatchCreateAnchors<B: TextPositionBatch>: CreateAnchor<B::Member> {
     }
 
     /// Create a batch, panicking on failure.
+    #[inline(always)]
     fn batch_create_anchors(
         &mut self,
         batch: &B,
@@ -131,6 +136,7 @@ pub trait DestroyAnchor: AnchorModel {
     /// Release an independently owned anchor; pair endpoints must instead be destroyed through their pair.
     fn try_destroy_anchor(&mut self, anchor: Self::Anchor) -> Result<(), DestroyAnchorError>;
 
+    #[inline(always)]
     fn destroy_anchor(&mut self, anchor: Self::Anchor) -> () {
         self.try_destroy_anchor(anchor)
             .expect("destroy anchor failed")
@@ -146,6 +152,7 @@ pub trait CreatePair<S: TextSpan>: AnchorModel {
         affinity: PairAffinity,
     ) -> Result<Self::Pair, AnchorCreationError>;
 
+    #[inline(always)]
     fn create_pair(&mut self, span: S, affinity: PairAffinity) -> Self::Pair {
         self.try_create_pair(span, affinity)
             .expect("create pair failed")
@@ -179,6 +186,7 @@ pub trait BatchCreatePairs<B: TextSpanBatch>: CreatePair<B::Member> {
     }
 
     /// Create a batch, panicking on failure.
+    #[inline(always)]
     fn batch_create_pairs(&mut self, batch: &B, out: &mut [Self::Pair], affinity: PairAffinity) {
         self.try_batch_create_pairs(batch, out, affinity)
             .expect("batch creation failed");
@@ -190,6 +198,7 @@ pub trait DestroyPair: AnchorModel {
     /// Remove a live pair and release both owned endpoint anchors.
     fn try_destroy_pair(&mut self, pair: Self::Pair) -> Result<(), InvalidHandle>;
 
+    #[inline(always)]
     fn destroy_pair(&mut self, pair: Self::Pair) -> () {
         self.try_destroy_pair(pair).expect("destroy pair failed")
     }
@@ -199,8 +208,9 @@ pub trait DestroyPair: AnchorModel {
 pub trait PairAnchors: AnchorModel {
     /// Return the endpoint identities owned by a live pair without transferring ownership.
     fn try_pair_anchors(&self, pair: Self::Pair)
-        -> Result<BoundsSpan<Self::Anchor>, InvalidHandle>;
+    -> Result<BoundsSpan<Self::Anchor>, InvalidHandle>;
 
+    #[inline(always)]
     fn pair_anchors(&self, pair: Self::Pair) -> BoundsSpan<Self::Anchor> {
         self.try_pair_anchors(pair).expect("pair anchors failed")
     }
@@ -435,6 +445,7 @@ pub trait PositionResolution<P: TextPosition, U: TextUnit> {
     /// Resolve the supplied position to an absolute coordinate in U.
     fn try_resolve_position(&self, pos: P) -> Result<AbsolutePosition<U>, PositionError>;
 
+    #[inline(always)]
     fn resolve_position(&self, pos: P) -> AbsolutePosition<U> {
         self.try_resolve_position(pos)
             .expect("resolve position failed")
@@ -468,6 +479,7 @@ pub trait PositionOperations<P: TextPosition>: AnchorModel {
     /// Compare document coordinates; handle identities must not be used as positional ordering.
     fn try_compare_pos(&mut self, p1: P, p2: P) -> Result<cmp::Ordering, PositionError>;
 
+    #[inline(always)]
     fn compare_pos(&mut self, p1: P, p2: P) -> cmp::Ordering {
         self.try_compare_pos(p1, p2).expect("compare pos failed")
     }
@@ -546,6 +558,7 @@ pub trait SpanResolution<S: TextSpan, U: TextUnit>: AnchorModel {
     /// Rows exclude LF, and Point spans cover the row prefix through the column.
     fn try_resolve_span(&self, span: S) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError>;
 
+    #[inline(always)]
     fn resolve_span(&self, span: S) -> BoundsSpan<AbsolutePosition<U>> {
         self.try_resolve_span(span).expect("resolve span failed")
     }
@@ -556,6 +569,7 @@ pub trait SpanResolution<S: TextSpan, U: TextUnit>: AnchorModel {
     }
 
     /// Return the unsigned span length in U. Offset-based forms can compute it without resolving their base.
+    #[inline(always)]
     fn resolve_span_size(&self, span: S) -> TextSize<U> {
         self.resolve_span(span).size()
     }
@@ -670,6 +684,37 @@ pub trait StructuralEditModel<P: TextPosition, U: TextUnit>: AnchorModel {
         new_size: TextSize<U>,
     ) -> Result<(), BatchStructuralOffsetEditError>;
 
+    /// Insert a length-only span at `at`.
+    #[inline(always)]
+    fn try_insert(
+        &mut self,
+        at: P,
+        new_size: TextSize<U>,
+    ) -> Result<(), StructuralOffsetEditError> {
+        self.try_apply_structural_edit(StructuralEdit::insert(at, new_size))
+    }
+
+    /// Delete the selection from `base` to `base + offset`.
+    #[inline(always)]
+    fn try_delete(
+        &mut self,
+        base: P,
+        offset: TextOffset<U>,
+    ) -> Result<(), StructuralOffsetEditError> {
+        self.try_apply_structural_edit(StructuralEdit::delete(base, offset))
+    }
+
+    /// Replace the selection with a length-only span.
+    #[inline(always)]
+    fn try_replace(
+        &mut self,
+        base: P,
+        offset: TextOffset<U>,
+        new_size: TextSize<U>,
+    ) -> Result<(), StructuralOffsetEditError> {
+        self.try_apply_structural_edit(StructuralEdit::replace(base, offset, new_size))
+    }
+
     /// Apply a snapshot batch whose resolved selections are already ordered and disjoint.
     /// Implementations may skip sorting and overlap validation.
     ///
@@ -681,6 +726,7 @@ pub trait StructuralEditModel<P: TextPosition, U: TextUnit>: AnchorModel {
     /// `positions` and `selection_offset` must be in nondecreasing order and must not
     /// overlap. Repeated zero-width selections at the same position are allowed.
     /// Violating this requirement may corrupt the model's structural invariants.
+    #[inline(always)]
     unsafe fn try_apply_structural_batch_unchecked<B: TextPositionBatch<Member = P>>(
         &mut self,
         edit: StructuralEditBatch<'_, B, U>,
@@ -689,6 +735,7 @@ pub trait StructuralEditModel<P: TextPosition, U: TextUnit>: AnchorModel {
     }
 
     /// Apply content-free edit data to this anchor model.
+    #[inline(always)]
     fn try_apply_structural_edit(
         &mut self,
         edit: StructuralEdit<P, U>,
@@ -697,6 +744,7 @@ pub trait StructuralEditModel<P: TextPosition, U: TextUnit>: AnchorModel {
     }
 
     /// Apply a content-free snapshot batch to this anchor model.
+    #[inline(always)]
     fn try_apply_structural_batch<B: TextPositionBatch<Member = P>>(
         &mut self,
         edit: StructuralEditBatch<'_, B, U>,
@@ -704,11 +752,34 @@ pub trait StructuralEditModel<P: TextPosition, U: TextUnit>: AnchorModel {
         self.try_batch_apply_edit(edit.positions, edit.offset, edit.new_size)
     }
 
+    #[inline(always)]
     fn apply_edit(&mut self, pos: P, selection_offset: TextOffset<U>, new_size: TextSize<U>) {
         self.try_apply_edit(pos, selection_offset, new_size)
             .expect("structural edit failed");
     }
 
+    /// Insert a length-only span, panicking if the structural edit fails.
+    #[inline(always)]
+    fn insert(&mut self, at: P, new_size: TextSize<U>) {
+        self.try_insert(at, new_size)
+            .expect("structural insertion failed");
+    }
+
+    /// Delete a length-only span, panicking if the structural edit fails.
+    #[inline(always)]
+    fn delete(&mut self, base: P, offset: TextOffset<U>) {
+        self.try_delete(base, offset)
+            .expect("structural deletion failed");
+    }
+
+    /// Replace a length-only span, panicking if the structural edit fails.
+    #[inline(always)]
+    fn replace(&mut self, base: P, offset: TextOffset<U>, new_size: TextSize<U>) {
+        self.try_replace(base, offset, new_size)
+            .expect("structural replacement failed");
+    }
+
+    #[inline(always)]
     fn batch_apply_edit(
         &mut self,
         positions: &impl TextPositionBatch<Member = P>,
@@ -720,12 +791,14 @@ pub trait StructuralEditModel<P: TextPosition, U: TextUnit>: AnchorModel {
     }
 
     /// Apply content-free edit data, panicking if it fails.
+    #[inline(always)]
     fn apply_structural_edit(&mut self, edit: StructuralEdit<P, U>) {
         self.try_apply_structural_edit(edit)
             .expect("structural edit failed");
     }
 
     /// Apply a content-free snapshot batch, panicking if it fails.
+    #[inline(always)]
     fn apply_structural_batch<B: TextPositionBatch<Member = P>>(
         &mut self,
         edit: StructuralEditBatch<'_, B, U>,
@@ -815,12 +888,14 @@ pub trait StructuralSpanEdit<U: TextUnit>: AnchorModel {
     ) -> Result<(), BatchStructuralEditError>;
 
     /// Replace explicit bounds, panicking if the structural edit fails.
+    #[inline(always)]
     fn replace_span(&mut self, span: BoundsSpan<AbsolutePosition<U>>, inserted: TextSize<U>) {
         self.try_replace_span(span, inserted)
             .expect("structural replacement failed");
     }
 
     /// Replace explicit bounds in snapshot coordinates, panicking on failure.
+    #[inline(always)]
     fn batch_replace_spans(
         &mut self,
         spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,

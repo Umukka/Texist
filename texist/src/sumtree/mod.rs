@@ -37,6 +37,7 @@ pub struct SumTreeCursor<'a, T: Segment, M> {
 impl<T: Segment, M: Fn(&T::Summary) -> u32> SumTreeCursor<'_, T, M> {
     /// Move to a coordinate and return its leaf and local measured offset.
     /// At a seam, `prefer_right` selects the leaf on the right.
+    #[inline]
     pub fn seek(&mut self, position: u32, prefer_right: bool) -> Option<(LeafIndex, u32)> {
         self.seek_with_rank(position, prefer_right)
             .map(|(leaf, local, _)| (leaf, local))
@@ -169,6 +170,7 @@ impl<T: Segment> SumTree<T> {
         tree
     }
 
+    #[inline]
     pub fn leaf_count(&self) -> usize {
         self.node(NodeIndex::ROOT).count
     }
@@ -177,6 +179,7 @@ impl<T: Segment> SumTree<T> {
         &self.node(NodeIndex::ROOT).summary
     }
 
+    #[inline]
     pub fn get(&self, id: LeafIndex) -> &T {
         self.node(id.0).leaf().expect("leaf")
     }
@@ -386,6 +389,7 @@ impl<T: Segment> SumTree<T> {
     }
 
     /// Visit a range of leaves in sequence order.
+    #[inline(always)]
     pub fn visit(&self, range: Range<usize>, mut visit: impl FnMut(LeafIndex, &T)) {
         self.visit_while(range, |id, value| {
             visit(id, value);
@@ -428,6 +432,7 @@ impl<T: Segment> SumTree<T> {
     }
 
     /// Replace a nonempty leaf range with a nonempty sequence.
+    #[inline(always)]
     pub fn replace(&mut self, range: Range<usize>, values: Vec<T>) {
         self.replace_tracking(range, values, |_, _| {});
     }

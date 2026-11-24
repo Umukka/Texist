@@ -836,10 +836,7 @@ fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
         Err(EditError::ReferenceOverflow)
     );
     assert_eq!(
-        EditText::try_apply_edit(
-            &mut rope,
-            TextEdit::new(pos(1), TextOffset::new(4), ""),
-        ),
+        EditText::try_apply_edit(&mut rope, TextEdit::new(pos(1), TextOffset::new(4), ""),),
         Err(ReplaceTextError::StorageLimit)
     );
     assert_eq!(text(&rope), "abcdefg");

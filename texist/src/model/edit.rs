@@ -1,3 +1,5 @@
+use crate::model::TextSize;
+
 use super::{
     AbsolutePosition, BoundsSpan, PositionError, ReadTextSpan, TextOffset, TextPosition,
     TextPositionBatch, anchor::PositionResolution, unit::TextUnit,
@@ -7,8 +9,8 @@ use super::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextEdit<'a, P: TextPosition, U: TextUnit> {
     /// Base position in the original document.
-    pub position: P,
-    /// Signed displacement from `position` to the other selection endpoint.
+    pub base: P,
+    /// Signed displacement from `base` to the other selection endpoint.
     pub offset: TextOffset<U>,
     /// UTF-8 text to replace the selection.
     pub content: &'a str,
@@ -22,28 +24,66 @@ pub struct StructuralEdit<P: TextPosition, U: TextUnit> {
     /// Signed displacement from `base` to the other selection endpoint.
     pub offset: TextOffset<U>,
     /// Replacement content size in U.
-    pub new_size: super::TextSize<U>,
+    pub new_size: TextSize<U>,
 }
 
 impl<P: TextPosition, U: TextUnit> StructuralEdit<P, U> {
     /// Construct a content-free edit for a position-aware model.
-    pub const fn new(base: P, offset: TextOffset<U>, new_size: super::TextSize<U>) -> Self {
+    #[inline]
+    pub const fn new(base: P, offset: TextOffset<U>, new_size: TextSize<U>) -> Self {
         Self {
             base,
             offset,
             new_size,
         }
     }
+
+    /// Construct an insertion with a zero-width selection at `base`.
+    #[inline(always)]
+    pub const fn insert(base: P, new_size: TextSize<U>) -> Self {
+        Self::new(base, TextOffset::new(0), new_size)
+    }
+
+    /// Construct a deletion of the selection from `base` to `base + offset`.
+    #[inline(always)]
+    pub const fn delete(base: P, offset: TextOffset<U>) -> Self {
+        Self::new(base, offset, TextSize::zero())
+    }
+
+    /// Construct a replacement of the selection from `base` to `base + offset`.
+    #[inline(always)]
+    pub const fn replace(base: P, offset: TextOffset<U>, new_size: TextSize<U>) -> Self {
+        Self::new(base, offset, new_size)
+    }
 }
 
 impl<'a, P: TextPosition, U: TextUnit> TextEdit<'a, P, U> {
-    /// Zero selects an insertion point. A negative offset selects text before the position.
-    pub const fn new(position: P, offset: TextOffset<U>, content: &'a str) -> Self {
+    /// Zero selects an insertion point. A negative offset selects text before the base.
+    #[inline]
+    pub const fn new(base: P, offset: TextOffset<U>, content: &'a str) -> Self {
         Self {
-            position,
+            base,
             offset,
             content,
         }
+    }
+
+    /// Construct an insertion at `base` with no selected text.
+    #[inline(always)]
+    pub const fn insert(base: P, content: &'a str) -> Self {
+        Self::new(base, TextOffset::new(0), content)
+    }
+
+    /// Construct a deletion of the selection from `base` to `base + offset`.
+    #[inline(always)]
+    pub const fn delete(base: P, offset: TextOffset<U>) -> Self {
+        Self::new(base, offset, "")
+    }
+
+    /// Construct a replacement of the selection from `base` to `base + offset`.
+    #[inline(always)]
+    pub const fn replace(base: P, offset: TextOffset<U>, content: &'a str) -> Self {
+        Self::new(base, offset, content)
     }
 
     /// Construct a text edit from matching structural edit data and content.
@@ -62,6 +102,7 @@ impl<'a, P: TextPosition, U: TextUnit> TextEdit<'a, P, U> {
     }
 
     /// Construct a text edit from matching structural edit data and content.
+    #[inline(always)]
     pub fn from_structural_edit(edit: StructuralEdit<P, U>, content: &'a str) -> Self {
         Self::try_from_structural_edit(edit, content)
             .expect("structural and text edit sizes differ")
@@ -75,46 +116,20 @@ impl<'a, P: TextPosition, U: TextUnit> TextEdit<'a, P, U> {
         let new_size =
             U::try_measure_str(self.content).ok_or(TextEditContentError::SizeOverflow)?;
         Ok(StructuralEdit {
-            base: self.position.clone(),
+            base: self.base.clone(),
             offset: self.offset,
             new_size: super::TextSize::new(new_size),
         })
     }
 
     /// Return the content-free structural edit represented by this edit.
+    #[inline(always)]
     pub fn structural_edit(&self) -> StructuralEdit<P, U>
     where
         P: Clone,
     {
         self.try_structural_edit()
             .expect("text edit size cannot be represented")
-    }
-
-    /// Return an inverse structural edit anchored at its post-edit start.
-    pub fn try_inverse_structural_edit(
-        &self,
-        post_edit_start: AbsolutePosition<U>,
-        deleted: &str,
-    ) -> Result<StructuralEdit<AbsolutePosition<U>, U>, TextEditContentError> {
-        let inserted =
-            U::try_measure_str(self.content).ok_or(TextEditContentError::SizeOverflow)?;
-        let inserted = i32::try_from(inserted).map_err(|_| TextEditContentError::SizeOverflow)?;
-        let deleted = U::try_measure_str(deleted).ok_or(TextEditContentError::SizeOverflow)?;
-        Ok(StructuralEdit {
-            base: post_edit_start,
-            offset: TextOffset::new(inserted),
-            new_size: super::TextSize::new(deleted),
-        })
-    }
-
-    /// Return an inverse structural edit anchored at its post-edit start.
-    pub fn inverse_structural_edit(
-        &self,
-        post_edit_start: AbsolutePosition<U>,
-        deleted: &str,
-    ) -> StructuralEdit<AbsolutePosition<U>, U> {
-        self.try_inverse_structural_edit(post_edit_start, deleted)
-            .expect("inverse structural edit size cannot be represented")
     }
 }
 
@@ -142,6 +157,7 @@ pub struct StructuralEditBatch<'a, B: TextPositionBatch, U: TextUnit> {
 
 impl<'a, B: TextPositionBatch, U: TextUnit> StructuralEditBatch<'a, B, U> {
     /// Construct a content-free snapshot batch.
+    #[inline]
     pub const fn new(
         positions: &'a B,
         offset: TextOffset<U>,
@@ -162,12 +178,6 @@ pub enum TextEditContentError {
     SizeOverflow,
     /// The structural edit's declared size differs from the supplied text.
     SizeMismatch { expected: u32, actual: u32 },
-    /// Batch inputs have different lengths.
-    BatchLengthMismatch {
-        expected: usize,
-        starts: usize,
-        deleted: usize,
-    },
 }
 
 impl std::fmt::Display for TextEditContentError {
@@ -178,6 +188,8 @@ impl std::fmt::Display for TextEditContentError {
 impl std::error::Error for TextEditContentError {}
 
 impl<'a, B: TextPositionBatch, U: TextUnit> TextEditBatch<'a, B, U> {
+    /// Construct a batch edit using one offset and replacement for every base position.
+    #[inline]
     pub const fn new(positions: &'a B, offset: TextOffset<U>, content: &'a str) -> Self {
         Self {
             positions,
@@ -202,6 +214,7 @@ impl<'a, B: TextPositionBatch, U: TextUnit> TextEditBatch<'a, B, U> {
     }
 
     /// Construct a text batch from matching structural edit data and content.
+    #[inline(always)]
     pub fn from_structural_edit(edit: StructuralEditBatch<'a, B, U>, content: &'a str) -> Self {
         Self::try_from_structural_edit(edit, content)
             .expect("structural and text batch sizes differ")
@@ -219,39 +232,6 @@ impl<'a, B: TextPositionBatch, U: TextUnit> TextEditBatch<'a, B, U> {
             new_size: super::TextSize::new(new_size),
         })
     }
-
-    /// Return inverse structural edits in input order. `post_edit_starts` must
-    /// contain each replacement's lower endpoint in the post-edit document.
-    pub fn try_inverse_structural_edits(
-        &self,
-        post_edit_starts: &[AbsolutePosition<U>],
-        deleted: &[String],
-    ) -> Result<Vec<StructuralEdit<AbsolutePosition<U>, U>>, TextEditContentError> {
-        let expected = self.positions.len() as usize;
-        if post_edit_starts.len() != expected || deleted.len() != expected {
-            return Err(TextEditContentError::BatchLengthMismatch {
-                expected,
-                starts: post_edit_starts.len(),
-                deleted: deleted.len(),
-            });
-        }
-        let inserted =
-            U::try_measure_str(self.content).ok_or(TextEditContentError::SizeOverflow)?;
-        let inserted = i32::try_from(inserted).map_err(|_| TextEditContentError::SizeOverflow)?;
-        post_edit_starts
-            .iter()
-            .zip(deleted)
-            .map(|(&base, deleted)| {
-                let new_size =
-                    U::try_measure_str(deleted).ok_or(TextEditContentError::SizeOverflow)?;
-                Ok(StructuralEdit {
-                    base,
-                    offset: TextOffset::new(inserted),
-                    new_size: super::TextSize::new(new_size),
-                })
-            })
-            .collect()
-    }
 }
 
 /// Checked text editing in document coordinates.
@@ -265,7 +245,7 @@ pub trait EditText<U: TextUnit> {
     fn try_apply_edit<P: TextPosition>(
         &mut self,
         edit: TextEdit<'_, P, U>,
-    ) -> Result<String, ReplaceTextError>
+    ) -> Result<Box<str>, ReplaceTextError>
     where
         Self: PositionResolution<P, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>;
 
@@ -275,12 +255,49 @@ pub trait EditText<U: TextUnit> {
     fn try_apply_batch<B: TextPositionBatch>(
         &mut self,
         edit: TextEditBatch<'_, B, U>,
-    ) -> Result<Vec<String>, BatchTextEditError>
+    ) -> Result<Vec<Box<str>>, BatchTextEditError>
     where
         Self: PositionResolution<B::Member, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>;
 
+    /// Insert text at a position.
+    #[inline(always)]
+    fn try_insert<P: TextPosition>(&mut self, at: P, content: &str) -> Result<(), ReplaceTextError>
+    where
+        Self: PositionResolution<P, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
+    {
+        self.try_apply_edit(TextEdit::insert(at, content)).map(drop)
+    }
+
+    /// Delete the selection from `base` to `base + offset`.
+    #[inline(always)]
+    fn try_delete<P: TextPosition>(
+        &mut self,
+        base: P,
+        offset: TextOffset<U>,
+    ) -> Result<Box<str>, ReplaceTextError>
+    where
+        Self: PositionResolution<P, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
+    {
+        self.try_apply_edit(TextEdit::delete(base, offset))
+    }
+
+    /// Replace the selection from `base` to `base + offset` with `content`.
+    #[inline(always)]
+    fn try_replace<P: TextPosition>(
+        &mut self,
+        base: P,
+        offset: TextOffset<U>,
+        content: &str,
+    ) -> Result<Box<str>, ReplaceTextError>
+    where
+        Self: PositionResolution<P, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
+    {
+        self.try_apply_edit(TextEdit::replace(base, offset, content))
+    }
+
     /// Apply an offset edit, returning deleted text and panicking if it fails.
-    fn apply_edit<P: TextPosition>(&mut self, edit: TextEdit<'_, P, U>) -> String
+    #[inline(always)]
+    fn apply_edit<P: TextPosition>(&mut self, edit: TextEdit<'_, P, U>) -> Box<str>
     where
         Self: PositionResolution<P, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
     {
@@ -288,13 +305,46 @@ pub trait EditText<U: TextUnit> {
     }
 
     /// Apply an offset batch, returning deleted texts in input order and panicking if it fails.
-    fn apply_batch<B: TextPositionBatch>(&mut self, edit: TextEditBatch<'_, B, U>) -> Vec<String>
+    #[inline(always)]
+    fn apply_batch<B: TextPositionBatch>(&mut self, edit: TextEditBatch<'_, B, U>) -> Vec<Box<str>>
     where
         Self: PositionResolution<B::Member, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
     {
         self.try_apply_batch(edit).expect("text edit batch failed")
     }
 
+    /// Insert text at a position, panicking if the edit fails.
+    #[inline(always)]
+    fn insert<P: TextPosition>(&mut self, at: P, content: &str)
+    where
+        Self: PositionResolution<P, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
+    {
+        self.try_insert(at, content).expect("text insertion failed");
+    }
+
+    /// Delete the selection, panicking if the edit fails.
+    #[inline(always)]
+    fn delete<P: TextPosition>(&mut self, base: P, offset: TextOffset<U>) -> Box<str>
+    where
+        Self: PositionResolution<P, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
+    {
+        self.try_delete(base, offset).expect("text deletion failed")
+    }
+
+    /// Replace the selection, panicking if the edit fails.
+    #[inline(always)]
+    fn replace<P: TextPosition>(
+        &mut self,
+        base: P,
+        offset: TextOffset<U>,
+        content: &str,
+    ) -> Box<str>
+    where
+        Self: PositionResolution<P, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
+    {
+        self.try_replace(base, offset, content)
+            .expect("text replacement failed")
+    }
 }
 
 /// A checked text replacement failed.

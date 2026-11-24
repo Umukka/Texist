@@ -1,19 +1,16 @@
 //! UTF-8 storage, edit planning, and coordinate lookup shared by sum tree ropes.
 
-use std::ops::Range;
+pub(in crate::rope) mod edit;
+mod read;
 
+use super::{sumtree_rope::MAX_LEAF_WEIGHT, text::TextMetadata};
 use crate::{
     bst::SizeIn,
     model::unit::TextUnit,
     sumtree::{DeltaSummary, Segment, SumTree, Summary},
 };
-
-pub(in crate::rope) mod edit;
-mod read;
-
 use edit::split_text;
-
-use super::{sumtree_rope::MAX_LEAF_WEIGHT, text::TextMetadata};
+use std::ops::Range;
 use unyk::num::AdditiveIdentity;
 
 /// Owned UTF-8 text in a standalone rope leaf.
@@ -43,6 +40,10 @@ pub struct ChunkCounts {
 }
 
 impl ChunkCounts {
+    pub(in crate::rope) fn line_breaks(&self) -> u32 {
+        self.row
+    }
+
     pub(in crate::rope) fn from_text(text: &str) -> Self {
         Self {
             size: TextMetadata::from_text(text),
@@ -160,6 +161,7 @@ impl SumTree<RopeChunk> {
 }
 
 impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
+    #[inline(always)]
     pub(in crate::rope) fn chunk_count(&self) -> usize {
         self.leaf_count()
     }

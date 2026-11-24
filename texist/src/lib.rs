@@ -7,7 +7,7 @@
 
 pub mod anchor;
 pub mod bst;
-// pub mod edit_history;
+pub mod edit_history;
 pub mod model;
 pub mod rope;
 pub mod sumtree;

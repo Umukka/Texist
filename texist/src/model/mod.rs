@@ -11,22 +11,28 @@ mod error;
 pub mod unit;
 
 pub use edit::{
-    BatchTextEditError, EditText, ReplaceTextError,
-    StructuralEdit, StructuralEditBatch, TextEdit, TextEditBatch, TextEditContentError,
+    BatchTextEditError, EditText, ReplaceTextError, StructuralEdit, StructuralEditBatch, TextEdit,
+    TextEditBatch, TextEditContentError,
 };
-
 pub use error::{
     AnchorCreationError, BatchAnchorCreationError, BatchStructuralOffsetEditError,
     DestroyAnchorError, InvalidHandle, PositionError, SortedBatchError, StructuralOffsetEditError,
 };
 
-use std::{cmp::Ordering, marker::PhantomData, ops::Range, slice};
+use std::{
+    cmp::Ordering,
+    io::{self, Read, Write},
+    marker::PhantomData,
+    ops::Range,
+    slice,
+};
 use unit::TextUnit;
 use unyk::marker::PhantomInvariant;
 
 /// Extract UTF-8 text for a model-resolvable span.
 pub trait ReadTextSpan<S: TextSpan> {
     /// Read normalized bounds, requiring valid UTF-8 split points for nonempty spans.
+    #[inline]
     fn try_read_span(&self, span: S) -> Result<String, PositionError> {
         let mut out = String::new();
         self.try_read_span_into(span, &mut out)?;
@@ -36,14 +42,148 @@ pub trait ReadTextSpan<S: TextSpan> {
     /// Append the text for a valid span. Rejected input leaves the output unchanged.
     fn try_read_span_into(&self, span: S, out: &mut String) -> Result<(), PositionError>;
 
+    #[inline(always)]
     fn read_span(&self, span: S) -> String {
         self.try_read_span(span).expect("text span read failed")
     }
 
+    #[inline(always)]
     fn read_span_into(&self, span: S, out: &mut String) {
         self.try_read_span_into(span, out)
             .expect("text span read failed");
     }
+}
+
+/// Construct a text model by reading UTF-8 text from a standard reader.
+pub trait FromTextReader: Sized {
+    /// Read the complete input and construct the model.
+    fn try_from_reader(reader: impl Read) -> io::Result<Self>;
+}
+
+/// Write a model's complete UTF-8 document to a standard writer.
+pub trait WriteText {
+    /// Write the complete document, propagating writer errors.
+    fn try_write_to(&self, writer: impl Write) -> io::Result<()>;
+}
+
+/// Number of LF-delimited lines, including the final empty line after a trailing LF.
+pub trait TextLineCount {
+    /// Return the LF-delimited line count, capped at `u32::MAX`.
+    ///
+    /// A final LF contributes an empty line. Counts use `u32` to match `Row`.
+    fn line_count(&self) -> u32;
+}
+
+/// Find the zero-based line containing an absolute text position.
+///
+/// A position on an LF belongs to the line before it. A position immediately
+/// after an LF belongs to the next line, including the final empty line after
+/// a trailing LF.
+pub trait TextLineIndex<U: TextUnit> {
+    /// Return the line containing `position`, or an error when it is out of bounds.
+    fn try_line_at(&self, position: AbsolutePosition<U>) -> Result<Row, PositionError>;
+
+    #[inline(always)]
+    fn line_at(&self, position: AbsolutePosition<U>) -> Row {
+        self.try_line_at(position)
+            .expect("text position is out of bounds")
+    }
+}
+
+/// Visit the text of selected LF-delimited lines.
+///
+/// Line contents exclude their LF terminator. A trailing LF contributes an
+/// empty final line. The callback's borrowed text is valid only for the call.
+pub trait VisitTextLines: TextLineCount + ReadTextSpan<Row> {
+    /// Append selected lines to `out` and append their content ranges to `line_ranges`.
+    ///
+    /// LF separators between selected lines are retained in `out` but excluded
+    /// from each range. Ranges are byte offsets into the complete `out` buffer,
+    /// including any text it contained before this call. Both outputs are left
+    /// unchanged if the range is invalid or a line cannot be read.
+    fn try_read_lines_into(
+        &self,
+        lines: Range<u32>,
+        out: &mut String,
+        line_ranges: &mut Vec<Range<usize>>,
+    ) -> Result<(), PositionError> {
+        if lines.start > lines.end || lines.end > self.line_count() {
+            return Err(PositionError::OutOfBounds);
+        }
+        let original_len = out.len();
+        let original_ranges_len = line_ranges.len();
+        for index in lines.clone() {
+            let row = Row::new(index);
+            if index != lines.start {
+                out.push('\n');
+            }
+            let start = out.len();
+            if let Err(error) = self.try_read_span_into(row, out) {
+                out.truncate(original_len);
+                line_ranges.truncate(original_ranges_len);
+                return Err(error);
+            }
+            line_ranges.push(start..out.len());
+        }
+        Ok(())
+    }
+
+    /// Append selected lines to `out`, panicking if the range is invalid.
+    #[inline(always)]
+    fn read_lines_into(
+        &self,
+        lines: Range<u32>,
+        out: &mut String,
+        line_ranges: &mut Vec<Range<usize>>,
+    ) {
+        self.try_read_lines_into(lines, out, line_ranges)
+            .expect("invalid line range");
+    }
+
+    /// Visit a half-open range of zero-based lines using a reusable buffer.
+    fn try_visit_lines(
+        &self,
+        lines: Range<u32>,
+        mut visit: impl FnMut(Row, &str),
+    ) -> Result<(), PositionError> {
+        let mut text = String::new();
+        let mut ranges = Vec::new();
+        self.try_read_lines_into(lines.clone(), &mut text, &mut ranges)?;
+        for (index, range) in lines.zip(ranges) {
+            let row = Row::new(index);
+            visit(row, &text[range]);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn visit_lines(&self, lines: Range<u32>, visit: impl FnMut(Row, &str)) {
+        self.try_visit_lines(lines, visit)
+            .expect("invalid line range");
+    }
+}
+
+/// Append LF-delimited line-content ranges into a caller's output-range vector.
+pub(crate) fn append_line_ranges(
+    text: &str,
+    base: usize,
+    expected_lines: u32,
+    ranges: &mut Vec<Range<usize>>,
+) -> Result<(), PositionError> {
+    let original_len = ranges.len();
+    let mut start = 0;
+    for (end, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            ranges.push(base + start..base + end);
+            start = end + 1;
+        }
+    }
+    ranges.push(base + start..base + text.len());
+    if ranges.len() - original_len != expected_lines as usize {
+        ranges.truncate(original_len);
+        return Err(PositionError::OutOfBounds);
+    }
+    Ok(())
 }
 
 /// Read a unit value at a model-resolvable position in the requested unit.
@@ -52,6 +192,7 @@ pub trait ReadTextPosition<P: TextPosition, U: TextUnit> {
     /// to read. UTF-16 reads can select either surrogate of a scalar value.
     fn try_read_position(&self, pos: P) -> Result<U, PositionError>;
 
+    #[inline(always)]
     fn read_position(&self, pos: P) -> U {
         self.try_read_position(pos)
             .expect("text position read failed")
@@ -61,22 +202,6 @@ pub trait ReadTextPosition<P: TextPosition, U: TextUnit> {
 /// Measure document length in the selected coordinate unit.
 pub trait TextLength<U: TextUnit> {
     fn size_in(&self) -> TextSize<U>;
-}
-
-/// Visit the starts of consecutive LF-delimited rows in the selected unit.
-pub trait VisitRowStarts<U: TextUnit> {
-    /// Visit a valid half-open range of zero-based rows in document order.
-    /// Row zero starts at zero. A final LF is followed by an empty row.
-    fn try_visit_row_starts(
-        &self,
-        rows: Range<u32>,
-        visit: impl FnMut(AbsolutePosition<U>),
-    ) -> Result<(), PositionError>;
-
-    fn visit_row_starts(&self, rows: Range<u32>, visit: impl FnMut(AbsolutePosition<U>)) {
-        self.try_visit_row_starts(rows, visit)
-            .expect("invalid row range");
-    }
 }
 
 /// A position representation.
@@ -93,11 +218,6 @@ pub trait TextPositionBatch: Sized {
     /// Return the batch member at idx; panic if the index is out of bounds.
     fn get(&self, idx: u32) -> Self::Member;
 
-    /// Read a batch member if its index is in range.
-    fn try_get(&self, idx: u32) -> Option<Self::Member> {
-        (idx < self.len()).then(|| self.get(idx))
-    }
-
     /// Return the batch member count as a u32 coordinate-sized value.
     fn len(&self) -> u32;
 }
@@ -112,11 +232,6 @@ pub trait TextSpanBatch: Sized {
 
     /// Return the batch member at idx; panic if the index is out of bounds.
     fn get(&self, idx: u32) -> Self::Member;
-
-    /// Read a batch member if its index is in range.
-    fn try_get(&self, idx: u32) -> Option<Self::Member> {
-        (idx < self.len()).then(|| self.get(idx))
-    }
 
     /// Return the batch member count as a u32 coordinate-sized value.
     fn len(&self) -> u32;
@@ -157,7 +272,7 @@ impl<U: TextUnit> TextSize<U> {
     }
 
     /// Construct a zero length in U.
-    #[inline]
+    #[inline(always)]
     pub const fn zero() -> Self {
         Self::new(0)
     }
@@ -181,16 +296,6 @@ impl<U: TextUnit> TextOffset<U> {
             raw,
             _unit: PhantomData,
         }
-    }
-
-    /// Subtract `other` from this displacement.
-    ///
-    /// Panics if the result cannot be represented as an `i32`.
-    #[deprecated(since = "0.6.0", note = "use TextOffset::checked_sub")]
-    #[inline]
-    pub const fn offset(self, other: Self) -> Self {
-        self.checked_sub(other)
-            .expect("offset difference does not fit in a signed offset")
     }
 
     /// Subtract `other` from this displacement, returning `None` on overflow.
@@ -298,13 +403,6 @@ impl<U: TextUnit> AbsolutePosition<U> {
             raw,
             _unit: PhantomData,
         }
-    }
-
-    /// Return this position minus `other` as a signed displacement.
-    #[deprecated(since = "0.6.0", note = "use AbsolutePosition::offset_from")]
-    #[inline]
-    pub const fn offset(self, other: Self) -> TextOffset<U> {
-        self.offset_from(other)
     }
 
     /// Return this position minus `other` as a signed displacement.
@@ -517,6 +615,7 @@ pub struct LineStart(Row);
 
 impl LineStart {
     /// Return the zero-based logical row named by this line position.
+    #[inline]
     pub const fn row(self) -> Row {
         self.0
     }
@@ -531,6 +630,7 @@ pub struct LineEnd(Row);
 
 impl LineEnd {
     /// Return the zero-based logical row named by this line position.
+    #[inline]
     pub const fn row(self) -> Row {
         self.0
     }
@@ -569,7 +669,7 @@ impl<U: TextUnit> Point<U> {
     /// Return the end of the row prefix as an extent from row start.
     ///
     /// Panics if the column does not fit in a signed displacement.
-    #[inline]
+    #[inline(always)]
     pub const fn end(&self) -> Extent<LineStart, U> {
         self.checked_as_extent()
             .expect("column does not fit in a signed offset")
@@ -757,7 +857,7 @@ mod tests {
     use crate::{
         anchor::bst::{Anchor, structural::StructuralAnchorBst1D},
         model::{
-            EditText, ReadTextPosition, ReadTextSpan, VisitRowStarts,
+            EditText, ReadTextPosition, ReadTextSpan, VisitTextLines,
             anchor::{
                 AnchorAffinity, AnchorHandle, BatchCreateAnchors, BatchCreatePairs,
                 CoincidentAnchorAccess, CreateAnchor, CreatePair, DestroyAnchor, DestroyPair,
@@ -783,12 +883,14 @@ mod tests {
             rope.try_read_position(at(2050)),
             Err(PositionError::OutOfBounds)
         );
+        let mut lines = String::from("existing");
+        let mut line_ranges = vec![0..8];
         assert_eq!(
-            VisitRowStarts::<ByteUnit>::try_visit_row_starts(&rope, 0..2, |_| panic!(
-                "invalid range"
-            )),
+            VisitTextLines::try_read_lines_into(&rope, 1..3, &mut lines, &mut line_ranges),
             Err(PositionError::OutOfBounds)
         );
+        assert_eq!(lines, "existing");
+        assert_eq!(line_ranges, [0..8]);
     }
 
     #[test]

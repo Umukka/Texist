@@ -2,7 +2,39 @@
 
 Version history for Texist.
 
-## `texist` 0.8.0
+## 0.9.0
+
+- Removed the inverse structural-edit helpers from `TextEdit` and
+  `TextEditBatch`.
+- Added `StructuralEditModel::try_apply_structural_batch_unchecked` for ordered,
+  non-overlapping snapshot batches, avoiding the sort and overlap scan.
+- Added record construction and inspection APIs plus linear and branching
+  edit-history navigation. `EditRecordBuilder` incrementally assembles edits
+  and shared inserted text. Histories return records to apply; document edits
+  remain the caller's responsibility.
+- Added insert, delete, and replace helpers to `EditText` and
+  `StructuralEditModel`, alongside their canonical edit-application methods.
+- Renamed span-oriented structural shortcuts to `delete_span` and
+  `replace_span` (and CAPL's bounds helper to `try_replace_bounds`) so they do
+  not shadow the new position-plus-offset edit methods.
+- Changed text edit results to return deleted text as `Box<str>`.
+- Added model capabilities for reading a complete document from `Read`, writing
+  it to `Write`, counting LF-delimited lines, and reading or visiting line
+  ranges. `TextLineIndex` maps an absolute position to its zero-based line.
+  Batched line reads return one concatenated string plus byte ranges for each
+  line; chunk iteration remains rope-specific.
+- Removed the `VisitRowStarts` model trait and the deprecated offset aliases;
+  use the canonical line-read and offset methods.
+- Removed the redundant `try_get` defaults from `TextPositionBatch` and
+  `TextSpanBatch`; indexed access uses `get`.
+- Added `EditRecord::redo_edits` / `try_redo_edits` and
+  `EditRecord::undo_edits` / `try_undo_edits`, which produce ordered
+  byte-coordinate `TextEdit`s for replaying or reversing a record.
+- Made per-edit storage private and removed raw insert-buffer and edit-slice
+  accessors; records are assembled through `EditRecordBuilder`.
+- Added a README example showing linear history recording and document undo/redo.
+
+## 0.8.0
 
 - Standardized `TextEdit` and `TextEditBatch` on position, signed offset, and
   content fields; edit positions now accept any model-supported `TextPosition`.
@@ -12,11 +44,9 @@ Version history for Texist.
   inverse structural-edit helpers. Renamed the application capability trait
   to `StructuralEditModel` to distinguish it from the edit value. Removed the
   rope insert, delete, replace, and batch-replace convenience methods from the
-  public API; use `TextEdit` and `TextEditBatch` with `EditText` instead. Added
-  `StructuralEditModel::try_apply_structural_batch_unchecked` for ordered,
-  non-overlapping snapshot batches, avoiding the sort and overlap scan.
+  public API; use `TextEdit` and `TextEditBatch` with `EditText` instead.
 
-## `texist` 0.7.2
+## 0.7.2
 
 - Added README examples to help choose between `RopeBst2D` and `SumTreeRope`,
   and documented the project's long-term goals.
@@ -24,13 +54,13 @@ Version history for Texist.
   edit fixtures and six query workloads; refreshed the README results from the
   aligned run on shipped 0.7.2.
 
-## `texist` 0.7.1
+## 0.7.1
 
 - Updated benchmark reports with the latest timing, memory, and hardware-counter
   results.
 - Changed five internal BST and SumTree invariant checks to `debug_assert!`.
 
-## `texist` 0.7.0
+## 0.7.0
 
 - Removed BST-specific delta propagation (`DeltaSegment` and the delta-root
   constructors). `DeltaSummary` remains available to SumTree and leaf APL.

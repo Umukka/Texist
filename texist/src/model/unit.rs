@@ -22,6 +22,7 @@ pub trait TextUnit: Copy + Eq {
     fn try_byte_position_in(s: &str, pos: u32) -> Option<u32>;
 
     /// Convert to a UTF-8 split, panicking on an invalid position.
+    #[inline(always)]
     fn byte_position_in(s: &str, pos: u32) -> u32 {
         Self::try_byte_position_in(s, pos).expect("invalid text split position")
     }
@@ -29,6 +30,7 @@ pub trait TextUnit: Copy + Eq {
     /// Read one unit at a byte position. Bytes may be read inside a scalar.
     fn try_new_at_byte_position_in(s: &str, pos: u32) -> Option<Self>;
 
+    #[inline(always)]
     fn new_at_byte_position_in(s: &str, pos: u32) -> Self {
         Self::try_new_at_byte_position_in(s, pos).expect("invalid byte read position")
     }
@@ -37,9 +39,10 @@ pub trait TextUnit: Copy + Eq {
     fn try_new_at_native_position_in(s: &str, pos: u32) -> Option<Self>;
 
     /// Measure UTF-8 text in this coordinate unit, returning `None` on overflow.
-    /// Custom units must implement this to support inverse text edits.
+    /// Custom units must implement this to convert between text and structural edits.
     fn try_measure_str(s: &str) -> Option<u32>;
 
+    #[inline(always)]
     fn new_at_native_position_in(s: &str, pos: u32) -> Self {
         Self::try_new_at_native_position_in(s, pos).expect("invalid native read position")
     }
@@ -64,19 +67,19 @@ macro_rules! impl_coordinate_constructors {
     ($unit:ty) => {
         impl $unit {
             /// Construct an absolute coordinate in this unit.
-            #[inline]
+            #[inline(always)]
             pub const fn position(raw: u32) -> super::AbsolutePosition<Self> {
                 super::AbsolutePosition::new(raw)
             }
 
             /// Construct a signed displacement in this unit.
-            #[inline]
+            #[inline(always)]
             pub const fn offset(raw: i32) -> super::TextOffset<Self> {
                 super::TextOffset::new(raw)
             }
 
             /// Construct an unsigned length in this unit.
-            #[inline]
+            #[inline(always)]
             pub const fn size(raw: u32) -> super::TextSize<Self> {
                 super::TextSize::new(raw)
             }

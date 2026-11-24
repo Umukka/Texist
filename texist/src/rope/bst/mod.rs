@@ -7,25 +7,27 @@
 
 use crate::{
     anchor::bst::{Anchor, AnchorBst, Pair},
-    bst::{EditError, SizeIn},
+    bst::{EditError, LineLookup, LineSummary, SizeIn},
     model::{
-        AbsolutePosition, BatchTextEditError, BoundsSpan, Extent, LineEnd, LineStart, OffsetSpan,
-        Point, PositionError, ReadTextPosition, ReadTextSpan, ReplaceTextError, Row, TextEdit,
-        TextEditBatch, TextOffset, TextPosition, TextPositionBatch,
+        AbsolutePosition, BatchTextEditError, BoundsSpan, Extent, FromTextReader, LineEnd,
+        LineStart, OffsetSpan, Point, PositionError, ReadTextPosition, ReadTextSpan,
+        ReplaceTextError, Row, TextEdit, TextEditBatch, TextLineCount, TextLineIndex, TextOffset,
+        TextPosition, TextPositionBatch, VisitTextLines, WriteText,
         anchor::{PositionResolution, SpanResolution},
         unit::{ByteUnit, TextUnit},
     },
     sumtree::Segment,
 };
+use std::ops::Range;
 
 pub mod segment;
 
 #[cfg(test)]
 mod test;
 
-use segment::{RopeSegment1D, RopeSegment2D};
 #[cfg(test)]
 use crate::model::{TextSpan, TextSpanBatch};
+use segment::{RopeSegment1D, RopeSegment2D};
 
 /// An anchor-aware BST rope with byte, scalar, and UTF-16 summaries and 1,024-byte leaves.
 pub type RopeBst1D = AnchorBst<RopeSegment1D, 1024>;
@@ -45,12 +47,12 @@ macro_rules! rope_edits {
             fn try_apply_edit<P: TextPosition>(
                 &mut self,
                 edit: TextEdit<'_, P, U>,
-            ) -> Result<String, ReplaceTextError>
+            ) -> Result<Box<str>, ReplaceTextError>
             where
                 Self: PositionResolution<P, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
             {
                 let position = self
-                    .try_resolve_position(edit.position)
+                    .try_resolve_position(edit.base)
                     .map_err(ReplaceTextError::from)?;
                 let end = position
                     .checked_shift(edit.offset)
@@ -66,13 +68,13 @@ macro_rules! rope_edits {
                     edit.content,
                 )
                 .map_err(crate::rope::replace_error)?;
-                Ok(deleted)
+                Ok(deleted.into_boxed_str())
             }
 
             fn try_apply_batch<B: TextPositionBatch>(
                 &mut self,
                 edit: TextEditBatch<'_, B, U>,
-            ) -> Result<Vec<String>, BatchTextEditError>
+            ) -> Result<Vec<Box<str>>, BatchTextEditError>
             where
                 Self: PositionResolution<B::Member, U>
                     + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>,
@@ -91,11 +93,12 @@ macro_rules! rope_edits {
                     spans.push((BoundsSpan::new(position, end).normalized(), index as usize));
                 }
                 spans.sort_by_key(|(span, _)| (span.start.raw, span.end.raw));
-                let mut deleted: Vec<Option<String>> = (0..count).map(|_| None).collect();
+                let mut deleted: Vec<Option<Box<str>>> = (0..count).map(|_| None).collect();
                 for (span, index) in &spans {
                     deleted[*index] = Some(
                         self.try_read_span(span.clone())
-                            .map_err(|error| BatchTextEditError::Edit(error.into()))?,
+                            .map_err(|error| BatchTextEditError::Edit(error.into()))?
+                            .into_boxed_str(),
                     );
                 }
                 let starts = crate::model::PositionSliceBatch::new(&positions);
@@ -108,7 +111,6 @@ macro_rules! rope_edits {
                 .map_err(crate::rope::batch_edit_error)?;
                 Ok(deleted.into_iter().map(Option::unwrap).collect())
             }
-
         }
 
         impl<const MAX_WEIGHT: u32> AnchorBst<$segment, MAX_WEIGHT> {
@@ -334,6 +336,312 @@ macro_rules! rope_edits {
 
 rope_edits!(RopeSegment1D);
 rope_edits!(RopeSegment2D);
+
+macro_rules! rope_io {
+    ($segment:ty) => {
+        impl<const MAX_WEIGHT: u32> FromTextReader for AnchorBst<$segment, MAX_WEIGHT> {
+            fn try_from_reader(mut reader: impl std::io::Read) -> std::io::Result<Self> {
+                let mut text = String::new();
+                reader.read_to_string(&mut text)?;
+                if u32::try_from(text.len()).is_err() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "text exceeds the model's maximum size",
+                    ));
+                }
+                Ok(Self::from_text(text))
+            }
+        }
+
+        impl<const MAX_WEIGHT: u32> WriteText for AnchorBst<$segment, MAX_WEIGHT>
+        where
+            <$segment as Segment>::Summary: SizeIn<ByteUnit>,
+        {
+            fn try_write_to(&self, mut writer: impl std::io::Write) -> std::io::Result<()> {
+                let mut error = None;
+                let end = self.size_in::<ByteUnit>().raw;
+                self.bst()
+                    .visit_segments_in_bounds::<ByteUnit>(0, end, |segment, range| {
+                        if error.is_none() {
+                            error = writer
+                                .write_all(
+                                    &segment.as_str()[range.start as usize..range.end as usize]
+                                        .as_bytes(),
+                                )
+                                .err();
+                        }
+                    });
+                error.map_or(Ok(()), Err)
+            }
+        }
+    };
+}
+
+rope_io!(RopeSegment1D);
+rope_io!(RopeSegment2D);
+
+impl<const MAX_WEIGHT: u32> AnchorBst<RopeSegment1D, MAX_WEIGHT>
+where
+    RopeSegment1D: Segment,
+    <RopeSegment1D as Segment>::Summary: SizeIn<ByteUnit>,
+{
+    fn try_row_bounds(&self, target: Row) -> Option<BoundsSpan<AbsolutePosition<ByteUnit>>> {
+        let mut row = 0_u32;
+        let mut row_start = 0_u32;
+        let mut base = 0_u32;
+        let mut found = None;
+        let end = self.size_in::<ByteUnit>().raw;
+        self.bst()
+            .visit_segments_in_bounds::<ByteUnit>(0, end, |segment, range| {
+                if found.is_some() {
+                    return;
+                }
+                let text = &segment.as_str()[range.start as usize..range.end as usize];
+                for (offset, byte) in text.bytes().enumerate() {
+                    if byte == b'\n' {
+                        let position = base + offset as u32;
+                        if row == target.get() {
+                            found = Some((row_start, position));
+                            return;
+                        }
+                        row = row.saturating_add(1);
+                        row_start = position + 1;
+                    }
+                }
+                base += text.len() as u32;
+            });
+        let (start, end) = match found {
+            Some(bounds) => bounds,
+            None if row == target.get() => (row_start, self.size_in::<ByteUnit>().raw),
+            None => return None,
+        };
+        Some(BoundsSpan::new(
+            AbsolutePosition::new(start),
+            AbsolutePosition::new(end),
+        ))
+    }
+}
+
+impl<const MAX_WEIGHT: u32> ReadTextSpan<Row> for AnchorBst<RopeSegment1D, MAX_WEIGHT>
+where
+    RopeSegment1D: Segment,
+    <RopeSegment1D as Segment>::Summary: SizeIn<ByteUnit>,
+{
+    fn try_read_span_into(&self, row: Row, out: &mut String) -> Result<(), PositionError> {
+        let bounds = self.try_row_bounds(row).ok_or(PositionError::OutOfBounds)?;
+        <Self as ReadTextSpan<BoundsSpan<AbsolutePosition<ByteUnit>>>>::try_read_span_into(
+            self, bounds, out,
+        )
+    }
+}
+
+impl<const MAX_WEIGHT: u32> TextLineCount for AnchorBst<RopeSegment1D, MAX_WEIGHT>
+where
+    RopeSegment1D: Segment,
+    <RopeSegment1D as Segment>::Summary: SizeIn<ByteUnit>,
+{
+    fn line_count(&self) -> u32 {
+        let mut line_breaks = 0_u32;
+        let end = self.size_in::<ByteUnit>().raw;
+        self.bst()
+            .visit_segments_in_bounds::<ByteUnit>(0, end, |segment, range| {
+                let text = &segment.as_str()[range.start as usize..range.end as usize];
+                line_breaks = line_breaks
+                    .saturating_add(memchr::memchr_iter(b'\n', text.as_bytes()).count() as u32);
+            });
+        line_breaks.saturating_add(1)
+    }
+}
+
+impl<const MAX_WEIGHT: u32> VisitTextLines for AnchorBst<RopeSegment1D, MAX_WEIGHT>
+where
+    <RopeSegment1D as Segment>::Summary: SizeIn<ByteUnit>,
+{
+    fn try_read_lines_into(
+        &self,
+        lines: Range<u32>,
+        out: &mut String,
+        line_ranges: &mut Vec<Range<usize>>,
+    ) -> Result<(), PositionError> {
+        if lines.start > lines.end {
+            return Err(PositionError::OutOfBounds);
+        }
+
+        let mut selected = String::new();
+        let mut selected_ranges = Vec::new();
+        let mut row = 0_u32;
+        let mut selected_line_start = None;
+        let end = self.size_in::<ByteUnit>().raw;
+        self.bst()
+            .visit_segments_in_bounds::<ByteUnit>(0, end, |segment, range| {
+                let text = &segment.as_str()[range.start as usize..range.end as usize];
+                let mut part_start = 0;
+                for (offset, byte) in text.bytes().enumerate() {
+                    if byte != b'\n' {
+                        continue;
+                    }
+                    if lines.start <= row && row < lines.end {
+                        if selected_line_start.is_none() {
+                            if !selected_ranges.is_empty() {
+                                selected.push('\n');
+                            }
+                            selected_line_start = Some(selected.len());
+                        }
+                        selected.push_str(&text[part_start..offset]);
+                        selected_ranges.push(selected_line_start.take().unwrap()..selected.len());
+                    }
+                    row = row.saturating_add(1);
+                    part_start = offset + 1;
+                }
+                if part_start < text.len() && lines.start <= row && row < lines.end {
+                    if selected_line_start.is_none() {
+                        if !selected_ranges.is_empty() {
+                            selected.push('\n');
+                        }
+                        selected_line_start = Some(selected.len());
+                    }
+                    selected.push_str(&text[part_start..]);
+                }
+            });
+
+        let line_count = row.saturating_add(1);
+        if lines.end > line_count {
+            return Err(PositionError::OutOfBounds);
+        }
+        if lines.start <= row && row < lines.end {
+            if selected_line_start.is_none() {
+                if !selected_ranges.is_empty() {
+                    selected.push('\n');
+                }
+                selected_line_start = Some(selected.len());
+            }
+            selected_ranges.push(selected_line_start.take().unwrap()..selected.len());
+        }
+
+        let base = out.len();
+        out.push_str(&selected);
+        line_ranges.extend(
+            selected_ranges
+                .into_iter()
+                .map(|range| base + range.start..base + range.end),
+        );
+        Ok(())
+    }
+}
+
+impl<const MAX_WEIGHT: u32> TextLineCount for AnchorBst<RopeSegment2D, MAX_WEIGHT>
+where
+    RopeSegment2D: Segment,
+    <RopeSegment2D as Segment>::Summary: LineSummary,
+{
+    fn line_count(&self) -> u32 {
+        self.bst().line_breaks().saturating_add(1)
+    }
+}
+
+impl<const MAX_WEIGHT: u32, U: TextUnit> TextLineIndex<U> for AnchorBst<RopeSegment2D, MAX_WEIGHT>
+where
+    RopeSegment2D: LineLookup<U>,
+    <RopeSegment2D as Segment>::Summary: LineSummary + SizeIn<U>,
+{
+    fn try_line_at(&self, position: AbsolutePosition<U>) -> Result<Row, PositionError> {
+        self.bst()
+            .line_at::<U>(position.raw)
+            .map(Row::new)
+            .ok_or(PositionError::OutOfBounds)
+    }
+}
+
+impl<const MAX_WEIGHT: u32, U: TextUnit> TextLineIndex<U> for AnchorBst<RopeSegment1D, MAX_WEIGHT>
+where
+    RopeSegment1D: Segment,
+    <RopeSegment1D as Segment>::Summary: SizeIn<U> + SizeIn<ByteUnit>,
+{
+    fn try_line_at(&self, position: AbsolutePosition<U>) -> Result<Row, PositionError> {
+        if position.raw > self.size_in::<U>().raw {
+            return Err(PositionError::OutOfBounds);
+        }
+
+        let mut units_before = 0_u32;
+        let mut line = 0_u32;
+        let mut found = None;
+        let byte_end = self.size_in::<ByteUnit>().raw;
+        self.bst()
+            .visit_segments_in_bounds::<ByteUnit>(0, byte_end, |segment, range| {
+                if found.is_some() {
+                    return;
+                }
+                let text = &segment.as_str()[range.start as usize..range.end as usize];
+                let size = U::try_measure_str(text).expect("text size overflow");
+                if position.raw <= units_before + size {
+                    found = Some(Row::new(
+                        line + super::text::line_breaks_before::<U>(
+                            text,
+                            position.raw - units_before,
+                        ),
+                    ));
+                } else {
+                    units_before += size;
+                    line += memchr::memchr_iter(b'\n', text.as_bytes()).count() as u32;
+                }
+            });
+        Ok(found.unwrap_or_else(|| Row::new(line)))
+    }
+}
+
+impl<const MAX_WEIGHT: u32> VisitTextLines for AnchorBst<RopeSegment2D, MAX_WEIGHT>
+where
+    <RopeSegment2D as Segment>::Summary: LineSummary + SizeIn<ByteUnit>,
+{
+    fn try_read_lines_into(
+        &self,
+        lines: Range<u32>,
+        out: &mut String,
+        line_ranges: &mut Vec<Range<usize>>,
+    ) -> Result<(), PositionError> {
+        if lines.start > lines.end || lines.end > self.line_count() {
+            return Err(PositionError::OutOfBounds);
+        }
+        if lines.is_empty() {
+            return Ok(());
+        }
+
+        let first = self
+            .bst()
+            .try_resolve_line_bounds::<ByteUnit>(lines.start)
+            .ok_or(PositionError::OutOfBounds)?
+            .0;
+        let last = self
+            .bst()
+            .try_resolve_line_bounds::<ByteUnit>(lines.end - 1)
+            .ok_or(PositionError::OutOfBounds)?
+            .1;
+
+        let original_text_len = out.len();
+        let original_ranges_len = line_ranges.len();
+        let bounds = BoundsSpan::new(AbsolutePosition::new(first), AbsolutePosition::new(last));
+        if let Err(error) =
+            <Self as ReadTextSpan<BoundsSpan<AbsolutePosition<ByteUnit>>>>::try_read_span_into(
+                self, bounds, out,
+            )
+        {
+            out.truncate(original_text_len);
+            line_ranges.truncate(original_ranges_len);
+            return Err(error);
+        }
+        if let Err(error) = crate::model::append_line_ranges(
+            &out[original_text_len..],
+            original_text_len,
+            lines.end - lines.start,
+            line_ranges,
+        ) {
+            out.truncate(original_text_len);
+            line_ranges.truncate(original_ranges_len);
+            return Err(error);
+        }
+        Ok(())
+    }
+}
 
 /// Implement each supported span directly in its traversal coordinate.
 macro_rules! rope_span_read {

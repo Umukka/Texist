@@ -1,14 +1,19 @@
 //! A sum tree rope with packed anchors in each text leaf.
 
-use std::{num::NonZeroUsize, ops::Range};
+use std::{
+    io::{self, Read, Write},
+    num::NonZeroUsize,
+    ops::Range,
+};
 
 use unyk::collections::SlabPool;
 
 use crate::{
     bst::SizeIn,
     model::{
-        AbsolutePosition, BoundsSpan, Point, PositionError, ReadTextPosition, ReadTextSpan,
-        TextLength, TextPosition, TextSize, TextSpan, VisitRowStarts,
+        AbsolutePosition, BoundsSpan, FromTextReader, Point, PositionError, ReadTextPosition,
+        ReadTextSpan, Row, TextLength, TextLineCount, TextLineIndex, TextPosition, TextSize,
+        TextSpan, VisitTextLines, WriteText,
         anchor::{
             AnchorAffinity, AnchorHandle, CoincidentAnchorsHandle, PairHandle, PositionResolution,
         },
@@ -167,6 +172,58 @@ impl Default for LeafAplSumTreeRope {
     }
 }
 
+impl FromTextReader for LeafAplSumTreeRope {
+    fn try_from_reader(mut reader: impl Read) -> io::Result<Self> {
+        let mut text = String::new();
+        reader.read_to_string(&mut text)?;
+        if u32::try_from(text.len()).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "text exceeds the model's maximum size",
+            ));
+        }
+        Ok(Self::from_text(text))
+    }
+}
+
+impl WriteText for LeafAplSumTreeRope {
+    fn try_write_to(&self, mut writer: impl Write) -> io::Result<()> {
+        let mut error = None;
+        self.tree.visit(0..self.tree.leaf_count(), |_, leaf| {
+            if error.is_none() {
+                error = writer.write_all(leaf.text.as_bytes()).err();
+            }
+        });
+        error.map_or(Ok(()), Err)
+    }
+}
+
+impl TextLineCount for LeafAplSumTreeRope {
+    fn line_count(&self) -> u32 {
+        self.tree.summary().line_breaks().saturating_add(1)
+    }
+}
+
+impl VisitTextLines for LeafAplSumTreeRope {
+    fn try_read_lines_into(
+        &self,
+        lines: Range<u32>,
+        out: &mut String,
+        line_ranges: &mut Vec<Range<usize>>,
+    ) -> Result<(), PositionError> {
+        self.tree.try_read_lines_into(lines, out, line_ranges)
+    }
+}
+
+impl<U: TextUnit> TextLineIndex<U> for LeafAplSumTreeRope
+where
+    TextMetadata: SizeIn<U>,
+{
+    fn try_line_at(&self, position: AbsolutePosition<U>) -> Result<Row, PositionError> {
+        self.tree.try_line_at(position)
+    }
+}
+
 impl<U: TextUnit> PositionResolution<Point<U>, U> for LeafAplSumTreeRope
 where
     TextMetadata: SizeIn<U>,
@@ -238,23 +295,6 @@ where
 {
     fn size_in(&self) -> TextSize<U> {
         self.size_in::<U>()
-    }
-}
-
-impl<U: TextUnit> VisitRowStarts<U> for LeafAplSumTreeRope
-where
-    TextMetadata: SizeIn<U>,
-{
-    fn try_visit_row_starts(
-        &self,
-        rows: Range<u32>,
-        visit: impl FnMut(AbsolutePosition<U>),
-    ) -> Result<(), PositionError> {
-        self.tree.try_visit_row_starts(rows, visit)
-    }
-
-    fn visit_row_starts(&self, rows: Range<u32>, visit: impl FnMut(AbsolutePosition<U>)) {
-        self.visit_row_starts(rows, visit);
     }
 }
 

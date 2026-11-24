@@ -35,7 +35,7 @@ fn packed_removal_repairs_handles_and_pair_ownership() {
     assert_eq!(apl.try_resolve_anchor(before), Ok(pos(5)));
     assert_eq!(apl.try_resolve_anchor(after), Ok(pos(7)));
     assert_eq!(apl.resolve_span(pair), span(8, 20));
-    apl.delete(span(5, 9));
+    apl.delete_span(span(5, 9));
     assert_eq!(apl.try_resolve_anchor(before), Ok(pos(5)));
     for removed in [after, pair_bounds.start, pair_bounds.end] {
         assert_eq!(
@@ -80,7 +80,7 @@ fn batched_replacements_match_right_to_left_edits_at_every_boundary() {
             let mut ordered = ranges.to_vec();
             ordered.sort_unstable();
             for (a, b) in ordered.into_iter().rev() {
-                sequential.try_replace(span(a, b), length).unwrap();
+                sequential.try_replace_bounds(span(a, b), length).unwrap();
             }
             assert_eq!(batch.size(), sequential.size(), "{ranges:?}");
             for (left, right) in anchors {
@@ -107,11 +107,11 @@ fn rejected_batch_preserves_existing_anchors() {
     assert_eq!(apl.size(), TextSize::new(8));
     assert_eq!(apl.try_resolve_anchor(old), Ok(pos(5)));
     assert_eq!(
-        apl.try_replace(span(9, 9), TextSize::new(1)),
+        apl.try_replace_bounds(span(9, 9), TextSize::new(1)),
         Err(EditError::OutOfBounds)
     );
     assert_eq!(
-        apl.try_replace(span(0, 0), TextSize::new(u32::MAX)),
+        apl.try_replace_bounds(span(0, 0), TextSize::new(u32::MAX)),
         Err(EditError::SizeOverflow)
     );
     assert_eq!(apl.try_resolve_anchor(old), Ok(pos(5)));

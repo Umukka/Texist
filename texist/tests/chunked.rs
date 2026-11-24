@@ -30,7 +30,7 @@ fn edits_preserve_both_affinities_across_empty_chunks() {
         model.create_anchor(Position::new(15), Before),
     ];
 
-    model.delete(span(5, 15));
+    model.delete_span(span(5, 15));
     assert_eq!(model.chunk_count(), 4);
     for anchor in covered {
         assert_eq!(
@@ -50,7 +50,7 @@ fn edits_preserve_both_affinities_across_empty_chunks() {
 
     let bof = model.create_anchor(Position::new(0), Before);
     let eof = model.create_anchor(Position::new(13), After);
-    model.delete(span(0, 13));
+    model.delete_span(span(0, 13));
     model.insert(Position::new(0), TextSize::new(8));
     assert_eq!(model.try_resolve_anchor(bof), Ok(Position::new(0)));
     assert_eq!(model.try_resolve_anchor(eof), Ok(Position::new(8)));
@@ -75,7 +75,7 @@ fn pair_ownership_crosses_chunks_and_removes_the_other_endpoint() {
     );
     model.insert(Position::new(20), TextSize::new(3));
     assert_eq!(model.resolve_span(pair), span(10, 37));
-    model.delete(span(9, 11));
+    model.delete_span(span(9, 11));
     assert_eq!(
         model.try_resolve_anchor(bounds.start),
         Err(EditError::InvalidHandle)
@@ -87,7 +87,7 @@ fn pair_ownership_crosses_chunks_and_removes_the_other_endpoint() {
     assert_eq!(model.try_destroy_pair(pair), Err(EditError::InvalidHandle));
 
     let pair = model.create_pair(span(15, 25), PairAffinity::Outer);
-    model.delete(span(10, 30));
+    model.delete_span(span(10, 30));
     assert_eq!(model.try_destroy_pair(pair), Err(EditError::InvalidHandle));
 }
 
@@ -138,12 +138,12 @@ fn rejected_batches_preserve_state_and_large_replacements_do_not_overflow() {
         Err(EditError::OverlappingEdits)
     );
     assert_eq!(
-        model.try_replace(span(9, 9), TextSize::new(u32::MAX)),
+        model.try_replace_bounds(span(9, 9), TextSize::new(u32::MAX)),
         Err(EditError::SizeOverflow)
     );
     assert_eq!(model.try_resolve_anchor(anchor), Ok(Position::new(9)));
     model
-        .try_replace(span(1, 9), TextSize::new(u32::MAX - 1))
+        .try_replace_bounds(span(1, 9), TextSize::new(u32::MAX - 1))
         .unwrap();
     assert_eq!(
         model.try_resolve_anchor(anchor),

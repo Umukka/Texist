@@ -34,8 +34,8 @@ trait Backend: Sized {
     const NAME: &'static str;
 
     fn new(text: &str) -> Self;
-    fn replace(&mut self, range: Range<usize>, text: &str);
-    fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str);
+    fn replace(&mut self, range: Range<usize>, text: &str) -> Box<str>;
+    fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) -> Vec<Box<str>>;
     fn read(&self, range: Range<usize>) -> String;
     fn row_starts(&self, rows: Range<usize>, out: &mut Vec<usize>);
 }
@@ -47,15 +47,19 @@ fn span(range: Range<usize>) -> BoundsSpan<AbsolutePosition<CharUnit>> {
     )
 }
 
-fn replace_sumtree(rope: &mut SumTreeRope, range: Range<usize>, text: &str) {
+fn replace_sumtree(rope: &mut SumTreeRope, range: Range<usize>, text: &str) -> Box<str> {
     rope.apply_edit(TextEdit::new(
         CharUnit::position(range.start as u32),
         CharUnit::offset(i32::try_from(range.len()).expect("edit width fits i32")),
         text,
-    ));
+    ))
 }
 
-fn replace_sumtree_batch(rope: &mut SumTreeRope, ranges: &[Range<usize>], text: &str) {
+fn replace_sumtree_batch(
+    rope: &mut SumTreeRope,
+    ranges: &[Range<usize>],
+    text: &str,
+) -> Vec<Box<str>> {
     let width = ranges[0].len();
     debug_assert!(ranges.iter().all(|range| range.len() == width));
     let starts = ranges
@@ -67,18 +71,18 @@ fn replace_sumtree_batch(rope: &mut SumTreeRope, ranges: &[Range<usize>], text: 
         &starts,
         CharUnit::offset(i32::try_from(width).expect("edit width fits i32")),
         text,
-    ));
+    ))
 }
 
-fn replace_bst(rope: &mut RopeBst2D, range: Range<usize>, text: &str) {
+fn replace_bst(rope: &mut RopeBst2D, range: Range<usize>, text: &str) -> Box<str> {
     rope.apply_edit(TextEdit::new(
         CharUnit::position(range.start as u32),
         CharUnit::offset(i32::try_from(range.len()).expect("edit width fits i32")),
         text,
-    ));
+    ))
 }
 
-fn replace_bst_batch(rope: &mut RopeBst2D, ranges: &[Range<usize>], text: &str) {
+fn replace_bst_batch(rope: &mut RopeBst2D, ranges: &[Range<usize>], text: &str) -> Vec<Box<str>> {
     let width = ranges[0].len();
     debug_assert!(ranges.iter().all(|range| range.len() == width));
     let starts = ranges
@@ -90,7 +94,7 @@ fn replace_bst_batch(rope: &mut RopeBst2D, ranges: &[Range<usize>], text: &str) 
         &starts,
         CharUnit::offset(i32::try_from(width).expect("edit width fits i32")),
         text,
-    ));
+    ))
 }
 
 macro_rules! texist_backend {
@@ -102,12 +106,12 @@ macro_rules! texist_backend {
                 Self::from_text(text)
             }
 
-            fn replace(&mut self, range: Range<usize>, text: &str) {
-                ($replace)(self, range, text);
+            fn replace(&mut self, range: Range<usize>, text: &str) -> Box<str> {
+                ($replace)(self, range, text)
             }
 
-            fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) {
-                ($replace_batch)(self, ranges, text);
+            fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) -> Vec<Box<str>> {
+                ($replace_batch)(self, ranges, text)
             }
 
             fn read(&self, range: Range<usize>) -> String {
@@ -138,19 +142,31 @@ impl Backend for LineIndex {
         Self::from_text(text)
     }
 
-    fn replace(&mut self, range: Range<usize>, text: &str) {
+    fn replace(&mut self, range: Range<usize>, text: &str) -> Box<str> {
+        let deleted = self.get_range(range.start, range.len()).into_boxed_str();
         if !range.is_empty() {
             self.delete(range.start, range.len());
         }
         if !text.is_empty() {
             self.insert(range.start, text);
         }
+        deleted
     }
 
-    fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) {
+    fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) -> Vec<Box<str>> {
+        let deleted = ranges
+            .iter()
+            .map(|range| self.get_range(range.start, range.len()).into_boxed_str())
+            .collect::<Vec<_>>();
         for range in ranges.iter().rev() {
-            self.replace(range.clone(), text);
+            if !range.is_empty() {
+                self.delete(range.start, range.len());
+            }
+            if !text.is_empty() {
+                self.insert(range.start, text);
+            }
         }
+        deleted
     }
 
     fn read(&self, range: Range<usize>) -> String {
@@ -169,19 +185,31 @@ impl Backend for Rope {
         Self::from_str(text)
     }
 
-    fn replace(&mut self, range: Range<usize>, text: &str) {
+    fn replace(&mut self, range: Range<usize>, text: &str) -> Box<str> {
+        let deleted = self.slice(range.clone()).to_string().into_boxed_str();
         if !range.is_empty() {
             self.remove(range.clone());
         }
         if !text.is_empty() {
             self.insert(range.start, text);
         }
+        deleted
     }
 
-    fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) {
+    fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) -> Vec<Box<str>> {
+        let deleted = ranges
+            .iter()
+            .map(|range| self.slice(range.clone()).to_string().into_boxed_str())
+            .collect::<Vec<_>>();
         for range in ranges.iter().rev() {
-            self.replace(range.clone(), text);
+            if !range.is_empty() {
+                self.remove(range.clone());
+            }
+            if !text.is_empty() {
+                self.insert(range.start, text);
+            }
         }
+        deleted
     }
 
     fn read(&self, range: Range<usize>) -> String {
@@ -241,8 +269,12 @@ fn replay<B: Backend>(rope: &mut B, edits: &[SessionEdit<'_>]) {
     for edit in edits {
         match edit.ranges.as_ref() {
             [] => {}
-            [range] => rope.replace(range.clone(), edit.text),
-            ranges => rope.replace_batch(ranges, edit.text),
+            [range] => {
+                black_box(rope.replace(range.clone(), edit.text));
+            }
+            ranges => {
+                black_box(rope.replace_batch(ranges, edit.text));
+            }
         }
     }
 }

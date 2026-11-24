@@ -1710,6 +1710,41 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             .line_breaks()
     }
 
+    /// Return the zero-based line containing a coordinate measured in U.
+    pub fn line_at<U: TextUnit>(&self, position: u32) -> Option<u32>
+    where
+        S: LineLookup<U>,
+        S::Summary: SizeIn<U> + LineSummary,
+    {
+        if position > self.size_in::<U>() {
+            return None;
+        }
+
+        let mut preceding_breaks = 0_u32;
+        let (_, local, node) =
+            self.query_relative_with::<U>(position, NodeIndex::ROOT, |summary| {
+                preceding_breaks += summary.line_breaks()
+            });
+        if node.is_internal() {
+            // An exact subtree seam is already a valid line coordinate. Its
+            // preceding subtree summaries account for all breaks before it.
+            return Some(preceding_breaks);
+        }
+
+        let segment = unsafe { node.leaf_unchecked() };
+        let mut low = 0_u32;
+        let mut high = node.local_summary.line_breaks().saturating_add(1);
+        while low + 1 < high {
+            let middle = low + (high - low) / 2;
+            if segment.line_start(middle) <= local {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        Some(preceding_breaks + low)
+    }
+
     // Find the leaf containing a particular line break, rather than a row
     // fragment: a logical row can cross arbitrarily many leaves without breaks.
     /// Descend by subtree LF counts to locate the leaf containing a zero-based line-break ordinal.
@@ -1741,7 +1776,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     ///
     /// # Safety
     /// The handle must designate an occupied boundary slot in this tree.
-    #[inline]
+    #[inline(always)]
     pub(crate) unsafe fn live_boundary_node(&self, boundary: BoundaryHandle) -> NodeIndex {
         self.boundary_entry(boundary).node
     }
@@ -2855,7 +2890,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 
 impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// Promote the chosen occupied child subtree into its parent's slot, removing overwritten cuts.
-    #[inline]
+    #[inline(always)]
     fn replace_with_child<B: Branch>(&mut self, idx: NodeIndex) -> () {
         self.move_upwards(idx.branch::<B>(), idx);
     }

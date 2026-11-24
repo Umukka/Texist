@@ -4,9 +4,32 @@ use unyk::num::AdditiveIdentity;
 
 use crate::{
     bst::SizeIn,
-    model::unit::{ByteUnit, CharUnit, Utf16Unit},
+    model::unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
     sumtree::Summary,
 };
+
+/// Count LF bytes before a coordinate measured in U. A coordinate inside a
+/// multi-unit scalar is treated as preceding that scalar; this cannot change
+/// the count because LF is a one-byte ASCII scalar.
+pub(crate) fn line_breaks_before<U: TextUnit>(text: &str, position: u32) -> u32 {
+    let mut units = 0_u32;
+    let mut line_breaks = 0_u32;
+    for ch in text.chars() {
+        if units >= position {
+            break;
+        }
+        let mut encoded = [0; 4];
+        let width = U::try_measure_str(ch.encode_utf8(&mut encoded)).unwrap();
+        if units + width > position {
+            break;
+        }
+        units += width;
+        if ch == '\n' {
+            line_breaks += 1;
+        }
+    }
+    line_breaks
+}
 
 /// Lengths of the same text in bytes, UTF-16 code units, and Unicode scalars.
 ///

@@ -1506,28 +1506,6 @@ where
     }
 }
 
-impl<S: TextSegment + LineLookup<U>, U: TextUnit, const MAX_WEIGHT: u32>
-    crate::model::VisitRowStarts<U> for AnchorBst<S, MAX_WEIGHT>
-where
-    S::Summary: SizeIn<U> + LineSummary,
-{
-    fn try_visit_row_starts(
-        &self,
-        rows: Range<u32>,
-        visit: impl FnMut(AbsolutePosition<U>),
-    ) -> Result<(), PositionError> {
-        if rows.start > rows.end || rows.end.saturating_sub(1) > self.bst.line_breaks() {
-            return Err(PositionError::OutOfBounds);
-        }
-        AnchorBst::visit_row_starts::<U>(self, rows, visit);
-        Ok(())
-    }
-
-    fn visit_row_starts(&self, rows: Range<u32>, visit: impl FnMut(AbsolutePosition<U>)) {
-        AnchorBst::visit_row_starts::<U>(self, rows, visit);
-    }
-}
-
 impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     /// Visit a half-open range of row starts in order, including the trailing empty
     /// row when requested. Adjacent rows share descent and leaf-local scanning.

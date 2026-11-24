@@ -115,7 +115,7 @@ fn local_apl_handles_follow_splits_merges_and_snapshot_batches() {
     let inserted = "λ".repeat(1550);
     rope.try_replace(span(4096, 4096), &inserted).unwrap();
     reference
-        .try_replace(span(4096, 4096), TextSize::new(3100))
+        .try_replace_bounds(span(4096, 4096), TextSize::new(3100))
         .unwrap();
     text.insert_str(4096, &inserted);
     assert!(rope.chunk_count() > initial_chunks);
@@ -141,7 +141,7 @@ fn local_apl_handles_follow_splits_merges_and_snapshot_batches() {
     let end = text.len() - 16;
     rope.try_replace(span(16, end), "").unwrap();
     reference
-        .try_replace(span(16, end), TextSize::new(0))
+        .try_replace_bounds(span(16, end), TextSize::new(0))
         .unwrap();
     text.replace_range(16..end, "");
     check(&rope, &reference, &text);

@@ -12,6 +12,74 @@ use crate::{
 use std::ops::Range;
 
 impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
+    pub(in crate::rope) fn try_line_at<U: TextUnit>(
+        &self,
+        position: AbsolutePosition<U>,
+    ) -> Result<Row, PositionError>
+    where
+        TextMetadata: SizeIn<U>,
+    {
+        let (chunk, base, _, prefix) = self
+            .locate_with_prefix(position.raw, true, SizeIn::<U>::size_in)
+            .ok_or(PositionError::OutOfBounds)?;
+        let local = position.raw - base;
+        let line =
+            prefix
+                .line_breaks()
+                .saturating_add(super::super::text::line_breaks_before::<U>(
+                    self.get(chunk).as_ref(),
+                    local,
+                ));
+        Ok(Row::new(line))
+    }
+
+    pub(in crate::rope) fn try_read_lines_into(
+        &self,
+        lines: Range<u32>,
+        out: &mut String,
+        line_ranges: &mut Vec<Range<usize>>,
+    ) -> Result<(), PositionError> {
+        if lines.start > lines.end || lines.end > self.summary().row.saturating_add(1) {
+            return Err(PositionError::OutOfBounds);
+        }
+        if lines.is_empty() {
+            return Ok(());
+        }
+
+        let first = Row::new(lines.start);
+        let last_index = lines.end - 1;
+        let last = Row::new(last_index);
+        let start = self.try_line_start(first)?.raw;
+        let end = if last.get() == self.summary().row {
+            self.summary().size()
+        } else {
+            self.line_start_in_bounds(Row::new(last.get() + 1)).raw - 1
+        };
+
+        let original_text_len = out.len();
+        let original_ranges_len = line_ranges.len();
+        let bounds = BoundsSpan::new(
+            AbsolutePosition::<ByteUnit>::new(start),
+            AbsolutePosition::<ByteUnit>::new(end),
+        );
+        if let Err(error) = self.try_read_into(bounds, out) {
+            out.truncate(original_text_len);
+            line_ranges.truncate(original_ranges_len);
+            return Err(error);
+        }
+        if let Err(error) = crate::model::append_line_ranges(
+            &out[original_text_len..],
+            original_text_len,
+            lines.end - lines.start,
+            line_ranges,
+        ) {
+            out.truncate(original_text_len);
+            line_ranges.truncate(original_ranges_len);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(super) fn locate_split<U: TextUnit>(
         &self,
         at: u32,

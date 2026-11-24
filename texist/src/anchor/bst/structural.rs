@@ -7,17 +7,17 @@
 use std::ops::Range;
 use unyk::num::AdditiveIdentity;
 
-use super::{preserves_start_cut, AnchorBst, LeafEdit};
+use super::{AnchorBst, LeafEdit, preserves_start_cut};
 
 use crate::{
     bst::{
-        replacement_byte_len, BytePosition, EditError, LineLookup, LineSummary, SizeIn, TextSegment,
+        BytePosition, EditError, LineLookup, LineSummary, SizeIn, TextSegment, replacement_byte_len,
     },
     model::{
-        anchor::{PositionResolution, SpanResolution, StructuralEditModel},
-        unit::ByteUnit,
         BatchStructuralOffsetEditError, PositionError, StructuralOffsetEditError, TextOffset,
         TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
+        anchor::{PositionResolution, SpanResolution, StructuralEditModel},
+        unit::ByteUnit,
     },
     sumtree::{Segment, Summary},
 };
@@ -562,7 +562,7 @@ impl StructuralAnchorBst1D {
 
     /// Replaces normalized bounds using deletion followed by insertion. Both
     /// endpoints are resolved before deletion can destroy their anchor handles.
-    pub fn replace<T: TextSpan>(&mut self, span: T, new_size: TextSize<ByteUnit>)
+    pub fn replace_span<T: TextSpan>(&mut self, span: T, new_size: TextSize<ByteUnit>)
     where
         Self: SpanResolution<T, ByteUnit>,
     {
@@ -592,7 +592,7 @@ impl StructuralAnchorBst1D {
     /// anchors at the start and Before anchors at the end. A pair is destroyed
     /// if either endpoint is selected, including its other endpoint. Surviving
     /// edge anchors share one boundary after deletion. Empty deletion is a no-op.
-    pub fn delete<T: TextSpan>(&mut self, span: T)
+    pub fn delete_span<T: TextSpan>(&mut self, span: T)
     where
         Self: SpanResolution<T, ByteUnit>,
     {
