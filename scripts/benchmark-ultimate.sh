@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-crate_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+crate_dir="$repo_dir/texist"
 cd "$crate_dir"
 
-output_dir="$crate_dir/benchmarks"
+output_dir="$repo_dir/benchmarks"
 mkdir -p "$output_dir"
 
 bench_targets=(

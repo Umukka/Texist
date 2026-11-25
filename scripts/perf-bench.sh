@@ -35,7 +35,8 @@ if ! command -v perf >/dev/null 2>&1; then
   exit 1
 fi
 
-crate_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+crate_dir="$repo_dir/texist"
 manifest="$crate_dir/Cargo.toml"
 cd "$crate_dir"
 cargo bench --locked --manifest-path "$manifest" --bench "$bench" --no-run
@@ -51,7 +52,7 @@ if [[ -z $exe ]]; then
 fi
 
 slug=$(printf '%s' "$filter" | tr -cs '[:alnum:]_.-' '-')
-output_dir="$crate_dir/benchmarks/perf"
+output_dir="$repo_dir/benchmarks/perf"
 mkdir -p "$output_dir"
 output="$output_dir/$bench-$backend-$slug.txt"
 repeat=${PERF_REPEAT:-3}

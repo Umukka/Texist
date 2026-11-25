@@ -732,7 +732,7 @@ impl<T: Segment> SumTree<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rope::text::TextMetadata;
+    use crate::rope::TextMetadata;
     use std::{cell::RefCell, rc::Rc};
 
     struct Tracked {

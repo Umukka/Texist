@@ -6,7 +6,7 @@
 //! Splits use byte boundaries; typed positions select their resolution units.
 
 use crate::{
-    anchor::bst::{Anchor, AnchorBst, Pair},
+    anchor::{AnchorBst, BstAnchor as Anchor, BstAnchorPair as Pair},
     bst::{EditError, LineLookup, LineSummary, SizeIn},
     model::{
         AbsolutePosition, BatchTextEditError, BoundsSpan, Extent, FromTextReader, LineEnd,

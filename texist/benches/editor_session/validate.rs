@@ -1,6 +1,6 @@
 use super::{
     Policy,
-    backend::{Backend, ChunkedApl},
+    backend::Backend,
     replay::{Frame, Replay},
     trace::{Action, RowWindow, Trace},
 };
@@ -168,15 +168,16 @@ impl Reference {
     }
 }
 
-fn check_backend<B: Backend>(
-    state: &mut Replay<'_, B, false>,
+fn step_and_check<'a, B: Backend>(
+    state: &mut Replay<'a, B, false>,
     reference: &Reference,
     trace: &Trace,
-    action: &Action,
+    action: &'a Action,
     step: usize,
     full: bool,
     len: usize,
 ) {
+    state.step(action, step);
     let backend = &state.backend;
     assert_eq!(backend.len(), len, "{} length", B::NAME);
     assert_eq!(
@@ -272,6 +273,10 @@ fn check_backend<B: Backend>(
             B::NAME
         );
     }
+    if full {
+        // Check cached entries without warming positions the replay has yet to touch.
+        state.check_cached_positions(&reference.anchors);
+    }
 }
 
 /// Compute the editor's source row inputs with the independent reference.
@@ -343,12 +348,15 @@ pub fn prepare_row_windows(trace: &mut Trace, viewport: usize) {
         .collect();
 }
 
-pub fn validate<A: Backend, B: Backend>(trace: &Trace, policy: Policy, viewport: usize) {
+pub fn validate<A: Backend, B: Backend, C: Backend>(
+    trace: &Trace,
+    policy: Policy,
+    viewport: usize,
+) {
     let mut reference = Reference::new(trace);
     let mut texist = Replay::<A, false>::new(trace, policy, viewport);
     let mut core = Replay::<B, false>::new(trace, policy, viewport);
-    let mut chunked =
-        (!A::STORES_TEXT).then(|| Replay::<ChunkedApl, false>::new(trace, policy, viewport));
+    let mut alternate = Replay::<C, false>::new(trace, policy, viewport);
     let mut len = trace.chars;
     for (step, action) in trace.actions.iter().enumerate() {
         reference.step(trace, action);
@@ -356,22 +364,9 @@ pub fn validate<A: Backend, B: Backend>(trace: &Trace, policy: Policy, viewport:
             len = len + text.chars().count() * edits.len()
                 - edits.iter().map(|e| e.chars.len()).sum::<usize>();
         }
-        texist.step(action, step);
-        core.step(action, step);
         let full = step % 113 == 0 || step + 1 == trace.actions.len();
-        check_backend(&mut texist, &reference, trace, action, step, full, len);
-        check_backend(&mut core, &reference, trace, action, step, full, len);
-        if let Some(chunked) = &mut chunked {
-            chunked.step(action, step);
-            check_backend(chunked, &reference, trace, action, step, full, len);
-            if full {
-                chunked.check_cached_positions(&reference.anchors);
-            }
-        }
-        if full {
-            // Compare cached entries without warming any of the cold entries
-            // that the actual replay has yet to touch.
-            texist.check_cached_positions(&reference.anchors);
-        }
+        step_and_check(&mut texist, &reference, trace, action, step, full, len);
+        step_and_check(&mut core, &reference, trace, action, step, full, len);
+        step_and_check(&mut alternate, &reference, trace, action, step, full, len);
     }
 }

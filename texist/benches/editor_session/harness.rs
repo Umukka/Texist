@@ -17,7 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use backend::{Backend, ChunkedApl, Core, CursorQueries, Texist, TexistAnchor, TexistLocalAplRope};
+use backend::{
+    Backend, ChunkedApl, Core, CursorQueries, Texist, TexistAnchor, TexistAnchoredSumTree,
+};
 use criterion::{BatchSize, BenchmarkId, Criterion, PlottingBackend, Throughput};
 use replay::Replay;
 use trace::{Case, Trace};
@@ -215,13 +217,13 @@ fn profile_memory<B: Backend>(case: Case, trace: &Trace, viewport: usize) {
 
 pub fn run<const ANCHOR_ONLY: bool>() {
     if ANCHOR_ONLY {
-        run_pair::<TexistAnchor, Core<false>>("editor-session-anchor-only", true);
+        run_suite::<TexistAnchor, Core<false>, ChunkedApl>("editor-session-anchor-only");
     } else {
-        run_pair::<Texist, Core<true>>("editor-session-combined", false);
+        run_suite::<Texist, Core<true>, TexistAnchoredSumTree>("editor-session-combined");
     }
 }
 
-fn run_pair<A: Backend, B: Backend>(suite: &str, anchor_only: bool) {
+fn run_suite<A: CursorQueries, B: Backend, C: Backend>(suite: &str) {
     let args: Vec<_> = std::env::args().collect();
     let validate_only = args.iter().any(|arg| arg == "--validate");
     let memory_only = args.iter().any(|arg| arg == "--profile-memory");
@@ -229,12 +231,10 @@ fn run_pair<A: Backend, B: Backend>(suite: &str, anchor_only: bool) {
     let perf_backend = std::env::var("TEXIST_PERF_BACKEND").ok();
     let perf_filter = std::env::var("TEXIST_PERF_FILTER").ok();
     if let Some(name) = perf_backend.as_deref() {
-        let available = if anchor_only {
-            [A::NAME, B::NAME, ChunkedApl::NAME]
-        } else {
-            [A::NAME, B::NAME, TexistLocalAplRope::NAME]
-        };
-        assert!(available.contains(&name), "unknown TEXIST_PERF_BACKEND");
+        assert!(
+            [A::NAME, B::NAME, C::NAME].contains(&name),
+            "unknown TEXIST_PERF_BACKEND"
+        );
         assert!(
             !validate_only && !memory_only && !profile_only,
             "TEXIST_PERF_BACKEND is only for Criterion hardware-counter runs"
@@ -295,7 +295,7 @@ fn run_pair<A: Backend, B: Backend>(suite: &str, anchor_only: bool) {
         );
         if perf_backend.is_none() {
             eprintln!("Validating {}", case.name);
-            validate::validate::<A, B>(&trace, case.policy, viewport);
+            validate::validate::<A, B, C>(&trace, case.policy, viewport);
         }
         validated.push((case, trace));
     }
@@ -320,110 +320,56 @@ fn run_pair<A: Backend, B: Backend>(suite: &str, anchor_only: bool) {
             validated.len()
         );
     }
-    for (case, trace) in &validated {
-        let case = *case;
+    for &(case, ref trace) in &validated {
         if memory_only {
             profile_memory::<A>(case, trace, viewport);
             profile_memory::<B>(case, trace, viewport);
-            if anchor_only {
-                profile_memory::<ChunkedApl>(case, trace, viewport);
-            }
+            profile_memory::<C>(case, trace, viewport);
         }
         if profile_only {
             profile::<A>(case, trace, viewport);
             profile::<B>(case, trace, viewport);
-            if !A::STORES_TEXT {
-                profile::<ChunkedApl>(case, trace, viewport);
-            }
+            profile::<C>(case, trace, viewport);
         }
-        let resolution_profile_case =
-            should_profile_resolution(perf_backend.as_deref(), perf_filter.as_deref(), case.name);
         if let Some(criterion) = &mut criterion {
-            if backend_selected(perf_backend.as_deref(), A::NAME) {
-                bench::<A>(criterion, suite, case, trace, viewport);
-            }
-            if backend_selected(perf_backend.as_deref(), B::NAME) {
-                bench::<B>(criterion, suite, case, trace, viewport);
-            }
-            if !A::STORES_TEXT && backend_selected(perf_backend.as_deref(), ChunkedApl::NAME) {
-                bench::<ChunkedApl>(criterion, suite, case, trace, viewport);
-            }
-            if matches!(
-                case.name,
-                "coding_small" | "structural_medium" | "navigation_large"
-            ) {
-                if backend_selected(perf_backend.as_deref(), A::NAME) {
-                    startup::<A>(criterion, suite, case, trace, viewport);
-                }
-                if backend_selected(perf_backend.as_deref(), B::NAME) {
-                    startup::<B>(criterion, suite, case, trace, viewport);
-                }
-                if !A::STORES_TEXT && backend_selected(perf_backend.as_deref(), ChunkedApl::NAME) {
-                    startup::<ChunkedApl>(criterion, suite, case, trace, viewport);
-                }
-            }
-            if resolution_profile_case {
-                if backend_selected(perf_backend.as_deref(), A::NAME) {
-                    resolve_features::<A>(criterion, suite, trace);
-                }
-                if backend_selected(perf_backend.as_deref(), B::NAME) {
-                    resolve_features::<B>(criterion, suite, trace);
-                }
-                if !A::STORES_TEXT && backend_selected(perf_backend.as_deref(), ChunkedApl::NAME) {
-                    resolve_features::<ChunkedApl>(criterion, suite, trace);
-                }
-            }
-            if matches!(case.name, "structural_medium" | "navigation_large") {
-                if anchor_only && backend_selected(perf_backend.as_deref(), TexistAnchor::NAME) {
-                    bench_cursor_queries::<TexistAnchor>(criterion, suite, case, trace);
-                } else if !anchor_only && backend_selected(perf_backend.as_deref(), Texist::NAME) {
-                    bench_cursor_queries::<Texist>(criterion, suite, case, trace);
-                }
-            }
-        }
-    }
-    if !anchor_only {
-        for (case, trace) in &validated {
-            let case = *case;
-            let resolution_profile_case = should_profile_resolution(
-                perf_backend.as_deref(),
-                perf_filter.as_deref(),
-                case.name,
-            );
-            if perf_backend.is_none() {
-                eprintln!(
-                    "Validating {} with sumtree / leaf-local APL rope",
-                    case.name
-                );
-                validate::validate::<TexistLocalAplRope, B>(trace, case.policy, viewport);
-            }
-            if memory_only {
-                profile_memory::<TexistLocalAplRope>(case, trace, viewport);
-            }
-            if profile_only {
-                profile::<TexistLocalAplRope>(case, trace, viewport);
-            }
-            if let Some(criterion) = &mut criterion {
-                if backend_selected(perf_backend.as_deref(), TexistLocalAplRope::NAME) {
-                    bench::<TexistLocalAplRope>(criterion, suite, case, trace, viewport);
-                }
-                if matches!(
-                    case.name,
-                    "coding_small" | "structural_medium" | "navigation_large"
-                ) && backend_selected(perf_backend.as_deref(), TexistLocalAplRope::NAME)
-                {
-                    startup::<TexistLocalAplRope>(criterion, suite, case, trace, viewport);
-                }
-                if resolution_profile_case
-                    && backend_selected(perf_backend.as_deref(), TexistLocalAplRope::NAME)
-                {
-                    resolve_features::<TexistLocalAplRope>(criterion, suite, trace);
-                }
+            let backend = perf_backend.as_deref();
+            let resolve = should_profile_resolution(backend, perf_filter.as_deref(), case.name);
+            bench_backend::<A>(criterion, suite, case, trace, viewport, backend, resolve);
+            bench_backend::<B>(criterion, suite, case, trace, viewport, backend, resolve);
+            bench_backend::<C>(criterion, suite, case, trace, viewport, backend, resolve);
+            if matches!(case.name, "structural_medium" | "navigation_large")
+                && backend_selected(backend, A::NAME)
+            {
+                bench_cursor_queries::<A>(criterion, suite, case, trace);
             }
         }
     }
     if let Some(criterion) = &mut criterion {
         criterion.final_summary();
+    }
+}
+
+fn bench_backend<B: Backend>(
+    criterion: &mut Criterion,
+    suite: &str,
+    case: Case,
+    trace: &Trace,
+    viewport: usize,
+    backend: Option<&str>,
+    resolve: bool,
+) {
+    if !backend_selected(backend, B::NAME) {
+        return;
+    }
+    bench::<B>(criterion, suite, case, trace, viewport);
+    if matches!(
+        case.name,
+        "coding_small" | "structural_medium" | "navigation_large"
+    ) {
+        startup::<B>(criterion, suite, case, trace, viewport);
+    }
+    if resolve {
+        resolve_features::<B>(criterion, suite, trace);
     }
 }
 

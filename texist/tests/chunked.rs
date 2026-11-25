@@ -1,5 +1,5 @@
 use texist::{
-    anchor::capl::{Anchor, ChunkedApl, EditError},
+    anchor::{ChunkedApl, ChunkedAplAnchor as Anchor, ChunkedAplEditError as EditError},
     model::{
         AbsolutePosition, BoundsSpan, SpanSliceBatch, TextSize,
         anchor::{

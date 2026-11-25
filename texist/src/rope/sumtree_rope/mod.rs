@@ -1,6 +1,7 @@
 //! UTF-8 rope backed by a sum tree of adaptive text chunks.
 
-use super::{sumtree_storage::RopeChunk, text::TextMetadata};
+use super::{ChunkCounts, RopeRows, SumTreeSegment, TextMetadata};
+
 use crate::{
     bst::{EditError, SizeIn},
     model::{
@@ -11,7 +12,7 @@ use crate::{
         anchor::PositionResolution,
         unit::{ByteUnit, CharUnit, TextUnit},
     },
-    sumtree::SumTree,
+    sumtree::{Segment, SumTree},
 };
 use std::{
     io::{self, Read, Write},
@@ -26,27 +27,31 @@ pub const MAX_LEAF_WEIGHT: usize = 4096;
 /// A leaf smaller than this many bytes is eligible to merge.
 pub const MIN_LEAF_WEIGHT: usize = MAX_LEAF_WEIGHT / 4;
 
-/// UTF-8 text indexed by a sum tree.
-pub struct SumTreeRope {
-    pub(super) index: SumTree<RopeChunk>,
+/// UTF-8 text indexed by a sum tree of segments.
+///
+/// Use [`SumTreeRope1D`] or [`SumTreeRope2D`] for the built-in segments.
+/// Custom segments use [`ChunkCounts`] and expose their text through
+/// `AsRef<str>`, `AsMut<String>`, and `From<String>`.
+pub struct SumTreeRope<S: Segment> {
+    pub(super) index: SumTree<S>,
 }
 
-impl SumTreeRope {
+/// A sum tree rope with byte, scalar, and UTF-16 coordinates.
+pub type SumTreeRope1D = SumTreeRope<SumTreeSegment<()>>;
+/// A sum tree rope that also indexes lines.
+pub type SumTreeRope2D = SumTreeRope<SumTreeSegment<u32>>;
+
+impl<R: RopeRows, S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String>>
+    SumTreeRope<S>
+{
     pub fn from_text(text: impl Into<String>) -> Self {
         Self {
-            index: SumTree::<RopeChunk>::from_text(text),
+            index: SumTree::<S>::from_text(text),
         }
     }
 
     pub fn chunk_count(&self) -> usize {
         self.index.chunk_count()
-    }
-
-    pub fn try_line_start(
-        &self,
-        row: Row,
-    ) -> Result<AbsolutePosition<crate::model::unit::ByteUnit>, EditError> {
-        self.index.try_line_start(row)
     }
 
     pub fn size_in<U: TextUnit>(&self) -> TextSize<U>
@@ -86,6 +91,15 @@ impl SumTreeRope {
     {
         self.index.try_insert(at, text)
     }
+}
+
+impl<S: Segment<Summary = ChunkCounts> + AsRef<str>> SumTreeRope<S> {
+    pub fn try_line_start(
+        &self,
+        row: Row,
+    ) -> Result<AbsolutePosition<crate::model::unit::ByteUnit>, EditError> {
+        self.index.try_line_start(row)
+    }
 
     pub fn visit_row_starts<U: TextUnit>(
         &self,
@@ -100,7 +114,9 @@ impl SumTreeRope {
     }
 }
 
-impl FromTextReader for SumTreeRope {
+impl<R: RopeRows, S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String>>
+    FromTextReader for SumTreeRope<S>
+{
     fn try_from_reader(mut reader: impl Read) -> io::Result<Self> {
         let mut text = String::new();
         reader.read_to_string(&mut text)?;
@@ -114,25 +130,27 @@ impl FromTextReader for SumTreeRope {
     }
 }
 
-impl WriteText for SumTreeRope {
+impl<R: RopeRows, S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String>>
+    WriteText for SumTreeRope<S>
+{
     fn try_write_to(&self, mut writer: impl Write) -> io::Result<()> {
         let mut error = None;
         self.index.visit(0..self.index.leaf_count(), |_, chunk| {
             if error.is_none() {
-                error = writer.write_all(chunk.text.as_bytes()).err();
+                error = writer.write_all(chunk.as_ref().as_bytes()).err();
             }
         });
         error.map_or(Ok(()), Err)
     }
 }
 
-impl TextLineCount for SumTreeRope {
+impl<S: Segment<Summary = ChunkCounts> + AsRef<str>> TextLineCount for SumTreeRope<S> {
     fn line_count(&self) -> u32 {
         self.index.summary().line_breaks().saturating_add(1)
     }
 }
 
-impl VisitTextLines for SumTreeRope {
+impl<S: Segment<Summary = ChunkCounts> + AsRef<str>> VisitTextLines for SumTreeRope<S> {
     fn try_read_lines_into(
         &self,
         lines: Range<u32>,
@@ -143,7 +161,8 @@ impl VisitTextLines for SumTreeRope {
     }
 }
 
-impl<U: TextUnit> TextLineIndex<U> for SumTreeRope
+impl<S: Segment<Summary = ChunkCounts> + AsRef<str>, U: TextUnit> TextLineIndex<U>
+    for SumTreeRope<S>
 where
     TextMetadata: SizeIn<U>,
 {
@@ -152,7 +171,11 @@ where
     }
 }
 
-impl<U: TextUnit> PositionResolution<AbsolutePosition<ByteUnit>, U> for SumTreeRope
+impl<
+    R: RopeRows,
+    S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String>,
+    U: TextUnit,
+> PositionResolution<AbsolutePosition<ByteUnit>, U> for SumTreeRope<S>
 where
     TextMetadata: SizeIn<U>,
 {
@@ -177,7 +200,9 @@ where
     }
 }
 
-impl PositionResolution<AbsolutePosition<CharUnit>, CharUnit> for SumTreeRope {
+impl<R: RopeRows, S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String>>
+    PositionResolution<AbsolutePosition<CharUnit>, CharUnit> for SumTreeRope<S>
+{
     fn try_resolve_position(
         &self,
         position: AbsolutePosition<CharUnit>,
@@ -196,7 +221,11 @@ impl PositionResolution<AbsolutePosition<CharUnit>, CharUnit> for SumTreeRope {
     }
 }
 
-impl<U: TextUnit> TextLength<U> for SumTreeRope
+impl<
+    R: RopeRows,
+    S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String>,
+    U: TextUnit,
+> TextLength<U> for SumTreeRope<S>
 where
     TextMetadata: SizeIn<U>,
 {
@@ -205,7 +234,11 @@ where
     }
 }
 
-impl<U: TextUnit> EditText<U> for SumTreeRope
+impl<
+    R: RopeRows,
+    S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String>,
+    U: TextUnit,
+> EditText<U> for SumTreeRope<S>
 where
     TextMetadata: SizeIn<U>,
 {
@@ -251,13 +284,19 @@ where
     }
 }
 
-impl Default for SumTreeRope {
+impl<R: RopeRows, S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String>>
+    Default for SumTreeRope<S>
+{
     fn default() -> Self {
         Self::from_text("")
     }
 }
 
-impl<U: TextUnit> ReadTextPosition<AbsolutePosition<U>, U> for SumTreeRope
+impl<
+    R: RopeRows,
+    S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String>,
+    U: TextUnit,
+> ReadTextPosition<AbsolutePosition<U>, U> for SumTreeRope<S>
 where
     TextMetadata: SizeIn<U>,
 {
@@ -270,7 +309,11 @@ where
     }
 }
 
-impl<U: TextUnit> ReadTextSpan<BoundsSpan<AbsolutePosition<U>>> for SumTreeRope
+impl<
+    R: RopeRows,
+    S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String>,
+    U: TextUnit,
+> ReadTextSpan<BoundsSpan<AbsolutePosition<U>>> for SumTreeRope<S>
 where
     TextMetadata: SizeIn<U>,
 {
@@ -290,7 +333,7 @@ where
     }
 }
 
-impl ReadTextSpan<Row> for SumTreeRope {
+impl<S: Segment<Summary = ChunkCounts> + AsRef<str>> ReadTextSpan<Row> for SumTreeRope<S> {
     fn read_span(&self, row: Row) -> String {
         self.index.read_span(row)
     }
@@ -303,7 +346,8 @@ impl ReadTextSpan<Row> for SumTreeRope {
     }
 }
 
-impl<U: TextUnit> ReadTextSpan<Point<U>> for SumTreeRope
+impl<S: Segment<Summary = ChunkCounts> + AsRef<str>, U: TextUnit> ReadTextSpan<Point<U>>
+    for SumTreeRope<S>
 where
     TextMetadata: SizeIn<U>,
 {

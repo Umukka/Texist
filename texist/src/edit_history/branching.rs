@@ -7,7 +7,7 @@ use unyk::collections::{SlabPool, SmallVec};
 /// Undo moves to a node's parent. Recording always creates a new child and
 /// preserves existing continuations, so the history branches instead of
 /// discarding redo paths. Nodes and their nonzero pool indices are private;
-/// callers select redo branches by index in [`Self::redo_choices`].
+/// callers select redo branches by index with [`Self::redo`].
 #[derive(Default)]
 pub struct BranchingEditHistory {
     nodes: SlabPool<EditNode>,

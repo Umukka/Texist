@@ -1,6 +1,6 @@
 # Boundary Subdivision Tree
 
-*Design and implementation specification for Texist 0.6.0*
+*Design and implementation specification*
 
 ## Abstract
 
@@ -17,9 +17,9 @@ The same core supports a structural anchor model and a UTF-8 rope with anchors.
 ## 1. Scope and terminology
 
 This document specifies the abstract representation, then describes Texist's
-layout and algorithms. The generic tree is in [`src/bst/mod.rs`](../src/bst/mod.rs).
+layout and algorithms. The generic tree is in [`src/bst/mod.rs`](../../texist/src/bst/mod.rs).
 The ownership and edit policy for anchors is in
-[`src/anchor/bst/mod.rs`](../src/anchor/bst/mod.rs). Structural and rope segments
+[`src/anchor/bst/mod.rs`](../../texist/src/anchor/bst/mod.rs). Structural and rope segments
 supply different interpretations of the same tree.
 
 | Term | Meaning |
@@ -555,10 +555,10 @@ them. Builds with `panic = "abort"` can use the internal unchecked paths.
 
 ## 10. Validation and empirical scope
 
-The BST tests in [`src/bst/mod.rs`](../src/bst/mod.rs) include a recursive
+The BST tests in [`src/bst/mod.rs`](../../texist/src/bst/mod.rs) include a recursive
 invariant checker for heights, subtree summaries, prefix sizes, boundary
 locations, and in-order cut coordinates. The integration tests under
-[`tests/`](../tests/) exercise the model and rope behavior, including
+[`tests/`](../../texist/tests/) exercise the model and rope behavior, including
 ownership and segment lifetime. These checks exercise implementation
 properties alongside the local preservation arguments above.
 
@@ -566,7 +566,7 @@ The editor-session benchmarks measure the cost of using the BST through the
 anchor and rope models. The rope target includes text edits and line indexing.
 The anchor target uses supplied viewport row starts and compares the structural
 BST, editor-core, and chunked APL. Chunked APL maintains local absolute
-positions and derives chunk bases with a Fenwick index. [Benchmark protocol](../BENCHMARKS.md)
+positions and derives chunk bases with a Fenwick index. [Benchmark protocol](../benchmarks/methodology.md)
 
 Replays include edit maintenance, deferred position resolution, and viewport
 reuse. Setup and uncached feature resolution have their own measurements.
@@ -574,4 +574,4 @@ The dense navigation results show how the BST's edit cost compares with
 models that update stored offsets, while the uncached measurements expose the
 cost of reading BST contributor summaries. The anchor-density sweep keeps
 the document and navigation schedule fixed as the number of retained anchors
-changes. [Benchmark results](../README.md#benchmarks)
+changes. [Benchmark results](../benchmarks/results/README.md)

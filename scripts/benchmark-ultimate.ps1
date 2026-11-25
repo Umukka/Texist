@@ -1,7 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
-$crateDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$outputDir = Join-Path $crateDir 'benchmarks'
+$repoDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$crateDir = Join-Path $repoDir 'texist'
+$outputDir = Join-Path $repoDir 'benchmarks'
 $null = New-Item -ItemType Directory -Force -Path $outputDir
 $benchTargets = @(
     '--bench', 'editor-session-rope-only',

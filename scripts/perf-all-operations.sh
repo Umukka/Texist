@@ -24,7 +24,7 @@ case "$selection" in
 esac
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-crate_dir=$(cd "$script_dir/.." && pwd)
+crate_dir=$(cd "$script_dir/../texist" && pwd)
 cd "$crate_dir"
 
 if ! command -v perf >/dev/null 2>&1; then
@@ -71,44 +71,33 @@ session_cases=(
 standard_cases=(coding_small structural_medium navigation_large)
 resolution_cases=(structural_medium navigation_large density_100 density_1000 density_10000)
 
-if [[ $selection == all || $selection == editor-session-combined ]]; then
-  cargo bench --locked --manifest-path Cargo.toml --bench editor-session-combined --no-run
-  backends=(texist_rope_bst texist_sumtree_local_apl editor_core)
+run_session_suite() {
+  local suite=$1 case_name backend
+  shift
+
+  cargo bench --locked --manifest-path Cargo.toml --bench "$suite" --no-run
   for case_name in "${session_cases[@]}"; do
-    for backend in "${backends[@]}"; do
-      run_case editor-session-combined "$backend" "editor-session-combined/$case_name/$backend" "$case_name"
+    for backend in "$@"; do
+      run_case "$suite" "$backend" "$suite/$case_name/$backend" "$case_name"
     done
   done
   for case_name in "${standard_cases[@]}"; do
-    for backend in "${backends[@]}"; do
-      run_case editor-session-combined "$backend" "editor-session-combined_setup/$case_name/$backend" "$case_name"
+    for backend in "$@"; do
+      run_case "$suite" "$backend" "${suite}_setup/$case_name/$backend" "$case_name"
     done
   done
   for case_name in "${resolution_cases[@]}"; do
-    for backend in "${backends[@]}"; do
-      run_case editor-session-combined "$backend" \
-        "editor-session-combined_uncached_feature_resolution/$backend" "$case_name" "$case_name"
+    for backend in "$@"; do
+      run_case "$suite" "$backend" \
+        "${suite}_uncached_feature_resolution/$backend" "$case_name" "$case_name"
     done
   done
+}
+
+if [[ $selection == all || $selection == editor-session-combined ]]; then
+  run_session_suite editor-session-combined texist_rope_bst texist_anchored_sumtree editor_core
 fi
 
 if [[ $selection == all || $selection == editor-session-anchor-only ]]; then
-  cargo bench --locked --manifest-path Cargo.toml --bench editor-session-anchor-only --no-run
-  backends=(texist_anchor_bst texist_chunked_apl editor_core)
-  for case_name in "${session_cases[@]}"; do
-    for backend in "${backends[@]}"; do
-      run_case editor-session-anchor-only "$backend" "editor-session-anchor-only/$case_name/$backend" "$case_name"
-    done
-  done
-  for case_name in "${standard_cases[@]}"; do
-    for backend in "${backends[@]}"; do
-      run_case editor-session-anchor-only "$backend" "editor-session-anchor-only_setup/$case_name/$backend" "$case_name"
-    done
-  done
-  for case_name in "${resolution_cases[@]}"; do
-    for backend in "${backends[@]}"; do
-      run_case editor-session-anchor-only "$backend" \
-        "editor-session-anchor-only_uncached_feature_resolution/$backend" "$case_name" "$case_name"
-    done
-  done
+  run_session_suite editor-session-anchor-only texist_anchor_bst texist_chunked_apl editor_core
 fi

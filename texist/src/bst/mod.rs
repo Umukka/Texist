@@ -3883,10 +3883,7 @@ impl Branch for Left {
 #[cfg(test)]
 mod tests {
     use super::{BoundaryHandle, Bst, Left, NodeIndex, Right, Segment, Summary};
-    use crate::{
-        anchor::bst::structural::StructuralSegment1D, model::unit::ByteUnit,
-        rope::bst::segment::RopeSegment1D,
-    };
+    use crate::{anchor::StructuralSegment1D, model::unit::ByteUnit, rope::RopeSegment1D};
     use std::{
         collections::{HashMap, HashSet},
         mem::MaybeUninit,
@@ -4228,7 +4225,7 @@ mod tests {
     fn boundary_resolves_in_each_unit_after_an_earlier_edit() {
         use crate::{
             model::unit::{CharUnit, Utf16Unit},
-            rope::bst::segment::RopeSegment2D,
+            rope::RopeSegment2D,
         };
 
         let parts = ["a🙂", "b\n", "猫c", "d\n", "é", "😀f", "g", "h"];

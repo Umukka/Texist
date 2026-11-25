@@ -2,6 +2,7 @@
 
 use std::{
     io::{self, Read, Write},
+    marker::PhantomData,
     num::NonZeroUsize,
     ops::Range,
 };
@@ -23,7 +24,7 @@ use crate::{
 };
 
 use super::{
-    sumtree_storage::{ChunkCounts, RopeChunk, edit::split_text},
+    sumtree_storage::{ChunkCounts, RopeRows, edit::split_text},
     text::TextMetadata,
 };
 
@@ -35,16 +36,25 @@ pub const MAX_LEAF_BYTES: usize = 2048;
 
 /// A rope with packed anchors in each text leaf.
 ///
+/// Use [`AnchoredSumTreeRope1D`] for offset coordinates or
+/// [`AnchoredSumTreeRope2D`] for offset coordinates and line indexing.
+///
 /// Each public handle records a stable leaf identity and a dense entry index.
 /// Handles survive migration between leaves and may be reused after destruction.
-pub struct LeafAplSumTreeRope {
-    tree: SumTree<Leaf>,
+pub struct AnchoredSumTreeRope<R: RopeRows> {
+    tree: SumTree<Leaf<R>>,
     slots: SlabPool<LeafAnchors>,
     anchors: SlabPool<AnchorEntry>,
     pairs: SlabPool<BoundsSpan<Anchor>>,
 }
 
-struct Leaf {
+/// A rope with anchors and byte, scalar, and UTF-16 coordinates.
+pub type AnchoredSumTreeRope1D = AnchoredSumTreeRope<()>;
+/// A rope with anchors that also indexes lines.
+pub type AnchoredSumTreeRope2D = AnchoredSumTreeRope<u32>;
+
+struct Leaf<R> {
+    rows: PhantomData<R>,
     text: String,
     slot: usize,
 }
@@ -72,16 +82,16 @@ impl LeafAnchors {
     }
 }
 
-impl AsRef<str> for Leaf {
+impl<R> AsRef<str> for Leaf<R> {
     fn as_ref(&self) -> &str {
         &self.text
     }
 }
 
-impl Segment for Leaf {
-    type Summary = ChunkCounts;
+impl<R: RopeRows> Segment for Leaf<R> {
+    type Summary = ChunkCounts<R>;
 
-    fn summary(&self) -> ChunkCounts {
+    fn summary(&self) -> ChunkCounts<R> {
         ChunkCounts::from_text(&self.text)
     }
 }
@@ -118,7 +128,7 @@ pub struct CoincidentAnchors(u32);
 
 impl CoincidentAnchorsHandle for CoincidentAnchors {}
 
-impl LeafAplSumTreeRope {
+impl<R: RopeRows> AnchoredSumTreeRope<R> {
     pub fn from_text(text: impl Into<String>) -> Self {
         let text = text.into();
         assert!(u32::try_from(text.len()).is_ok(), "text size overflow");
@@ -126,9 +136,13 @@ impl LeafAplSumTreeRope {
         let tree = SumTree::new(
             split_text(text, MAX_LEAF_BYTES)
                 .into_iter()
-                .map(|RopeChunk { text }| {
+                .map(|text| {
                     let slot = slots.acquire(LeafAnchors::default());
-                    Leaf { text, slot }
+                    Leaf {
+                        text,
+                        slot,
+                        rows: PhantomData,
+                    }
                 })
                 .collect(),
         );
@@ -153,7 +167,8 @@ impl LeafAplSumTreeRope {
     pub fn chunk_count(&self) -> usize {
         self.tree.leaf_count()
     }
-
+}
+impl AnchoredSumTreeRope2D {
     pub fn visit_row_starts<U: TextUnit>(
         &self,
         rows: Range<u32>,
@@ -166,13 +181,14 @@ impl LeafAplSumTreeRope {
             .expect("invalid row range");
     }
 }
-impl Default for LeafAplSumTreeRope {
+
+impl<R: RopeRows> Default for AnchoredSumTreeRope<R> {
     fn default() -> Self {
         Self::from_text("")
     }
 }
 
-impl FromTextReader for LeafAplSumTreeRope {
+impl<R: RopeRows> FromTextReader for AnchoredSumTreeRope<R> {
     fn try_from_reader(mut reader: impl Read) -> io::Result<Self> {
         let mut text = String::new();
         reader.read_to_string(&mut text)?;
@@ -186,7 +202,7 @@ impl FromTextReader for LeafAplSumTreeRope {
     }
 }
 
-impl WriteText for LeafAplSumTreeRope {
+impl<R: RopeRows> WriteText for AnchoredSumTreeRope<R> {
     fn try_write_to(&self, mut writer: impl Write) -> io::Result<()> {
         let mut error = None;
         self.tree.visit(0..self.tree.leaf_count(), |_, leaf| {
@@ -198,13 +214,13 @@ impl WriteText for LeafAplSumTreeRope {
     }
 }
 
-impl TextLineCount for LeafAplSumTreeRope {
+impl TextLineCount for AnchoredSumTreeRope2D {
     fn line_count(&self) -> u32 {
         self.tree.summary().line_breaks().saturating_add(1)
     }
 }
 
-impl VisitTextLines for LeafAplSumTreeRope {
+impl VisitTextLines for AnchoredSumTreeRope2D {
     fn try_read_lines_into(
         &self,
         lines: Range<u32>,
@@ -215,7 +231,7 @@ impl VisitTextLines for LeafAplSumTreeRope {
     }
 }
 
-impl<U: TextUnit> TextLineIndex<U> for LeafAplSumTreeRope
+impl<U: TextUnit> TextLineIndex<U> for AnchoredSumTreeRope2D
 where
     TextMetadata: SizeIn<U>,
 {
@@ -224,7 +240,7 @@ where
     }
 }
 
-impl<U: TextUnit> PositionResolution<Point<U>, U> for LeafAplSumTreeRope
+impl<U: TextUnit> PositionResolution<Point<U>, U> for AnchoredSumTreeRope2D
 where
     TextMetadata: SizeIn<U>,
 {
@@ -237,7 +253,7 @@ where
     }
 }
 
-impl<U: TextUnit> PositionResolution<AbsolutePosition<U>, U> for LeafAplSumTreeRope
+impl<R: RopeRows, U: TextUnit> PositionResolution<AbsolutePosition<U>, U> for AnchoredSumTreeRope<R>
 where
     TextMetadata: SizeIn<U>,
 {
@@ -259,7 +275,7 @@ where
     }
 }
 
-impl<U: TextUnit> ReadTextPosition<AbsolutePosition<U>, U> for LeafAplSumTreeRope
+impl<R: RopeRows, U: TextUnit> ReadTextPosition<AbsolutePosition<U>, U> for AnchoredSumTreeRope<R>
 where
     TextMetadata: SizeIn<U>,
 {
@@ -272,9 +288,9 @@ where
     }
 }
 
-impl<S: TextSpan> ReadTextSpan<S> for LeafAplSumTreeRope
+impl<R: RopeRows, S: TextSpan> ReadTextSpan<S> for AnchoredSumTreeRope<R>
 where
-    SumTree<Leaf>: ReadTextSpan<S>,
+    SumTree<Leaf<R>>: ReadTextSpan<S>,
 {
     fn read_span(&self, span: S) -> String {
         self.tree.read_span(span)
@@ -289,7 +305,7 @@ where
     }
 }
 
-impl<U: TextUnit> TextLength<U> for LeafAplSumTreeRope
+impl<R: RopeRows, U: TextUnit> TextLength<U> for AnchoredSumTreeRope<R>
 where
     TextMetadata: SizeIn<U>,
 {

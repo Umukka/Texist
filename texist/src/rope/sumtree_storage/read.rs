@@ -1,6 +1,6 @@
 //! Read UTF-8 and translate positions and rows through the sum tree.
 
-use super::{ChunkCounts, TextMetadata};
+use super::{ChunkCounts, RopeRows, TextMetadata};
 use crate::{
     bst::{EditError, SizeIn},
     model::{
@@ -80,83 +80,6 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
         Ok(())
     }
 
-    pub(super) fn locate_split<U: TextUnit>(
-        &self,
-        at: u32,
-        right: bool,
-    ) -> Result<Location, EditError>
-    where
-        TextMetadata: SizeIn<U>,
-    {
-        let (chunk, measured, rank, prefix) = self
-            .locate_with_prefix(at, right, SizeIn::<U>::size_in)
-            .ok_or(EditError::OutOfBounds)?;
-        let byte = U::try_byte_position_in(self.get(chunk).as_ref(), at - measured)
-            .ok_or(EditError::InvalidSplit)?;
-        Ok(Location {
-            chunk,
-            byte,
-            rank,
-            prefix,
-        })
-    }
-
-    pub(super) fn locate_end<U: TextUnit>(
-        &self,
-        first: &Location,
-        start: u32,
-        end: u32,
-    ) -> Result<Location, EditError>
-    where
-        TextMetadata: SizeIn<U>,
-    {
-        let chunk_end = SizeIn::<U>::size_in(&first.prefix)
-            + SizeIn::<U>::size_in(self.leaf_summary(first.chunk));
-        if end <= chunk_end {
-            let text = self.get(first.chunk).as_ref();
-            let width = U::try_byte_position_in(&text[first.byte as usize..], end - start)
-                .ok_or(EditError::InvalidSplit)?;
-            return Ok(Location {
-                byte: first.byte + width,
-                ..first.clone()
-            });
-        }
-        let mut cursor = self.cursor_from_leaf(
-            first.chunk,
-            SizeIn::<U>::size_in(&first.prefix),
-            first.rank,
-            first.prefix.clone(),
-            SizeIn::<U>::size_in,
-        );
-        let (chunk, local, rank) = cursor
-            .seek_with_rank(end, false)
-            .ok_or(EditError::OutOfBounds)?;
-        let byte = U::try_byte_position_in(self.get(chunk).as_ref(), local)
-            .ok_or(EditError::InvalidSplit)?;
-        Ok(Location {
-            chunk,
-            byte,
-            rank,
-            prefix: cursor.prefix_summary().clone(),
-        })
-    }
-
-    pub(in crate::rope) fn leaf_byte_position<U: TextUnit>(
-        &self,
-        at: AbsolutePosition<U>,
-        prefer_right: bool,
-    ) -> Result<(LeafIndex, u32), EditError>
-    where
-        TextMetadata: SizeIn<U>,
-    {
-        let (leaf, prefix) = self
-            .locate(at.raw, prefer_right, SizeIn::<U>::size_in)
-            .ok_or(EditError::OutOfBounds)?;
-        let byte = U::try_byte_position_in(self.get(leaf).as_ref(), at.raw - prefix)
-            .ok_or(EditError::InvalidSplit)?;
-        Ok((leaf, byte))
-    }
-
     /// Byte position at the start of a zero-based LF-delimited row.
     pub(in crate::rope) fn try_line_start(
         &self,
@@ -215,20 +138,6 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
             row.start,
             AbsolutePosition::new(row.start.raw + point.col.raw),
         ))
-    }
-
-    pub(in crate::rope) fn try_units_at_byte<U: TextUnit>(
-        &self,
-        byte: u32,
-    ) -> Result<AbsolutePosition<U>, PositionError>
-    where
-        TextMetadata: SizeIn<U>,
-    {
-        let (chunk, base, _, prefix) = self
-            .locate_with_prefix(byte, true, Summary::size)
-            .ok_or(PositionError::OutOfBounds)?;
-        let local = self.try_units_in_chunk::<U>(chunk, byte - base)?;
-        Ok(AbsolutePosition::new(SizeIn::<U>::size_in(&prefix) + local))
     }
 
     fn visit_row_starts_in_bounds<U: TextUnit>(
@@ -307,6 +216,137 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
         AbsolutePosition::new(prefix.size() + local as u32)
     }
 
+    pub(in crate::rope) fn row_bounds_in<U: TextUnit>(
+        &self,
+        row: Row,
+    ) -> BoundsSpan<AbsolutePosition<U>>
+    where
+        TextMetadata: SizeIn<U>,
+    {
+        let bounds = self.row_bounds(row);
+        self.units_at_byte_pair(bounds.start.raw, bounds.end.raw)
+    }
+
+    fn row_bounds_in_bounds<U: TextUnit>(&self, row: Row) -> BoundsSpan<AbsolutePosition<U>>
+    where
+        TextMetadata: SizeIn<U>,
+    {
+        let start = self.line_start_in_bounds(row);
+        let bounds = self.row_bounds_from_start(row, start);
+        self.units_at_byte_pair(bounds.start.raw, bounds.end.raw)
+    }
+
+    pub(in crate::rope) fn point_bounds<U: TextUnit>(
+        &self,
+        point: Point<U>,
+    ) -> BoundsSpan<AbsolutePosition<U>>
+    where
+        TextMetadata: SizeIn<U>,
+    {
+        let row = self.row_bounds_in(point.row);
+        assert!(
+            point.col.raw <= row.end.raw - row.start.raw,
+            "column out of bounds"
+        );
+        BoundsSpan::new(
+            row.start,
+            AbsolutePosition::new(row.start.raw + point.col.raw),
+        )
+    }
+}
+
+impl<R: RopeRows, L: Segment<Summary = ChunkCounts<R>> + AsRef<str>> SumTree<L> {
+    pub(super) fn locate_split<U: TextUnit>(
+        &self,
+        at: u32,
+        right: bool,
+    ) -> Result<Location<R>, EditError>
+    where
+        TextMetadata: SizeIn<U>,
+    {
+        let (chunk, measured, rank, prefix) = self
+            .locate_with_prefix(at, right, SizeIn::<U>::size_in)
+            .ok_or(EditError::OutOfBounds)?;
+        let byte = U::try_byte_position_in(self.get(chunk).as_ref(), at - measured)
+            .ok_or(EditError::InvalidSplit)?;
+        Ok(Location {
+            chunk,
+            byte,
+            rank,
+            prefix,
+        })
+    }
+
+    pub(super) fn locate_end<U: TextUnit>(
+        &self,
+        first: &Location<R>,
+        start: u32,
+        end: u32,
+    ) -> Result<Location<R>, EditError>
+    where
+        TextMetadata: SizeIn<U>,
+    {
+        let chunk_end = SizeIn::<U>::size_in(&first.prefix)
+            + SizeIn::<U>::size_in(self.leaf_summary(first.chunk));
+        if end <= chunk_end {
+            let text = self.get(first.chunk).as_ref();
+            let width = U::try_byte_position_in(&text[first.byte as usize..], end - start)
+                .ok_or(EditError::InvalidSplit)?;
+            return Ok(Location {
+                byte: first.byte + width,
+                ..first.clone()
+            });
+        }
+        let mut cursor = self.cursor_from_leaf(
+            first.chunk,
+            SizeIn::<U>::size_in(&first.prefix),
+            first.rank,
+            first.prefix.clone(),
+            SizeIn::<U>::size_in,
+        );
+        let (chunk, local, rank) = cursor
+            .seek_with_rank(end, false)
+            .ok_or(EditError::OutOfBounds)?;
+        let byte = U::try_byte_position_in(self.get(chunk).as_ref(), local)
+            .ok_or(EditError::InvalidSplit)?;
+        Ok(Location {
+            chunk,
+            byte,
+            rank,
+            prefix: cursor.prefix_summary().clone(),
+        })
+    }
+
+    pub(in crate::rope) fn leaf_byte_position<U: TextUnit>(
+        &self,
+        at: AbsolutePosition<U>,
+        prefer_right: bool,
+    ) -> Result<(LeafIndex, u32), EditError>
+    where
+        TextMetadata: SizeIn<U>,
+    {
+        let (leaf, prefix) = self
+            .locate(at.raw, prefer_right, SizeIn::<U>::size_in)
+            .ok_or(EditError::OutOfBounds)?;
+        let byte = U::try_byte_position_in(self.get(leaf).as_ref(), at.raw - prefix)
+            .ok_or(EditError::InvalidSplit)?;
+        Ok((leaf, byte))
+    }
+
+    pub(in crate::rope) fn try_units_at_byte<U: TextUnit>(
+        &self,
+        byte: u32,
+    ) -> Result<AbsolutePosition<U>, PositionError>
+    where
+        TextMetadata: SizeIn<U>,
+    {
+        let (chunk, base, _, prefix) = self
+            .locate_with_prefix(byte, true, Summary::size)
+            .ok_or(PositionError::OutOfBounds)?;
+        let local = self.try_units_in_chunk::<U>(chunk, byte - base)?;
+        Ok(AbsolutePosition::new(SizeIn::<U>::size_in(&prefix) + local))
+    }
+
     pub(in crate::rope) fn read_into<U: TextUnit>(
         &self,
         span: BoundsSpan<AbsolutePosition<U>>,
@@ -347,7 +387,12 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
     }
 
     /// Copy a validated range without resolving its coordinates again.
-    pub(super) fn read_locations_into(&self, first: &Location, last: &Location, out: &mut String) {
+    pub(super) fn read_locations_into(
+        &self,
+        first: &Location<R>,
+        last: &Location<R>,
+        out: &mut String,
+    ) {
         if first.chunk == last.chunk {
             out.push_str(&self.get(first.chunk).as_ref()[first.byte as usize..last.byte as usize]);
             return;
@@ -441,55 +486,17 @@ impl<L: Segment<Summary = ChunkCounts> + AsRef<str>> SumTree<L> {
             BoundsSpan::new(high, low)
         }
     }
-
-    pub(in crate::rope) fn row_bounds_in<U: TextUnit>(
-        &self,
-        row: Row,
-    ) -> BoundsSpan<AbsolutePosition<U>>
-    where
-        TextMetadata: SizeIn<U>,
-    {
-        let bounds = self.row_bounds(row);
-        self.units_at_byte_pair(bounds.start.raw, bounds.end.raw)
-    }
-
-    fn row_bounds_in_bounds<U: TextUnit>(&self, row: Row) -> BoundsSpan<AbsolutePosition<U>>
-    where
-        TextMetadata: SizeIn<U>,
-    {
-        let start = self.line_start_in_bounds(row);
-        let bounds = self.row_bounds_from_start(row, start);
-        self.units_at_byte_pair(bounds.start.raw, bounds.end.raw)
-    }
-
-    pub(in crate::rope) fn point_bounds<U: TextUnit>(
-        &self,
-        point: Point<U>,
-    ) -> BoundsSpan<AbsolutePosition<U>>
-    where
-        TextMetadata: SizeIn<U>,
-    {
-        let row = self.row_bounds_in(point.row);
-        assert!(
-            point.col.raw <= row.end.raw - row.start.raw,
-            "column out of bounds"
-        );
-        BoundsSpan::new(
-            row.start,
-            AbsolutePosition::new(row.start.raw + point.col.raw),
-        )
-    }
 }
 
 #[derive(Clone)]
-pub(super) struct Location {
+pub(super) struct Location<R> {
     pub(super) chunk: LeafIndex,
     pub(super) byte: u32,
     pub(super) rank: usize,
-    prefix: ChunkCounts,
+    prefix: ChunkCounts<R>,
 }
 
-impl Location {
+impl<R: RopeRows> Location<R> {
     pub(super) fn absolute_byte(&self) -> u32 {
         self.prefix.size() + self.byte
     }
@@ -502,7 +509,7 @@ fn byte_after_lf(text: &str, ordinal: u32) -> usize {
         + 1
 }
 
-impl<L: Segment<Summary = ChunkCounts> + AsRef<str>, U: TextUnit>
+impl<R: RopeRows, L: Segment<Summary = ChunkCounts<R>> + AsRef<str>, U: TextUnit>
     ReadTextPosition<AbsolutePosition<U>, U> for SumTree<L>
 where
     TextMetadata: SizeIn<U>,
@@ -523,7 +530,7 @@ where
     }
 }
 
-impl<L: Segment<Summary = ChunkCounts> + AsRef<str>, U: TextUnit>
+impl<R: RopeRows, L: Segment<Summary = ChunkCounts<R>> + AsRef<str>, U: TextUnit>
     ReadTextSpan<BoundsSpan<AbsolutePosition<U>>> for SumTree<L>
 where
     TextMetadata: SizeIn<U>,

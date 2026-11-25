@@ -855,7 +855,7 @@ mod tests {
         TextOffset, TextSize,
     };
     use crate::{
-        anchor::bst::{Anchor, structural::StructuralAnchorBst1D},
+        anchor::{BstAnchor as Anchor, StructuralAnchorBst1D},
         model::{
             EditText, ReadTextPosition, ReadTextSpan, VisitTextLines,
             anchor::{
@@ -866,7 +866,7 @@ mod tests {
             },
             unit::{ByteUnit, CharUnit, Utf16Unit},
         },
-        rope::bst::RopeBst2D,
+        rope::RopeBst2D,
     };
 
     #[test]

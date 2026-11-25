@@ -39,7 +39,8 @@ if ! command -v perf >/dev/null 2>&1; then
   exit 1
 fi
 
-crate_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+crate_dir="$repo_dir/texist"
 cd "$crate_dir"
 if [[ ${PERF_SKIP_BUILD:-0} != 1 ]]; then
   cargo bench --locked --manifest-path Cargo.toml --bench "$bench" --no-run
@@ -60,7 +61,7 @@ case_label=${PERF_CASE_LABEL:-}
 if [[ -n $case_label ]]; then
   slug="$slug-$case_label"
 fi
-output_dir="$crate_dir/benchmarks/per-iteration"
+output_dir="$repo_dir/benchmarks/per-iteration"
 mkdir -p "$output_dir"
 run_output="$output_dir/$bench-$backend-$slug-run.txt"
 report="$output_dir/$bench-$backend-$slug.txt"

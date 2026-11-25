@@ -3,8 +3,7 @@ use std::ops::Range;
 use editor_core::{AnchorBias, LineIndex, TextAnchor};
 use texist::{
     anchor::{
-        bst::{Anchor, AnchorBst, structural::StructuralAnchorBst1D},
-        capl::{Anchor as ChunkedAplAnchor, ChunkedApl as Capl},
+        AnchorBst, BstAnchor as Anchor, ChunkedApl as Capl, ChunkedAplAnchor, StructuralAnchorBst1D,
     },
     bst::{BytePosition, SizeIn},
     model::{
@@ -17,10 +16,7 @@ use texist::{
         },
         unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
     },
-    rope::{
-        bst::RopeBst2D,
-        leaf_apl::{Anchor as LocalAplAnchor, LeafAplSumTreeRope},
-    },
+    rope::{AnchoredSumTreeRope2D, RopeBst2D, SumTreeAnchor},
 };
 
 use super::trace::{Edit, Trace};
@@ -429,26 +425,26 @@ impl CursorQueries for Texist {
     }
 }
 
-pub struct TexistLocalAplRope {
-    rope: LeafAplSumTreeRope,
-    anchors: Vec<LocalAplAnchor>,
+pub struct TexistAnchoredSumTree {
+    rope: AnchoredSumTreeRope2D,
+    anchors: Vec<SumTreeAnchor>,
     line_count: usize,
 }
 
-impl Backend for TexistLocalAplRope {
-    const NAME: &'static str = "texist_sumtree_local_apl";
+impl Backend for TexistAnchoredSumTree {
+    const NAME: &'static str = "texist_anchored_sumtree";
     const HANDLE_LOOKUP: bool = true;
     const STORES_TEXT: bool = true;
 
     fn new(trace: &Trace) -> Self {
         let byte_anchors = char_positions_to_bytes(&trace.text, &trace.anchors);
-        let mut rope = LeafAplSumTreeRope::from_text(trace.text.as_str());
+        let mut rope = AnchoredSumTreeRope2D::from_text(trace.text.as_str());
         let positions = byte_anchors
             .into_iter()
             .map(|at| AbsolutePosition::<ByteUnit>::new(at as u32))
             .collect::<Box<[_]>>();
         let positions = PositionSliceBatch::new(&positions);
-        let mut anchors = vec![LocalAplAnchor::START_SENTINEL; trace.anchors.len()];
+        let mut anchors = vec![SumTreeAnchor::START_SENTINEL; trace.anchors.len()];
         rope.batch_create_anchors(&positions, &mut anchors, AnchorAffinity::After);
         Self {
             rope,
@@ -485,7 +481,7 @@ impl Backend for TexistLocalAplRope {
                 text,
             ));
         }
-        self.anchors[retired].fill(LocalAplAnchor::START_SENTINEL);
+        self.anchors[retired].fill(SumTreeAnchor::START_SENTINEL);
         self.line_count = updated_line_count(self.line_count, edits, added_lines);
     }
 

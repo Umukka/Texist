@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, rc::Rc};
 use texist::{
-    anchor::bst::{Anchor, AnchorBst},
+    anchor::{AnchorBst, BstAnchor as Anchor},
     bst::TextSegment,
     model::{
         BoundsSpan,

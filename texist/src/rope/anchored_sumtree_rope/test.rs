@@ -11,7 +11,7 @@ use crate::model::{
 
 #[test]
 fn split_and_merge_preserve_dense_locations_in_the_reused_leaf() {
-    let mut rope = LeafAplSumTreeRope::from_text("a".repeat(1536));
+    let mut rope = AnchoredSumTreeRope2D::from_text("a".repeat(1536));
     let left =
         [2, 3, 4].map(|at| rope.create_anchor(BytePosition::new(at), AnchorAffinity::Before));
     let right = rope.create_anchor(BytePosition::new(1408), AnchorAffinity::After);
@@ -55,7 +55,7 @@ fn span(start: usize, end: usize) -> BoundsSpan<AbsolutePosition<ByteUnit>> {
 
 #[test]
 fn direct_locations_survive_swap_removal_and_cross_leaf_pair_deletion() {
-    let mut rope = LeafAplSumTreeRope::from_text("a".repeat(6144));
+    let mut rope = AnchoredSumTreeRope2D::from_text("a".repeat(6144));
     let first = rope.create_anchor(pos(1), AnchorAffinity::After);
     let pair = rope.create_pair(span(10, 5200), PairAffinity::Outer);
     let endpoints = rope.pair_anchors(pair);
@@ -77,10 +77,10 @@ fn direct_locations_survive_swap_removal_and_cross_leaf_pair_deletion() {
 
 #[test]
 fn local_apl_handles_follow_splits_merges_and_snapshot_batches() {
-    use crate::{anchor::capl::ChunkedApl, model::TextSize};
+    use crate::{anchor::ChunkedApl, model::TextSize};
 
     let mut text = "a".repeat(8192);
-    let mut rope = LeafAplSumTreeRope::from_text(text.clone());
+    let mut rope = AnchoredSumTreeRope2D::from_text(text.clone());
     let initial_chunks = rope.chunk_count();
     let mut reference =
         ChunkedApl::with_size(TextSize::new(text.len() as u32), TextSize::new(u32::MAX));
@@ -102,7 +102,7 @@ fn local_apl_handles_follow_splits_merges_and_snapshot_batches() {
         (endpoints.end, reference_endpoints.end),
     ]);
 
-    let check = |rope: &LeafAplSumTreeRope, reference: &ChunkedApl, text: &str| {
+    let check = |rope: &AnchoredSumTreeRope2D, reference: &ChunkedApl, text: &str| {
         assert_eq!(rope.read_span(span(0, text.len())), text);
         for &(actual, expected) in &anchors {
             assert_eq!(

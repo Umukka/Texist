@@ -2,7 +2,7 @@
 
 `ChunkedApl` is a length-only anchor model. It tracks persistent byte positions
 through edits without storing text. Pair it with a text buffer that applies the
-same edits, or use `LeafAplSumTreeRope` when text and leaf-local anchors should
+same edits, or use `AnchoredSumTreeRope2D` when text and leaf-local anchors should
 live together.
 
 APL means Absolute Position List. CAPL partitions the document's coordinate
@@ -51,7 +51,7 @@ with the current Fenwick prefix.
 
 ## Edits
 
-`try_replace` accepts normalized or reversed bounds and a replacement byte
+`try_replace_bounds` accepts forward or reversed bounds and a replacement byte
 length. It checks that the range lies within the document and that the new
 document size fits in `u32` before changing any chunks. It then visits only the
 chunks intersecting the range, from right to left.
@@ -71,9 +71,10 @@ same coordinate are permitted.
 
 CAPL stores no replacement text and cannot verify text-level validity. When
 paired with text, callers should validate and prepare the text edit before
-applying the corresponding structural edit. The shared
-`StructuralSpanEdit` interface supports coordinated edits for callers that
-need one checked operation across both systems.
+applying the corresponding structural edit. `StructuralSpanEdit` exposes
+checked span edits on the anchor index. The caller owns synchronization
+with the text buffer.
+[External text storage guide](../guides/editing.md#coordinate-with-an-external-text-buffer)
 
 ## Anchor and pair ownership
 

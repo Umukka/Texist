@@ -3,7 +3,7 @@ use super::{
     segment::{RopeSegment1D, RopeSegment2D},
 };
 use crate::{
-    anchor::bst::{Anchor, AnchorBst, structural::StructuralSegment2D},
+    anchor::{AnchorBst, BstAnchor as Anchor, StructuralSegment2D},
     bst::{BytePosition, LineLookup, TextSegment},
     model::{
         AbsolutePosition, BoundsSpan, Extent, OffsetSpan, Point, PositionSliceBatch,
@@ -955,9 +955,7 @@ fn checked_creation_and_edits_report_unicode_and_batch_errors() {
 
 #[test]
 fn bulk_subdivision_preserves_unicode_lines_duplicates_and_existing_cuts() {
-    use crate::{
-        anchor::bst::structural::StructuralAnchorBst2D, model::SortedAbsolutePositionBatch,
-    };
+    use crate::{anchor::StructuralAnchorBst2D, model::SortedAbsolutePositionBatch};
 
     let original = "α\n🙂br\n\nTail";
     let byte_cuts = [0, 2, 3, 3, 7, 8, 10, original.len()];

@@ -20,7 +20,7 @@ use texist::{
         AbsolutePosition, BoundsSpan, EditText, PositionSliceBatch, ReadTextSpan, TextEdit,
         TextEditBatch, unit::CharUnit,
     },
-    rope::{bst::RopeBst2D, sumtree_rope::SumTreeRope},
+    rope::{RopeBst2D, SumTreeRope2D},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,58 +47,8 @@ fn span(range: Range<usize>) -> BoundsSpan<AbsolutePosition<CharUnit>> {
     )
 }
 
-fn replace_sumtree(rope: &mut SumTreeRope, range: Range<usize>, text: &str) -> Box<str> {
-    rope.apply_edit(TextEdit::new(
-        CharUnit::position(range.start as u32),
-        CharUnit::offset(i32::try_from(range.len()).expect("edit width fits i32")),
-        text,
-    ))
-}
-
-fn replace_sumtree_batch(
-    rope: &mut SumTreeRope,
-    ranges: &[Range<usize>],
-    text: &str,
-) -> Vec<Box<str>> {
-    let width = ranges[0].len();
-    debug_assert!(ranges.iter().all(|range| range.len() == width));
-    let starts = ranges
-        .iter()
-        .map(|range| CharUnit::position(range.start as u32))
-        .collect::<Box<[_]>>();
-    let starts = PositionSliceBatch::new(&starts);
-    rope.apply_batch(TextEditBatch::new(
-        &starts,
-        CharUnit::offset(i32::try_from(width).expect("edit width fits i32")),
-        text,
-    ))
-}
-
-fn replace_bst(rope: &mut RopeBst2D, range: Range<usize>, text: &str) -> Box<str> {
-    rope.apply_edit(TextEdit::new(
-        CharUnit::position(range.start as u32),
-        CharUnit::offset(i32::try_from(range.len()).expect("edit width fits i32")),
-        text,
-    ))
-}
-
-fn replace_bst_batch(rope: &mut RopeBst2D, ranges: &[Range<usize>], text: &str) -> Vec<Box<str>> {
-    let width = ranges[0].len();
-    debug_assert!(ranges.iter().all(|range| range.len() == width));
-    let starts = ranges
-        .iter()
-        .map(|range| CharUnit::position(range.start as u32))
-        .collect::<Box<[_]>>();
-    let starts = PositionSliceBatch::new(&starts);
-    rope.apply_batch(TextEditBatch::new(
-        &starts,
-        CharUnit::offset(i32::try_from(width).expect("edit width fits i32")),
-        text,
-    ))
-}
-
 macro_rules! texist_backend {
-    ($rope:ty, $name:literal, $replace:path, $replace_batch:path) => {
+    ($rope:ty, $name:literal) => {
         impl Backend for $rope {
             const NAME: &'static str = $name;
 
@@ -107,11 +57,26 @@ macro_rules! texist_backend {
             }
 
             fn replace(&mut self, range: Range<usize>, text: &str) -> Box<str> {
-                ($replace)(self, range, text)
+                self.apply_edit(TextEdit::new(
+                    CharUnit::position(range.start as u32),
+                    CharUnit::offset(i32::try_from(range.len()).expect("edit width fits i32")),
+                    text,
+                ))
             }
 
             fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) -> Vec<Box<str>> {
-                ($replace_batch)(self, ranges, text)
+                let width = ranges[0].len();
+                debug_assert!(ranges.iter().all(|range| range.len() == width));
+                let starts = ranges
+                    .iter()
+                    .map(|range| CharUnit::position(range.start as u32))
+                    .collect::<Box<[_]>>();
+                let starts = PositionSliceBatch::new(&starts);
+                self.apply_batch(TextEditBatch::new(
+                    &starts,
+                    CharUnit::offset(i32::try_from(width).expect("edit width fits i32")),
+                    text,
+                ))
             }
 
             fn read(&self, range: Range<usize>) -> String {
@@ -127,13 +92,8 @@ macro_rules! texist_backend {
     };
 }
 
-texist_backend!(
-    SumTreeRope,
-    "texist_sumtree",
-    replace_sumtree,
-    replace_sumtree_batch
-);
-texist_backend!(RopeBst2D, "texist_rope_bst", replace_bst, replace_bst_batch);
+texist_backend!(SumTreeRope2D, "texist_sumtree");
+texist_backend!(RopeBst2D, "texist_rope_bst");
 
 impl Backend for LineIndex {
     const NAME: &'static str = "editor_core_line_index";
@@ -321,7 +281,7 @@ fn bench_rows<B: Backend>(
     starts: &[usize],
 ) {
     let rope = B::new(source);
-    let mut out = Vec::with_capacity(60);
+    let mut out = Vec::with_capacity(ROWS_PER_WINDOW);
     for window in windows {
         out.clear();
         rope.row_starts(window.clone(), &mut out);
@@ -366,8 +326,8 @@ macro_rules! bench_backends {
         if backend_selected(RopeBst2D::NAME) {
             $bench::<RopeBst2D>($($arg),+);
         }
-        if backend_selected(SumTreeRope::NAME) {
-            $bench::<SumTreeRope>($($arg),+);
+        if backend_selected(SumTreeRope2D::NAME) {
+            $bench::<SumTreeRope2D>($($arg),+);
         }
         if backend_selected(LineIndex::NAME) {
             $bench::<LineIndex>($($arg),+);
@@ -382,16 +342,37 @@ fn backend_selected(name: &str) -> bool {
     std::env::var("TEXIST_PERF_BACKEND").map_or(true, |selected| selected == name)
 }
 
-fn profile_document<B: Backend>(source: &str, case: &str, lines: usize, chars: usize) {
+const ROWS_PER_WINDOW: usize = 60;
+
+struct Queries {
+    windows: [Range<usize>; 32],
+    reads: [Range<usize>; 64],
+}
+
+impl Queries {
+    fn new(lines: usize, chars: usize) -> Self {
+        Self {
+            windows: std::array::from_fn(|i| {
+                let start = i * (lines - ROWS_PER_WINDOW) / 31;
+                start..start + ROWS_PER_WINDOW
+            }),
+            reads: std::array::from_fn(|i| {
+                let start = i * (chars - 2048) / 63;
+                start..start + [64, 256, 2048][i % 3]
+            }),
+        }
+    }
+}
+
+fn profile_document<B: Backend>(source: &str, case: &str, queries: &Queries) {
     memory::profile(
         &format!("editor-session-rope-only/row_starts/{case}"),
         B::NAME,
-        || (B::new(source), Vec::with_capacity(60)),
+        || (B::new(source), Vec::with_capacity(ROWS_PER_WINDOW)),
         |(rope, out)| {
-            for i in 0..32 {
-                let start = i * (lines - 60) / 31;
+            for rows in &queries.windows {
                 out.clear();
-                rope.row_starts(start..start + 60, out);
+                rope.row_starts(rows.clone(), out);
                 black_box(&out);
             }
         },
@@ -401,16 +382,15 @@ fn profile_document<B: Backend>(source: &str, case: &str, lines: usize, chars: u
         B::NAME,
         || B::new(source),
         |rope| {
-            for i in 0..64 {
-                let start = i * (chars - 2048) / 63;
-                black_box(rope.read(start..start + [64, 256, 2048][i % 3]));
+            for range in &queries.reads {
+                black_box(rope.read(range.clone()));
             }
         },
     );
 }
 
-fn bench_document(c: &mut Criterion, source: &str, case: &str, _lines: usize) {
-    let chars = source.chars().count();
+fn bench_document(c: &mut Criterion, trace: &trace::Trace, case: &str, queries: &Queries) {
+    let source = trace.text.as_str();
     let starts: Vec<_> = std::iter::once(0)
         .chain(
             source
@@ -419,25 +399,21 @@ fn bench_document(c: &mut Criterion, source: &str, case: &str, _lines: usize) {
                 .filter_map(|(i, ch)| (ch == '\n').then_some(i + 1)),
         )
         .collect();
-    let windows: Vec<_> = (0..32)
-        .map(|i| {
-            let start = i * (starts.len() - 60) / 31;
-            start..start + 60
-        })
-        .collect();
+    assert_eq!(starts.len(), trace.lines, "fixture line count");
     let mut group = c.benchmark_group(format!("editor-session-rope-only/row_starts/{case}"));
-    group.throughput(Throughput::Elements(windows.len() as u64 * 60));
-    bench_backends!(bench_rows(&mut group, source, &windows, &starts));
+    group.throughput(Throughput::Elements(
+        (queries.windows.len() * ROWS_PER_WINDOW) as u64,
+    ));
+    bench_backends!(bench_rows(&mut group, source, &queries.windows, &starts));
     group.finish();
 
-    let ranges: Vec<_> = (0..64)
-        .map(|i| {
-            let width = [64, 256, 2048][i % 3];
-            let start = i * (chars - 2048) / 63;
-            let end = start + width;
+    let ranges: Vec<_> = queries
+        .reads
+        .iter()
+        .map(|range| {
             (
-                start..end,
-                byte_offset(source, start)..byte_offset(source, end),
+                range.clone(),
+                byte_offset(source, range.start)..byte_offset(source, range.end),
             )
         })
         .collect();
@@ -452,7 +428,7 @@ fn main() {
         assert!(
             [
                 RopeBst2D::NAME,
-                SumTreeRope::NAME,
+                SumTreeRope2D::NAME,
                 LineIndex::NAME,
                 Rope::NAME
             ]
@@ -492,10 +468,7 @@ fn main() {
             bench_backends!(bench_edits(&mut group, &trace.text, &edits));
             group.finish();
         } else {
-            profile_memory::<RopeBst2D>(case.name, &trace.text, &edits);
-            profile_memory::<SumTreeRope>(case.name, &trace.text, &edits);
-            profile_memory::<LineIndex>(case.name, &trace.text, &edits);
-            profile_memory::<Rope>(case.name, &trace.text, &edits);
+            bench_backends!(profile_memory(case.name, &trace.text, &edits));
         }
     }
     for name in ["coding_small", "structural_medium", "navigation_large"] {
@@ -503,14 +476,11 @@ fn main() {
             .iter()
             .find(|(case, _)| case.name == name)
             .expect("representative rope query case");
+        let queries = Queries::new(trace.lines, trace.chars);
         if let Some(criterion) = &mut criterion {
-            bench_document(criterion, &trace.text, case.name, case.lines);
+            bench_document(criterion, trace, case.name, &queries);
         } else {
-            let chars = trace.text.chars().count();
-            profile_document::<RopeBst2D>(&trace.text, case.name, case.lines, chars);
-            profile_document::<SumTreeRope>(&trace.text, case.name, case.lines, chars);
-            profile_document::<LineIndex>(&trace.text, case.name, case.lines, chars);
-            profile_document::<Rope>(&trace.text, case.name, case.lines, chars);
+            bench_backends!(profile_document(&trace.text, case.name, &queries));
         }
     }
     if let Some(criterion) = criterion {

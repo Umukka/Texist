@@ -6,7 +6,7 @@ use crate::model::{
 
 #[test]
 fn offset_batches_use_snapshot_positions_and_reject_underflow_before_editing() {
-    let mut rope = SumTreeRope::from_text("a🙂bc");
+    let mut rope = SumTreeRope2D::from_text("a🙂bc");
     let at = AbsolutePosition::<CharUnit>::new;
     let offset = TextOffset::new(-1);
     let invalid = [at(4), at(0)];
@@ -31,7 +31,7 @@ fn offset_batches_use_snapshot_positions_and_reject_underflow_before_editing() {
 #[test]
 fn standalone_rope_edits_and_reads_across_utf8_chunks() {
     let mut text = "a🙂é\n".repeat(1500);
-    let mut rope = SumTreeRope::from_text(text.clone());
+    let mut rope = SumTreeRope2D::from_text(text.clone());
     assert!(rope.chunk_count() > 1);
     let utf16 = AbsolutePosition::<Utf16Unit>::new;
     assert_eq!(rope.try_insert(utf16(2), "z"), Err(EditError::InvalidSplit));
@@ -63,7 +63,7 @@ fn span(start: usize, end: usize) -> BoundsSpan<AbsolutePosition<ByteUnit>> {
 #[test]
 fn sum_tree_rope_updates_each_coordinate_after_edits() {
     let mut expected = "a🙂é\n".repeat(1500);
-    let mut rope = SumTreeRope::from_text(expected.clone());
+    let mut rope = SumTreeRope2D::from_text(expected.clone());
     let large = "x\n".repeat(2250);
     for (start, end, replacement) in [(0, 1, "z"), (1, 5, "ab"), (0, 0, &large), (0, 4500, "")] {
         rope.replace_or_panic(span(start, end), replacement);

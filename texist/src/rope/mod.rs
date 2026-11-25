@@ -1,11 +1,26 @@
 //! UTF-8 ropes and their shared text measurements.
 
-pub mod bst;
-pub mod leaf_apl;
-pub mod sumtree_rope;
-pub mod text;
-
+mod anchored_sumtree_rope;
+mod bst;
+mod sumtree_rope;
 mod sumtree_storage;
+mod text;
+
+pub use anchored_sumtree_rope::{
+    Anchor as SumTreeAnchor, AnchoredSumTreeRope, AnchoredSumTreeRope1D, AnchoredSumTreeRope2D,
+    CoincidentAnchors as SumTreeCoincidentAnchors,
+    MAX_LEAF_BYTES as ANCHORED_SUMTREE_MAX_LEAF_BYTES, Pair as SumTreeAnchorPair,
+};
+pub use bst::{
+    RopeBst1D, RopeBst2D,
+    segment::{RopeSegment1D, RopeSegment2D, RopeSegmentSummary1D, RopeSegmentSummary2D},
+};
+pub use sumtree_rope::{
+    MAX_LEAF_WEIGHT as SUMTREE_MAX_LEAF_BYTES, MIN_LEAF_WEIGHT as SUMTREE_MIN_LEAF_BYTES,
+    SumTreeRope, SumTreeRope1D, SumTreeRope2D,
+};
+pub use sumtree_storage::{ChunkCounts, ChunkDelta, RopeRows, SumTreeSegment};
+pub use text::TextMetadata;
 
 fn replace_error(error: crate::bst::EditError) -> crate::model::ReplaceTextError {
     use crate::{bst::EditError, model::ReplaceTextError};

@@ -1,6 +1,6 @@
 //! Text edits and anchor migration through leaf changes.
 
-use super::{Anchor, AnchorEntry, Leaf, LeafAnchors, LeafAplSumTreeRope, MAX_LEAF_BYTES};
+use super::{Anchor, AnchorEntry, AnchoredSumTreeRope, Leaf, LeafAnchors, MAX_LEAF_BYTES};
 use crate::{
     anchor::relocate::ChunkEdit,
     bst::SizeIn,
@@ -13,7 +13,7 @@ use crate::{
     rope::{
         batch_edit_error, replace_error,
         sumtree_storage::{
-            ChunkCounts, RopeChunk,
+            ChunkCounts, RopeRows,
             edit::{PreparedEdit, TextEdit as PreparedTextEdit, replace_with_summary},
         },
         text::TextMetadata,
@@ -23,7 +23,7 @@ use crate::{
 use std::{mem, ops::Range};
 use unyk::collections::SlabPool;
 
-impl LeafAplSumTreeRope {
+impl<R: RopeRows> AnchoredSumTreeRope<R> {
     pub(crate) fn try_replace<U: TextUnit>(
         &mut self,
         span: BoundsSpan<AbsolutePosition<U>>,
@@ -61,7 +61,7 @@ impl LeafAplSumTreeRope {
             .prepare_batch(spans, text)
             .map_err(batch_edit_error)?;
         let inserted = text.len() as i64;
-        let inserted_summary = ChunkCounts::from_text(text);
+        let inserted_summary = ChunkCounts::<R>::from_text(text);
         // Groups are planned against the snapshot. Right-to-left commit keeps
         // earlier leaf ranks and byte coordinates valid.
         for group in self
@@ -123,8 +123,8 @@ impl LeafAplSumTreeRope {
                 let index = self.tree.leaf_at(plan.leaves.start);
                 let base = self.tree.prefix(index).1.size();
                 let old = *self.tree.leaf_summary(index);
-                let RopeChunk { text } = plan.chunks.into_iter().next().unwrap();
-                let new = ChunkCounts::from_text(&text);
+                let text = plan.chunks.into_iter().next().unwrap();
+                let new = ChunkCounts::<R>::from_text(&text);
                 self.tree.update_delta(index, |leaf| {
                     self.slots[leaf.slot].relocate(
                         &mut self.anchors,
@@ -155,7 +155,7 @@ impl LeafAplSumTreeRope {
                         |position, affinity| relocation.relocate(position, affinity),
                         &mut removed,
                     );
-                    ChunkCounts::replace_text(&mut leaf.text, range, text)
+                    ChunkCounts::<R>::replace_text(&mut leaf.text, range, text)
                 });
             }
             PreparedTextEdit::ReplaceChunks(range, chunks) => {
@@ -174,7 +174,7 @@ impl LeafAplSumTreeRope {
     fn replace_leaves(
         &mut self,
         range: Range<usize>,
-        chunks: Vec<RopeChunk>,
+        chunks: Vec<String>,
         relocate: impl Fn(u32, AnchorAffinity) -> Option<u32>,
         removed: &mut Vec<Anchor>,
     ) {
@@ -183,7 +183,7 @@ impl LeafAplSumTreeRope {
         let ends: Vec<_> = chunks
             .iter()
             .map(|chunk| {
-                end += chunk.text.len() as u32;
+                end += chunk.len() as u32;
                 end
             })
             .collect();
@@ -206,13 +206,17 @@ impl LeafAplSumTreeRope {
         let replacement: Vec<_> = chunks
             .into_iter()
             .enumerate()
-            .map(|(rank, RopeChunk { text })| {
+            .map(|(rank, text)| {
                 let slot = if rank == 0 {
                     first_slot
                 } else {
                     self.slots.acquire(LeafAnchors::default())
                 };
-                Leaf { text, slot }
+                Leaf {
+                    text,
+                    slot,
+                    rows: std::marker::PhantomData,
+                }
             })
             .collect();
 
@@ -316,7 +320,7 @@ fn relocate_batch(edits: &[(Range<u32>, i64)], byte: u32, affinity: AnchorAffini
     }
 }
 
-impl<U: TextUnit> EditText<U> for LeafAplSumTreeRope
+impl<R: RopeRows, U: TextUnit> EditText<U> for AnchoredSumTreeRope<R>
 where
     TextMetadata: SizeIn<U>,
 {

@@ -2,6 +2,21 @@
 
 Version history for Texist.
 
+## 0.10.0
+
+- Import rope and anchor models and their supporting types directly from
+  `texist::rope` and `texist::anchor`, respectively.
+- Made `SumTreeRope<S>` generic over its text segment. Use `SumTreeRope2D`
+  for the previous line-aware API or `SumTreeRope1D` for a rope without line
+  metadata.
+- Renamed `LeafAplSumTreeRope` to `AnchoredSumTreeRope<R>`. Use
+  `AnchoredSumTreeRope2D` for the previous line-aware API or
+  `AnchoredSumTreeRope1D` for anchors and text without line metadata.
+- All four aliases support byte, Unicode scalar, and UTF-16 coordinates.
+- Added repository-level [documentation](docs/README.md) and
+  [executable examples](examples/README.md), and moved benchmark scripts and
+  versioned reports out of the crate directory.
+
 ## 0.9.1
 
 - Optimized SumTree replacement to preserve topology when leaf counts match,
@@ -264,7 +279,7 @@ Version history for Texist.
   frame-to-edit ratios, and anchor density sweeps. The anchor target measures
   anchor maintenance and queries without text storage or line indexing and
   includes chunked APL. Published results include replay, setup, and uncached
-  feature resolution measurements. [Benchmark results](README.md#benchmarks)
+  feature resolution measurements. [Benchmark results](docs/benchmarks/results/README.md)
 
 ## 0.1.0
 
@@ -282,5 +297,5 @@ Initial release.
 - Added snapshot batch replacement, sorted anchor creation, moving boundary
   cursors for selection snapping, and viewport helpers for resolving anchor
   endpoints and consecutive row starts.
-- Added the [BST specification](docs/bst.md) and reproducible
-  [benchmarks](BENCHMARKS.md) against editor-core.
+- Added the [BST specification](docs/data-structures/bst.md) and reproducible
+  [benchmarks](docs/benchmarks/methodology.md) against editor-core.

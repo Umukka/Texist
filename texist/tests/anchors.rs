@@ -5,9 +5,9 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 use texist::{
-    anchor::bst::{
-        Anchor, Pair,
-        structural::{StructuralAnchorBst1D, StructuralAnchorBst2D, StructuralSegment2D},
+    anchor::{
+        BstAnchor as Anchor, BstAnchorPair as Pair, StructuralAnchorBst1D, StructuralAnchorBst2D,
+        StructuralSegment2D,
     },
     model::{
         AbsolutePosition, BoundsSpan, Extent, OffsetSpan, Point, PositionSliceBatch, Row,

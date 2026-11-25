@@ -1,6 +1,8 @@
 //! Anchor handles, pair ownership, and coordinate lookup.
 
-use super::{Anchor, AnchorEntry, CoincidentAnchors, LeafAnchor, LeafAplSumTreeRope, Pair};
+use super::{
+    Anchor, AnchorEntry, AnchoredSumTreeRope, CoincidentAnchors, LeafAnchor, Pair, RopeRows,
+};
 use crate::{
     bst::{EditError, SizeIn},
     model::{
@@ -18,7 +20,7 @@ use crate::{
 };
 use std::num::NonZeroUsize;
 
-impl LeafAplSumTreeRope {
+impl<R: RopeRows> AnchoredSumTreeRope<R> {
     pub fn try_create_anchor<U: TextUnit>(
         &mut self,
         at: AbsolutePosition<U>,
@@ -136,13 +138,13 @@ impl LeafAplSumTreeRope {
     }
 }
 
-impl AnchorModel for LeafAplSumTreeRope {
+impl<R: RopeRows> AnchorModel for AnchoredSumTreeRope<R> {
     type Anchor = Anchor;
     type Pair = Pair;
     type CoincidentAnchors = CoincidentAnchors;
 }
 
-impl<U: TextUnit> CreateAnchor<AbsolutePosition<U>> for LeafAplSumTreeRope
+impl<R: RopeRows, U: TextUnit> CreateAnchor<AbsolutePosition<U>> for AnchoredSumTreeRope<R>
 where
     TextMetadata: SizeIn<U>,
 {
@@ -160,12 +162,15 @@ where
     }
 }
 
-impl<B: crate::model::TextPositionBatch> BatchCreateAnchors<B> for LeafAplSumTreeRope where
-    Self: CreateAnchor<B::Member>
+impl<R: RopeRows, B: crate::model::TextPositionBatch> BatchCreateAnchors<B>
+    for AnchoredSumTreeRope<R>
+where
+    Self: CreateAnchor<B::Member>,
 {
 }
 
-impl<U: TextUnit> CreatePair<BoundsSpan<AbsolutePosition<U>>> for LeafAplSumTreeRope
+impl<R: RopeRows, U: TextUnit> CreatePair<BoundsSpan<AbsolutePosition<U>>>
+    for AnchoredSumTreeRope<R>
 where
     TextMetadata: SizeIn<U>,
 {
@@ -187,7 +192,7 @@ where
     }
 }
 
-impl DestroyAnchor for LeafAplSumTreeRope {
+impl<R: RopeRows> DestroyAnchor for AnchoredSumTreeRope<R> {
     fn try_destroy_anchor(&mut self, anchor: Anchor) -> Result<(), DestroyAnchorError> {
         self.try_destroy_anchor(anchor).map_err(Into::into)
     }
@@ -198,7 +203,7 @@ impl DestroyAnchor for LeafAplSumTreeRope {
     }
 }
 
-impl DestroyPair for LeafAplSumTreeRope {
+impl<R: RopeRows> DestroyPair for AnchoredSumTreeRope<R> {
     fn try_destroy_pair(&mut self, pair: Pair) -> Result<(), InvalidHandle> {
         self.try_destroy_pair(pair).map_err(|_| InvalidHandle)
     }
@@ -208,7 +213,7 @@ impl DestroyPair for LeafAplSumTreeRope {
     }
 }
 
-impl PairAnchors for LeafAplSumTreeRope {
+impl<R: RopeRows> PairAnchors for AnchoredSumTreeRope<R> {
     fn try_pair_anchors(&self, pair: Pair) -> Result<BoundsSpan<Anchor>, InvalidHandle> {
         self.pairs.get(pair.0.get()).cloned().ok_or(InvalidHandle)
     }
@@ -218,7 +223,7 @@ impl PairAnchors for LeafAplSumTreeRope {
     }
 }
 
-impl CoincidentAnchorAccess for LeafAplSumTreeRope {
+impl<R: RopeRows> CoincidentAnchorAccess for AnchoredSumTreeRope<R> {
     fn try_coincident_anchors_of(
         &self,
         anchor: Anchor,
@@ -282,7 +287,7 @@ impl CoincidentAnchorAccess for LeafAplSumTreeRope {
     }
 }
 
-impl<U: TextUnit> PositionResolution<Anchor, U> for LeafAplSumTreeRope
+impl<R: RopeRows, U: TextUnit> PositionResolution<Anchor, U> for AnchoredSumTreeRope<R>
 where
     TextMetadata: SizeIn<U>,
 {
@@ -295,7 +300,7 @@ where
     }
 }
 
-impl<U: TextUnit> SpanResolution<Pair, U> for LeafAplSumTreeRope
+impl<R: RopeRows, U: TextUnit> SpanResolution<Pair, U> for AnchoredSumTreeRope<R>
 where
     TextMetadata: SizeIn<U>,
 {
