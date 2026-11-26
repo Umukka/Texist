@@ -48,14 +48,15 @@ if [[ $selection == all || $selection == editor-session-rope-only ]]; then
   rope_cases=(
     coding_small coding_medium_persistent structural_medium navigation_large
   )
+  rope_backends=(texist_rope_bst texist_adaptive_sumtree_rope texist_fixed_sumtree_rope texist_rope_fenwick editor_core_line_index ropey)
   for case in "${rope_cases[@]}"; do
-    for backend in texist_rope_bst texist_sumtree editor_core_line_index ropey; do
+    for backend in "${rope_backends[@]}"; do
       run_case editor-session-rope-only "$backend" "editor-session-rope-only/$case/$backend"
     done
   done
   for case in coding_small structural_medium navigation_large; do
     for operation in row_starts range_reads; do
-      for backend in texist_rope_bst texist_sumtree editor_core_line_index ropey; do
+      for backend in "${rope_backends[@]}"; do
         run_case editor-session-rope-only "$backend" "editor-session-rope-only/$operation/$case/$backend"
       done
     done
@@ -63,7 +64,7 @@ if [[ $selection == all || $selection == editor-session-rope-only ]]; then
 fi
 
 session_cases=(
-  coding_small structural_medium navigation_large
+  coding_small structural_medium steady_state navigation_large
   coding_medium_persistent coding_medium_no_reuse coding_medium_frame_local
   ratio_01 ratio_02 ratio_05 ratio_10 ratio_30
   density_100 density_1000 density_10000
@@ -95,9 +96,11 @@ run_session_suite() {
 }
 
 if [[ $selection == all || $selection == editor-session-combined ]]; then
-  run_session_suite editor-session-combined texist_rope_bst texist_anchored_sumtree editor_core
+  run_session_suite editor-session-combined texist_rope_bst texist_anchored_adaptive_sumtree_rope \
+    texist_anchored_fixed_sumtree_rope texist_anchored_rope_fenwick editor_core
 fi
 
 if [[ $selection == all || $selection == editor-session-anchor-only ]]; then
-  run_session_suite editor-session-anchor-only texist_anchor_bst texist_chunked_apl editor_core
+  run_session_suite editor-session-anchor-only texist_anchor_bst texist_anchor_fenwick \
+    texist_adaptive_sumtree_anchor texist_fixed_sumtree_anchor editor_core
 fi

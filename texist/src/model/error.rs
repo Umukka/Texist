@@ -128,6 +128,8 @@ impl std::error::Error for BatchAnchorCreationError {}
 error_enum! {
     /// A checked offset-based structural edit failed.
     StructuralOffsetEditError {
+        /// An LF offset is outside the replacement or the offsets are not strictly increasing.
+        InvalidLineBreakOffsets => "invalid replacement LF offsets",
         /// A coordinate is outside the document.
         OutOfBounds => "coordinate is out of bounds",
         /// A coordinate cannot be used as a split point.
@@ -180,58 +182,5 @@ impl From<PositionError> for StructuralOffsetEditError {
 impl From<PositionError> for BatchStructuralOffsetEditError {
     fn from(error: PositionError) -> Self {
         Self::Edit(error.into())
-    }
-}
-
-impl From<crate::bst::EditError> for PositionError {
-    fn from(error: crate::bst::EditError) -> Self {
-        use crate::bst::EditError;
-        match error {
-            EditError::OutOfBounds => Self::OutOfBounds,
-            EditError::InvalidSplit => Self::InvalidSplit,
-            EditError::InvalidHandle => Self::InvalidHandle,
-            error => unreachable!("unexpected position error: {error}"),
-        }
-    }
-}
-
-impl From<crate::bst::EditError> for AnchorCreationError {
-    fn from(error: crate::bst::EditError) -> Self {
-        use crate::bst::EditError;
-        match error {
-            EditError::ReferenceOverflow | EditError::NodeIndexOverflow => Self::StorageLimit,
-            error => Self::Position(error.into()),
-        }
-    }
-}
-
-impl From<crate::bst::EditError> for StructuralOffsetEditError {
-    fn from(error: crate::bst::EditError) -> Self {
-        use crate::bst::EditError;
-        match error {
-            EditError::SizeOverflow => Self::SizeOverflow,
-            EditError::ReferenceOverflow | EditError::NodeIndexOverflow => Self::StorageLimit,
-            error => PositionError::from(error).into(),
-        }
-    }
-}
-
-impl From<crate::bst::EditError> for BatchStructuralOffsetEditError {
-    fn from(error: crate::bst::EditError) -> Self {
-        if error == crate::bst::EditError::OverlappingEdits {
-            Self::OverlappingEdits
-        } else {
-            Self::Edit(error.into())
-        }
-    }
-}
-
-impl From<crate::bst::EditError> for DestroyAnchorError {
-    fn from(error: crate::bst::EditError) -> Self {
-        match error {
-            crate::bst::EditError::InvalidHandle => Self::InvalidHandle,
-            crate::bst::EditError::PairOwnedAnchor => Self::PairOwnedAnchor,
-            error => unreachable!("unexpected anchor destruction error: {error}"),
-        }
     }
 }

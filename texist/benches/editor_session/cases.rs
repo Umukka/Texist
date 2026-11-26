@@ -23,6 +23,14 @@ pub fn cases() -> Vec<Case> {
             policy: Persistent,
         },
         Case {
+            name: "steady_state",
+            lines: 10_000,
+            density: 10_000,
+            session: Stable,
+            frames: Option::None,
+            policy: Persistent,
+        },
+        Case {
             name: "navigation_large",
             lines: 100_000,
             density: 100_000,
@@ -65,7 +73,10 @@ pub fn cases() -> Vec<Case> {
             ..coding
         });
     }
-    let large = cases[2];
+    let large = *cases
+        .iter()
+        .find(|case| case.name == "navigation_large")
+        .expect("navigation_large case must exist");
     for (name, density) in [
         ("density_100", 100),
         ("density_1000", 1_000),

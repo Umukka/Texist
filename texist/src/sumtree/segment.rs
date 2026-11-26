@@ -1,6 +1,8 @@
 use std::ops::AddAssign;
 use unyk::num::AdditiveIdentity;
 
+use crate::model::unit::TextUnit;
+
 /// Composable metadata for ordered segment concatenation.
 ///
 /// ZERO represents an empty segment. combine must be associative and preserve operand
@@ -18,6 +20,18 @@ pub trait Summary: Clone + AdditiveIdentity {
     fn same_summary(&self, _other: &Self) -> bool {
         false
     }
+}
+
+/// The text length represented by a summary, measured in U.
+pub trait SizeIn<U: TextUnit>: Summary {
+    /// Return the represented length in U.
+    fn size_in(&self) -> u32;
+}
+
+/// Line-break counts that compose across adjacent fragments of a logical line.
+pub trait LineSummary: Summary {
+    /// Counts line breaks, so concatenating fragments of a line adds no row.
+    fn line_breaks(&self) -> u32;
 }
 
 /// Purely additive summary metadata that can propagate changes to ancestors.

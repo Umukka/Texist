@@ -25,35 +25,49 @@ pub struct StructuralEdit<P: TextPosition, U: TextUnit> {
     pub offset: TextOffset<U>,
     /// Replacement content size in U.
     pub new_size: TextSize<U>,
+    /// Strictly increasing byte offsets of LF bytes relative to the replacement start.
+    /// An empty slice represents a replacement with no LF bytes.
+    pub new_lines: Box<[u32]>,
 }
 
 impl<P: TextPosition, U: TextUnit> StructuralEdit<P, U> {
     /// Construct a content-free edit for a position-aware model.
     #[inline]
-    pub const fn new(base: P, offset: TextOffset<U>, new_size: TextSize<U>) -> Self {
+    pub const fn new(
+        base: P,
+        offset: TextOffset<U>,
+        new_size: TextSize<U>,
+        new_lines: Box<[u32]>,
+    ) -> Self {
         Self {
             base,
             offset,
             new_size,
+            new_lines,
         }
     }
 
     /// Construct an insertion with a zero-width selection at `base`.
     #[inline(always)]
-    pub const fn insert(base: P, new_size: TextSize<U>) -> Self {
-        Self::new(base, TextOffset::new(0), new_size)
+    pub const fn insert(base: P, new_size: TextSize<U>, new_lines: Box<[u32]>) -> Self {
+        Self::new(base, TextOffset::new(0), new_size, new_lines)
     }
 
     /// Construct a deletion of the selection from `base` to `base + offset`.
     #[inline(always)]
-    pub const fn delete(base: P, offset: TextOffset<U>) -> Self {
-        Self::new(base, offset, TextSize::zero())
+    pub fn delete(base: P, offset: TextOffset<U>) -> Self {
+        Self::new(base, offset, TextSize::zero(), Box::new([]))
     }
 
     /// Construct a replacement of the selection from `base` to `base + offset`.
     #[inline(always)]
-    pub const fn replace(base: P, offset: TextOffset<U>, new_size: TextSize<U>) -> Self {
-        Self::new(base, offset, new_size)
+    pub const fn replace(
+        base: P,
+        offset: TextOffset<U>,
+        new_size: TextSize<U>,
+        new_lines: Box<[u32]>,
+    ) -> Self {
+        Self::new(base, offset, new_size, new_lines)
     }
 }
 
@@ -98,6 +112,7 @@ impl<'a, P: TextPosition, U: TextUnit> TextEdit<'a, P, U> {
                 actual,
             });
         }
+        check_line_offsets(content, &edit.new_lines)?;
         Ok(Self::new(edit.base, edit.offset, content))
     }
 
@@ -105,7 +120,7 @@ impl<'a, P: TextPosition, U: TextUnit> TextEdit<'a, P, U> {
     #[inline(always)]
     pub fn from_structural_edit(edit: StructuralEdit<P, U>, content: &'a str) -> Self {
         Self::try_from_structural_edit(edit, content)
-            .expect("structural and text edit sizes differ")
+            .expect("structural edit metadata differs from text")
     }
 
     /// Return the content-free structural edit represented by this edit.
@@ -119,6 +134,7 @@ impl<'a, P: TextPosition, U: TextUnit> TextEdit<'a, P, U> {
             base: self.base.clone(),
             offset: self.offset,
             new_size: super::TextSize::new(new_size),
+            new_lines: collect_line_offsets(self.content)?,
         })
     }
 
@@ -145,14 +161,17 @@ pub struct TextEditBatch<'a, B: TextPositionBatch, U: TextUnit> {
 }
 
 /// Content-free snapshot batch for models that track positions without storing text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructuralEditBatch<'a, B: TextPositionBatch, U: TextUnit> {
     /// Base positions in the original document.
     pub positions: &'a B,
     /// Signed displacement shared by all selections.
     pub offset: TextOffset<U>,
     /// Replacement content size in U.
-    pub new_size: super::TextSize<U>,
+    pub new_size: TextSize<U>,
+    /// Strictly increasing byte offsets of LF bytes relative to the replacement start.
+    /// An empty slice represents a replacement with no LF bytes.
+    pub new_lines: Box<[u32]>,
 }
 
 impl<'a, B: TextPositionBatch, U: TextUnit> StructuralEditBatch<'a, B, U> {
@@ -161,12 +180,14 @@ impl<'a, B: TextPositionBatch, U: TextUnit> StructuralEditBatch<'a, B, U> {
     pub const fn new(
         positions: &'a B,
         offset: TextOffset<U>,
-        new_size: super::TextSize<U>,
+        new_size: TextSize<U>,
+        new_lines: Box<[u32]>,
     ) -> Self {
         Self {
             positions,
             offset,
             new_size,
+            new_lines,
         }
     }
 }
@@ -178,6 +199,8 @@ pub enum TextEditContentError {
     SizeOverflow,
     /// The structural edit's declared size differs from the supplied text.
     SizeMismatch { expected: u32, actual: u32 },
+    /// The supplied LF offsets differ from those in the replacement text.
+    LineBreakMismatch,
 }
 
 impl std::fmt::Display for TextEditContentError {
@@ -210,6 +233,7 @@ impl<'a, B: TextPositionBatch, U: TextUnit> TextEditBatch<'a, B, U> {
                 actual,
             });
         }
+        check_line_offsets(content, &edit.new_lines)?;
         Ok(Self::new(edit.positions, edit.offset, content))
     }
 
@@ -217,7 +241,7 @@ impl<'a, B: TextPositionBatch, U: TextUnit> TextEditBatch<'a, B, U> {
     #[inline(always)]
     pub fn from_structural_edit(edit: StructuralEditBatch<'a, B, U>, content: &'a str) -> Self {
         Self::try_from_structural_edit(edit, content)
-            .expect("structural and text batch sizes differ")
+            .expect("structural batch metadata differs from text")
     }
 
     /// Return the content-free structural batch represented by this edit.
@@ -230,8 +254,36 @@ impl<'a, B: TextPositionBatch, U: TextUnit> TextEditBatch<'a, B, U> {
             positions: self.positions,
             offset: self.offset,
             new_size: super::TextSize::new(new_size),
+            new_lines: collect_line_offsets(self.content)?,
         })
     }
+}
+
+fn collect_line_offsets(text: &str) -> Result<Box<[u32]>, TextEditContentError> {
+    u32::try_from(text.len()).map_err(|_| TextEditContentError::SizeOverflow)?;
+    Ok(memchr::memchr_iter(b'\n', text.as_bytes())
+        .map(|at| at as u32)
+        .collect())
+}
+
+fn check_line_offsets(text: &str, offsets: &[u32]) -> Result<(), TextEditContentError> {
+    if memchr::memchr_iter(b'\n', text.as_bytes()).eq(offsets.iter().map(|&at| at as usize)) {
+        Ok(())
+    } else {
+        Err(TextEditContentError::LineBreakMismatch)
+    }
+}
+
+pub(crate) fn validate_line_offsets(
+    size: u32,
+    offsets: &[u32],
+) -> Result<(), super::StructuralOffsetEditError> {
+    if offsets.last().is_some_and(|&at| at >= size)
+        || offsets.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(super::StructuralOffsetEditError::InvalidLineBreakOffsets);
+    }
+    Ok(())
 }
 
 /// Checked text editing in document coordinates.

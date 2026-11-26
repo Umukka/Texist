@@ -5,13 +5,13 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 use texist::{
-    anchor::{
+    backends::{
         BstAnchor as Anchor, BstAnchorPair as Pair, StructuralAnchorBst1D, StructuralAnchorBst2D,
         StructuralSegment2D,
     },
     model::{
-        AbsolutePosition, BoundsSpan, Extent, OffsetSpan, Point, PositionSliceBatch, Row,
-        SpanSliceBatch, TextOffset, TextSize,
+        AbsolutePosition, BatchStructuralOffsetEditError, BoundsSpan, Extent, OffsetSpan, Point,
+        PositionSliceBatch, Row, SpanSliceBatch, TextEdit, TextEditBatch, TextOffset, TextSize,
         anchor::{
             AnchorAffinity, AnchorHandle, CoincidentAnchorAccess, CreateAnchor, CreatePair,
             DestroyAnchor, DestroyPair, PairAffinity, PairAnchors, PositionOperations,
@@ -418,16 +418,16 @@ fn structural_2d_edits_and_position_forms() {
     let pair = model.create_pair(Row::new(1), PairAffinity::Inner);
     let bounds: BoundsSpan<AbsolutePosition<ByteUnit>> = model.resolve_span(pair);
     assert_eq!((bounds.start.raw, bounds.end.raw), (3, 5));
-    model.insert(point, StructuralSegment2D::from("\nx"));
+    model.apply_structural_edit(TextEdit::<_, ByteUnit>::insert(point, "\nx").structural_edit());
     let resolved: AbsolutePosition<ByteUnit> = model.resolve_position(point);
     assert_eq!(resolved.raw, 6);
-    model.replace(Row::new(0), StructuralSegment2D::from("Q"));
+    model.replace(Row::new(0).start(), ByteUnit::offset(2), ByteUnit::size(1));
     let resolved: AbsolutePosition<ByteUnit> = model.resolve_position(start);
     assert_eq!(resolved.raw, 2);
     assert_eq!(model.size(), TextSize::new(10));
-    let batches = vec![span(0, 1), span(8, 9)];
-    let batches = SpanSliceBatch::new(&batches);
-    model.batch_replace(&batches, StructuralSegment2D::default());
+    let positions = [pos(0), pos(8)];
+    let positions = PositionSliceBatch::new(&positions);
+    model.batch_apply_edit(&positions, ByteUnit::offset(1), ByteUnit::size(0));
     assert_eq!(model.size(), TextSize::new(8));
 }
 
@@ -436,13 +436,12 @@ fn structural_2d_edits_and_position_forms() {
 fn overlapping_batch_is_rejected_before_mutation() {
     let mut model = StructuralAnchorBst2D::with_root(StructuralSegment2D::from("abcdefgh"));
     let anchor = model.create_anchor(pos(6), AnchorAffinity::After);
-    let spans = vec![span(1, 4), span(3, 6)];
-    let spans = SpanSliceBatch::new(&spans);
-    assert!(
-        catch_unwind(AssertUnwindSafe(
-            || model.batch_replace(&spans, StructuralSegment2D::from("x"))
-        ))
-        .is_err()
+    let positions = [pos(1), pos(3)];
+    let positions = PositionSliceBatch::new(&positions);
+    let batch = TextEditBatch::new(&positions, ByteUnit::offset(3), "x\n");
+    assert_eq!(
+        model.try_apply_structural_batch(batch.try_structural_edit().unwrap()),
+        Err(BatchStructuralOffsetEditError::OverlappingEdits),
     );
     assert_eq!(model.size(), TextSize::new(8));
     let resolved: AbsolutePosition<ByteUnit> = model.resolve_position(anchor);

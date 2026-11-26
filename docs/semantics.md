@@ -34,7 +34,10 @@ individual line ranges. CR in CRLF remains part of the line content.
 `TextEdit` replaces the range between the base and the base plus its offset.
 A zero offset inserts. Empty content deletes the selected range.
 `StructuralEdit` describes the same operation using the size of the
-replacement in the chosen unit.
+replacement in the chosen unit. Its `new_lines` field contains strictly
+increasing, replacement-local byte offsets of LF bytes. An empty slice
+represents zero LF bytes. Line-aware structural models validate these
+offsets before editing.
 
 Every entry in a checked batch refers to the same original document. Entries
 share the offset and replacement. Nonempty selections must be disjoint.

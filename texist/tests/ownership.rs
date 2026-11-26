@@ -2,8 +2,7 @@
 
 use std::{cell::Cell, rc::Rc};
 use texist::{
-    anchor::{AnchorBst, BstAnchor as Anchor},
-    bst::TextSegment,
+    backends::{AnchorBst, BstAnchor as Anchor},
     model::{
         BoundsSpan,
         anchor::{
@@ -11,7 +10,7 @@ use texist::{
             DestroyAnchor, DestroyPair, PairAffinity, PairAnchors,
         },
     },
-    sumtree::{Segment, Summary},
+    sumtree::{Segment, Summary, bst::TextSegment},
 };
 use unyk::num::AdditiveIdentity;
 

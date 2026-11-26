@@ -1,5 +1,4 @@
 //! Requested heap bytes on the benchmark thread during a profiling scope.
-#![cfg_attr(not(feature = "bench-memory"), allow(dead_code))]
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -7,7 +6,7 @@ use std::{
 
 struct Allocator;
 
-#[cfg_attr(feature = "bench-memory", global_allocator)]
+#[global_allocator]
 static ALLOCATOR: Allocator = Allocator;
 
 #[derive(Clone, Copy, Default)]
@@ -68,10 +67,6 @@ unsafe impl GlobalAlloc for Allocator {
 }
 
 pub fn profile<T>(case: &str, backend: &str, setup: impl FnOnce() -> T, run: impl FnOnce(&mut T)) {
-    assert!(
-        cfg!(feature = "bench-memory"),
-        "--profile-memory requires --features bench-memory"
-    );
     // Only setup-owned state may be freed or resized during the measured operation.
     STATS.set(Some(Stats::default()));
     let mut state = setup();

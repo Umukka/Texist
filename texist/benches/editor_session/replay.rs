@@ -19,7 +19,6 @@ pub struct Counts {
     pub misses: u64,
     pub invalidations: u64,
     pub refreshes: u64,
-    pub rebases: u64,
     pub frame_builds: u64,
     pub frame_hits: u64,
     pub frame_invalidations: u64,
@@ -93,11 +92,6 @@ impl Frame {
     }
 }
 
-struct Change<'a> {
-    edits: &'a [Edit],
-    inserted: usize,
-}
-
 pub struct Replay<'a, B, const PROFILE: bool> {
     pub backend: B,
     pub counts: Counts,
@@ -110,7 +104,7 @@ pub struct Replay<'a, B, const PROFILE: bool> {
     pub active: Vec<usize>,
     pub collapsed: Vec<bool>,
     cache: Vec<Option<(usize, usize)>>,
-    changes: Vec<Change<'a>>,
+    revision: usize,
     frame: Frame,
     valid_frame: bool,
     scratch: Vec<usize>,
@@ -140,11 +134,7 @@ impl<'a, B: Backend, const PROFILE: bool> Replay<'a, B, PROFILE> {
             } else {
                 Vec::new()
             },
-            changes: if policy == Policy::Persistent && B::CACHE_POSITIONS {
-                Vec::with_capacity(trace.actions.len())
-            } else {
-                Vec::new()
-            },
+            revision: 0,
             frame: Frame {
                 lines: Vec::with_capacity(viewport),
                 ..Frame::default()
@@ -157,15 +147,9 @@ impl<'a, B: Backend, const PROFILE: bool> Replay<'a, B, PROFILE> {
 
     fn resolve<const FRESH: bool>(&mut self, id: usize) -> usize {
         if !FRESH && !self.cache.is_empty() {
-            if let Some((mut at, revision)) = self.cache[id] {
-                for change in &self.changes[revision..] {
-                    let next = shifted(at, change.edits, change.inserted);
-                    if PROFILE && next != at {
-                        self.counts.rebases += 1;
-                    }
-                    at = next;
-                }
-                self.cache[id] = Some((at, self.changes.len()));
+            if let Some((at, revision)) = self.cache[id]
+                && revision == self.revision
+            {
                 if PROFILE {
                     self.counts.hits += 1;
                 }
@@ -182,7 +166,7 @@ impl<'a, B: Backend, const PROFILE: bool> Replay<'a, B, PROFILE> {
         }
         let at = self.backend.resolve(id);
         if !FRESH && !self.cache.is_empty() {
-            self.cache[id] = Some((at, self.changes.len()));
+            self.cache[id] = Some((at, self.revision));
         }
         at
     }
@@ -244,8 +228,12 @@ impl<'a, B: Backend, const PROFILE: bool> Replay<'a, B, PROFILE> {
                 }
             }
         }
-        if !self.cache.is_empty() && edits.iter().any(|e| e.chars.len() != inserted) {
-            self.changes.push(Change { edits, inserted });
+        if !self.cache.is_empty()
+            && edits
+                .iter()
+                .any(|edit| !edit.chars.is_empty() || inserted != 0)
+        {
+            self.revision += 1;
         }
         let retired = retire.map_or(0..0, |block| {
             let (ids, feature) = &self.trace.blocks[block];
@@ -379,10 +367,9 @@ impl<'a, B: Backend, const PROFILE: bool> Replay<'a, B, PROFILE> {
 
     pub fn check_cached_positions(&self, expected: &[Option<usize>]) {
         for (id, entry) in self.cache.iter().enumerate() {
-            if let Some((mut at, revision)) = *entry {
-                for change in &self.changes[revision..] {
-                    at = shifted(at, change.edits, change.inserted);
-                }
+            if let Some((at, revision)) = *entry
+                && revision == self.revision
+            {
                 assert_eq!(Some(at), expected[id], "cached position {id}");
                 assert_eq!(at, self.backend.resolve(id), "fresh position {id}");
             }

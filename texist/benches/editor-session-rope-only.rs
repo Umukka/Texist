@@ -16,11 +16,11 @@ use criterion::{
 use editor_core::LineIndex;
 use ropey::Rope;
 use texist::{
+    backends::{AdaptiveSumTreeRope2D, FixedSumTreeRope2D, RopeBst2D, RopeFenwick2D},
     model::{
-        AbsolutePosition, BoundsSpan, EditText, PositionSliceBatch, ReadTextSpan, TextEdit,
-        TextEditBatch, unit::CharUnit,
+        AbsolutePosition, BoundsSpan, EditText, LoadFromReader, PositionSliceBatch, ReadTextSpan,
+        TextEdit, TextEditBatch, unit::CharUnit,
     },
-    rope::{RopeBst2D, SumTreeRope2D},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,9 @@ trait Backend: Sized {
     const NAME: &'static str;
 
     fn new(text: &str) -> Self;
+    fn load_for_read_comparison(text: &str) -> (&'static str, Self) {
+        ("from_text", Self::new(text))
+    }
     fn replace(&mut self, range: Range<usize>, text: &str) -> Box<str>;
     fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) -> Vec<Box<str>>;
     fn read(&self, range: Range<usize>) -> String;
@@ -54,6 +57,13 @@ macro_rules! texist_backend {
 
             fn new(text: &str) -> Self {
                 Self::from_text(text)
+            }
+
+            fn load_for_read_comparison(text: &str) -> (&'static str, Self) {
+                (
+                    "from_reader",
+                    Self::try_from_reader(text.as_bytes()).unwrap(),
+                )
             }
 
             fn replace(&mut self, range: Range<usize>, text: &str) -> Box<str> {
@@ -92,7 +102,9 @@ macro_rules! texist_backend {
     };
 }
 
-texist_backend!(SumTreeRope2D, "texist_sumtree");
+texist_backend!(AdaptiveSumTreeRope2D, "texist_adaptive_sumtree_rope");
+texist_backend!(FixedSumTreeRope2D, "texist_fixed_sumtree_rope");
+texist_backend!(RopeFenwick2D, "texist_rope_fenwick");
 texist_backend!(RopeBst2D, "texist_rope_bst");
 
 impl Backend for LineIndex {
@@ -321,20 +333,32 @@ fn bench_reads<B: Backend>(
     });
 }
 
+macro_rules! rope_backends {
+    ($apply:ident $(, $args:tt)*) => {
+        $apply!([RopeBst2D, AdaptiveSumTreeRope2D, FixedSumTreeRope2D, RopeFenwick2D, LineIndex, Rope] $(, $args)*)
+    };
+}
+
+macro_rules! run_selected {
+    ([$($backend:ty),+], $bench:ident, $args:tt) => {
+        $(if backend_selected(<$backend>::NAME) {
+            run_selected!(@call $backend, $bench, $args);
+        })+
+    };
+    (@call $backend:ty, $bench:ident, ($($arg:expr),+)) => {
+        $bench::<$backend>($($arg),+)
+    };
+}
+
 macro_rules! bench_backends {
-    ($bench:ident($($arg:expr),+)) => {
-        if backend_selected(RopeBst2D::NAME) {
-            $bench::<RopeBst2D>($($arg),+);
-        }
-        if backend_selected(SumTreeRope2D::NAME) {
-            $bench::<SumTreeRope2D>($($arg),+);
-        }
-        if backend_selected(LineIndex::NAME) {
-            $bench::<LineIndex>($($arg),+);
-        }
-        if backend_selected(Rope::NAME) {
-            $bench::<Rope>($($arg),+);
-        }
+    ($bench:ident $args:tt) => {
+        rope_backends!(run_selected, $bench, $args)
+    };
+}
+
+macro_rules! backend_names {
+    ([$($backend:ty),+]) => {
+        [$(<$backend>::NAME),+]
     };
 }
 
@@ -422,17 +446,33 @@ fn bench_document(c: &mut Criterion, trace: &trace::Trace, case: &str, queries: 
     bench_backends!(bench_reads(&mut group, source, &ranges));
 }
 
+fn bench_paste_reads<B: Backend>(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    paste: &str,
+    source: &str,
+    ranges: &[Range<usize>],
+) {
+    let (loaded_label, loaded) = B::load_for_read_comparison(source);
+    let mut pasted = B::new("[]");
+    assert!(pasted.replace(1..1, paste).is_empty());
+    let end = source.chars().count();
+    assert_eq!(pasted.read(0..end), source, "{}", B::NAME);
+    for (layout, rope) in [(loaded_label, &loaded), ("after_paste", &pasted)] {
+        group.bench_function(BenchmarkId::new(B::NAME, layout), |b| {
+            b.iter(|| {
+                for range in black_box(ranges) {
+                    black_box(rope.read(range.clone()));
+                }
+            });
+        });
+    }
+}
+
 fn main() {
     let memory_only = std::env::args().any(|arg| arg == "--profile-memory");
     if let Ok(selected) = std::env::var("TEXIST_PERF_BACKEND") {
         assert!(
-            [
-                RopeBst2D::NAME,
-                SumTreeRope2D::NAME,
-                LineIndex::NAME,
-                Rope::NAME
-            ]
-            .contains(&selected.as_str()),
+            rope_backends!(backend_names).contains(&selected.as_str()),
             "unknown TEXIST_PERF_BACKEND"
         );
         assert!(!memory_only, "TEXIST_PERF_BACKEND cannot profile memory");
@@ -483,7 +523,18 @@ fn main() {
             bench_backends!(profile_document(&trace.text, case.name, &queries));
         }
     }
-    if let Some(criterion) = criterion {
+    if let Some(mut criterion) = criterion {
+        let paste = "let note = \"café🙂\";\n".repeat(16_384);
+        let source = format!("[{paste}]");
+        let chars = source.chars().count();
+        let ranges: [_; 64] = std::array::from_fn(|i| {
+            let start = chars - 4096 + i * 63;
+            start..start + 16
+        });
+        let mut group = criterion.benchmark_group("editor-session-rope-only/paste_tail_reads");
+        group.throughput(Throughput::Elements(ranges.len() as u64));
+        bench_backends!(bench_paste_reads(&mut group, &paste, &source, &ranges));
+        group.finish();
         criterion.final_summary();
     }
 }

@@ -2,10 +2,12 @@ use std::ops::Range;
 
 use editor_core::{AnchorBias, LineIndex, TextAnchor};
 use texist::{
-    anchor::{
-        AnchorBst, BstAnchor as Anchor, ChunkedApl as Capl, ChunkedAplAnchor, StructuralAnchorBst1D,
+    backends::{
+        AdaptiveSumTreeAnchor1D, AnchorBst, AnchorFenwick1D, AnchorFenwickAnchor,
+        AnchoredAdaptiveSumTreeRope2D, AnchoredFixedSumTreeRope2D, AnchoredRopeFenwick2D,
+        BstAnchor as Anchor, FixedSumTreeAnchor, FixedSumTreeAnchor1D, RopeBst2D,
+        StructuralAnchorBst1D, SumTreeAnchor,
     },
-    bst::{BytePosition, SizeIn},
     model::{
         AbsolutePosition, BoundsSpan, EditText, Point, PositionSliceBatch, ReadTextSpan, Row,
         SortedAbsolutePositionBatch, StructuralEdit, StructuralEditBatch, TextEdit, TextEditBatch,
@@ -16,7 +18,7 @@ use texist::{
         },
         unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
     },
-    rope::{AnchoredSumTreeRope2D, RopeBst2D, SumTreeAnchor},
+    sumtree::{SizeIn, bst::BytePosition},
 };
 
 use super::trace::{Edit, Trace};
@@ -141,13 +143,13 @@ fn updated_line_count(lines: usize, edits: &[Edit], added_lines: usize) -> usize
     lines + added_lines * edits.len() - edits.iter().map(|edit| edit.removed_lines).sum::<usize>()
 }
 
-pub struct TexistAnchor {
+pub struct TexistAnchorBst1D {
     model: StructuralAnchorBst1D,
     anchors: Vec<Anchor>,
     line_count: usize,
 }
 
-impl Backend for TexistAnchor {
+impl Backend for TexistAnchorBst1D {
     const NAME: &'static str = "texist_anchor_bst";
     const HANDLE_LOOKUP: bool = true;
     const STORES_TEXT: bool = false;
@@ -179,6 +181,7 @@ impl Backend for TexistAnchor {
                 pos(edit.chars.start),
                 TextOffset::new(i32::try_from(edit.chars.len()).expect("edit width fits i32")),
                 size,
+                Box::new([]),
             );
             StructuralEditModel::<AbsolutePosition<ByteUnit>, ByteUnit>::apply_structural_edit(
                 &mut self.model,
@@ -197,6 +200,7 @@ impl Backend for TexistAnchor {
                 &starts,
                 TextOffset::new(i32::try_from(width).expect("edit width fits i32")),
                 size,
+                Box::new([]),
             );
             // SAFETY: Trace batches are documented as ascending and disjoint in
             // original-document coordinates; each edit in this fixture shares
@@ -224,7 +228,7 @@ impl Backend for TexistAnchor {
     }
 }
 
-impl CursorQueries for TexistAnchor {
+impl CursorQueries for TexistAnchorBst1D {
     fn nearest_with_cursor(&mut self, focus_id: usize, offsets: &[i32]) -> u64 {
         nearest_with_cursor::<_, ByteUnit, { u32::MAX }>(
             &mut self.model,
@@ -234,26 +238,29 @@ impl CursorQueries for TexistAnchor {
     }
 }
 
-pub struct ChunkedApl {
-    model: Capl,
-    anchors: Vec<ChunkedAplAnchor>,
+macro_rules! structural_backend {
+    ($adapter:ident, $model:ty, $anchor:ty, $name:literal, $new:expr) => {
+pub struct $adapter {
+    model: $model,
+    anchors: Vec<$anchor>,
     line_count: usize,
 }
 
-impl Backend for ChunkedApl {
-    const NAME: &'static str = "texist_chunked_apl";
+impl Backend for $adapter {
+    const NAME: &'static str = $name;
     const HANDLE_LOOKUP: bool = true;
     const STORES_TEXT: bool = false;
 
     fn new(trace: &Trace) -> Self {
-        let mut model = Capl::with_size(TextSize::new(trace.chars as u32), TextSize::new(1024));
+        let mut model =
+            ($new)(TextSize::new(trace.chars as u32));
         let positions = trace
             .anchors
             .iter()
             .map(|&at| AbsolutePosition::<ByteUnit>::new(at as u32))
             .collect::<Box<[_]>>();
         let positions = PositionSliceBatch::new(&positions);
-        let mut anchors = vec![ChunkedAplAnchor::START_SENTINEL; trace.anchors.len()];
+        let mut anchors = vec![<$anchor>::START_SENTINEL; trace.anchors.len()];
         model.batch_create_anchors(&positions, &mut anchors, AnchorAffinity::After);
         Self {
             model,
@@ -276,6 +283,7 @@ impl Backend for ChunkedApl {
                 AbsolutePosition::<ByteUnit>::new(edit.chars.start as u32),
                 TextOffset::new(i32::try_from(edit.chars.len()).expect("edit width fits i32")),
                 size,
+                Box::new([]),
             );
             StructuralEditModel::<AbsolutePosition<ByteUnit>, ByteUnit>::apply_structural_edit(
                 &mut self.model,
@@ -293,6 +301,7 @@ impl Backend for ChunkedApl {
                 &positions,
                 TextOffset::new(i32::try_from(width).expect("edit width fits i32")),
                 size,
+                Box::new([]),
             );
             // SAFETY: Trace batches are ascending and disjoint in original
             // coordinates, and all selections have the same width.
@@ -304,7 +313,7 @@ impl Backend for ChunkedApl {
             }
             .expect("structural batch edit failed");
         }
-        self.anchors[retired].fill(ChunkedAplAnchor::START_SENTINEL);
+        self.anchors[retired].fill(<$anchor>::START_SENTINEL);
         self.line_count = updated_line_count(self.line_count, edits, added_lines);
     }
 
@@ -319,6 +328,30 @@ impl Backend for ChunkedApl {
         self.line_count
     }
 }
+    };
+}
+
+structural_backend!(
+    TexistAnchorFenwick1D,
+    AnchorFenwick1D,
+    AnchorFenwickAnchor,
+    "texist_anchor_fenwick",
+    |size| AnchorFenwick1D::with_size(size, TextSize::new(1024))
+);
+structural_backend!(
+    TexistAdaptiveSumTreeAnchor1D,
+    AdaptiveSumTreeAnchor1D,
+    SumTreeAnchor,
+    "texist_adaptive_sumtree_anchor",
+    AdaptiveSumTreeAnchor1D::with_size
+);
+structural_backend!(
+    TexistFixedSumTreeAnchor1D,
+    FixedSumTreeAnchor1D,
+    FixedSumTreeAnchor,
+    "texist_fixed_sumtree_anchor",
+    |size| FixedSumTreeAnchor1D::with_size(size, TextSize::new(1024))
+);
 
 pub struct Texist {
     rope: RopeBst2D,
@@ -425,106 +458,131 @@ impl CursorQueries for Texist {
     }
 }
 
-pub struct TexistAnchoredSumTree {
-    rope: AnchoredSumTreeRope2D,
-    anchors: Vec<SumTreeAnchor>,
-    line_count: usize,
+macro_rules! combined_backend {
+    ($adapter:ident, $model:ty, $anchor:ty, $name:literal) => {
+        pub struct $adapter {
+            rope: $model,
+            anchors: Vec<$anchor>,
+            line_count: usize,
+        }
+
+        impl Backend for $adapter {
+            const NAME: &'static str = $name;
+            const HANDLE_LOOKUP: bool = true;
+            const STORES_TEXT: bool = true;
+
+            fn new(trace: &Trace) -> Self {
+                let byte_anchors = char_positions_to_bytes(&trace.text, &trace.anchors);
+                let mut rope = <$model>::from_text(trace.text.as_str());
+                let positions = byte_anchors
+                    .into_iter()
+                    .map(|at| AbsolutePosition::<ByteUnit>::new(at as u32))
+                    .collect::<Box<[_]>>();
+                let positions = PositionSliceBatch::new(&positions);
+                let mut anchors = vec![<$anchor>::START_SENTINEL; trace.anchors.len()];
+                rope.batch_create_anchors(&positions, &mut anchors, AnchorAffinity::After);
+                Self {
+                    rope,
+                    anchors,
+                    line_count: trace.lines,
+                }
+            }
+
+            fn edit(
+                &mut self,
+                edits: &[Edit],
+                text: &str,
+                _: usize,
+                added_lines: usize,
+                retired: Range<usize>,
+            ) {
+                if let [edit] = edits {
+                    self.rope.apply_edit(TextEdit::new(
+                        CharUnit::position(edit.chars.start as u32),
+                        CharUnit::offset(
+                            i32::try_from(edit.chars.len()).expect("edit width fits i32"),
+                        ),
+                        text,
+                    ));
+                } else {
+                    let width = edits[0].chars.len();
+                    debug_assert!(edits.iter().all(|edit| edit.chars.len() == width));
+                    let starts = edits
+                        .iter()
+                        .map(|edit| CharUnit::position(edit.chars.start as u32))
+                        .collect::<Box<[_]>>();
+                    let starts = PositionSliceBatch::new(&starts);
+                    self.rope.apply_batch(TextEditBatch::new(
+                        &starts,
+                        CharUnit::offset(i32::try_from(width).expect("edit width fits i32")),
+                        text,
+                    ));
+                }
+                self.anchors[retired].fill(<$anchor>::START_SENTINEL);
+                self.line_count = updated_line_count(self.line_count, edits, added_lines);
+            }
+
+            fn resolve(&self, id: usize) -> usize {
+                let at: Position = self.rope.resolve_position(self.anchors[id]);
+                at.raw as usize
+            }
+
+            fn lines(&self, rows: Range<usize>, out: &mut Vec<usize>) {
+                self.rope
+                    .visit_row_starts::<CharUnit>(rows.start as u32..rows.end as u32, |at| {
+                        out.push(at.raw as usize)
+                    });
+            }
+
+            fn len(&self) -> usize {
+                self.rope.size_in::<CharUnit>().raw as usize
+            }
+
+            fn text(&self, range: Range<usize>) -> String {
+                self.rope.read_span(span(range.start, range.end))
+            }
+
+            fn point(&self, row: usize, column: usize) -> usize {
+                let at: Position = self.rope.resolve_position(Point::new(
+                    Row::new(row as u32),
+                    TextSize::new(column as u32),
+                ));
+                at.raw as usize
+            }
+
+            fn utf16_point(&self, row: usize, column: usize) -> usize {
+                let at: AbsolutePosition<Utf16Unit> = self.rope.resolve_position(Point::new(
+                    Row::new(row as u32),
+                    TextSize::new(column as u32),
+                ));
+                at.raw as usize
+            }
+
+            fn line_count(&self) -> usize {
+                self.line_count
+            }
+        }
+    };
 }
 
-impl Backend for TexistAnchoredSumTree {
-    const NAME: &'static str = "texist_anchored_sumtree";
-    const HANDLE_LOOKUP: bool = true;
-    const STORES_TEXT: bool = true;
-
-    fn new(trace: &Trace) -> Self {
-        let byte_anchors = char_positions_to_bytes(&trace.text, &trace.anchors);
-        let mut rope = AnchoredSumTreeRope2D::from_text(trace.text.as_str());
-        let positions = byte_anchors
-            .into_iter()
-            .map(|at| AbsolutePosition::<ByteUnit>::new(at as u32))
-            .collect::<Box<[_]>>();
-        let positions = PositionSliceBatch::new(&positions);
-        let mut anchors = vec![SumTreeAnchor::START_SENTINEL; trace.anchors.len()];
-        rope.batch_create_anchors(&positions, &mut anchors, AnchorAffinity::After);
-        Self {
-            rope,
-            anchors,
-            line_count: trace.lines,
-        }
-    }
-
-    fn edit(
-        &mut self,
-        edits: &[Edit],
-        text: &str,
-        _: usize,
-        added_lines: usize,
-        retired: Range<usize>,
-    ) {
-        if let [edit] = edits {
-            self.rope.apply_edit(TextEdit::new(
-                CharUnit::position(edit.chars.start as u32),
-                CharUnit::offset(i32::try_from(edit.chars.len()).expect("edit width fits i32")),
-                text,
-            ));
-        } else {
-            let width = edits[0].chars.len();
-            debug_assert!(edits.iter().all(|edit| edit.chars.len() == width));
-            let starts = edits
-                .iter()
-                .map(|edit| CharUnit::position(edit.chars.start as u32))
-                .collect::<Box<[_]>>();
-            let starts = PositionSliceBatch::new(&starts);
-            self.rope.apply_batch(TextEditBatch::new(
-                &starts,
-                CharUnit::offset(i32::try_from(width).expect("edit width fits i32")),
-                text,
-            ));
-        }
-        self.anchors[retired].fill(SumTreeAnchor::START_SENTINEL);
-        self.line_count = updated_line_count(self.line_count, edits, added_lines);
-    }
-
-    fn resolve(&self, id: usize) -> usize {
-        let at: Position = self.rope.resolve_position(self.anchors[id]);
-        at.raw as usize
-    }
-
-    fn lines(&self, rows: Range<usize>, out: &mut Vec<usize>) {
-        self.rope
-            .visit_row_starts::<CharUnit>(rows.start as u32..rows.end as u32, |at| {
-                out.push(at.raw as usize)
-            });
-    }
-
-    fn len(&self) -> usize {
-        self.rope.size_in::<CharUnit>().raw as usize
-    }
-
-    fn text(&self, range: Range<usize>) -> String {
-        self.rope.read_span(span(range.start, range.end))
-    }
-
-    fn point(&self, row: usize, column: usize) -> usize {
-        let at: Position = self.rope.resolve_position(Point::new(
-            Row::new(row as u32),
-            TextSize::new(column as u32),
-        ));
-        at.raw as usize
-    }
-
-    fn utf16_point(&self, row: usize, column: usize) -> usize {
-        let at: AbsolutePosition<Utf16Unit> = self.rope.resolve_position(Point::new(
-            Row::new(row as u32),
-            TextSize::new(column as u32),
-        ));
-        at.raw as usize
-    }
-
-    fn line_count(&self) -> usize {
-        self.line_count
-    }
-}
+combined_backend!(
+    TexistAnchoredAdaptiveSumTreeRope2D,
+    AnchoredAdaptiveSumTreeRope2D,
+    SumTreeAnchor,
+    "texist_anchored_adaptive_sumtree_rope"
+);
+combined_backend!(
+    TexistAnchoredFixedSumTreeRope2D,
+    AnchoredFixedSumTreeRope2D,
+    FixedSumTreeAnchor,
+    "texist_anchored_fixed_sumtree_rope"
+);
+combined_backend!(
+    TexistAnchoredRopeFenwick2D,
+    AnchoredRopeFenwick2D,
+    AnchorFenwickAnchor,
+    "texist_anchored_rope_fenwick"
+);
 
 pub struct Core<const WITH_TEXT: bool> {
     index: Option<LineIndex>,

@@ -1,6 +1,6 @@
 [package]
 name = "texist"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Ropes, anchors, and combined text structures for editors"
@@ -9,9 +9,6 @@ readme = "README.md"
 keywords = ["text", "rope", "anchors", "editor"]
 categories = ["text-processing", "data-structures"]
 repository = "https://codeberg.org/umukka/Texist.git"
-
-[features]
-bench-memory = []
 
 [dependencies]
 memchr = "2"
@@ -34,3 +31,39 @@ harness = false
 [[bench]]
 name = "editor-session-rope-only"
 harness = false
+
+[[example]]
+name = "basic_rope"
+path = "examples/basic_rope.rs"
+
+[[example]]
+name = "persistent_anchors"
+path = "examples/persistent_anchors.rs"
+
+[[example]]
+name = "anchor_pairs"
+path = "examples/anchor_pairs.rs"
+
+[[example]]
+name = "unicode_coordinates"
+path = "examples/unicode_coordinates.rs"
+
+[[example]]
+name = "batch_editing"
+path = "examples/batch_editing.rs"
+
+[[example]]
+name = "viewport_rendering"
+path = "examples/viewport_rendering.rs"
+
+[[example]]
+name = "linear_history"
+path = "examples/linear_history.rs"
+
+[[example]]
+name = "branching_history"
+path = "examples/branching_history.rs"
+
+[[example]]
+name = "external_text_storage"
+path = "examples/external_text_storage.rs"

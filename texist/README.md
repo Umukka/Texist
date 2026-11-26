@@ -6,11 +6,11 @@ Line-aware variants also support line lookup and viewport reads.
 
 ## Installation
 
-Texist 0.10 requires Rust 1.95 or later. Add it to your dependencies.
+Texist 0.11 requires Rust 1.95 or later. Add it to your dependencies.
 
 ```toml
 [dependencies]
-texist = "0.10"
+texist = "0.11"
 ```
 
 ## Edit a rope
@@ -21,11 +21,11 @@ removed text.
 
 ```rust
 use texist::{
+    backends::AdaptiveSumTreeRope2D,
     model::{BoundsSpan, EditText, ReadTextSpan, TextEdit, unit::CharUnit},
-    rope::SumTreeRope2D,
 };
 
-let mut rope = SumTreeRope2D::from_text("a🙂c");
+let mut rope = AdaptiveSumTreeRope2D::from_text("a🙂c");
 let removed = rope.try_apply_edit(TextEdit::replace(
     CharUnit::position(1),
     CharUnit::offset(1),
@@ -50,12 +50,12 @@ position. `Before` keeps it at the start of the insertion.
 
 ```rust
 use texist::{
+    backends::RopeBst2D,
     model::{
         AbsolutePosition, EditText, TextEdit,
         anchor::{AnchorAffinity, CreateAnchor, DestroyAnchor, PositionResolution},
         unit::CharUnit,
     },
-    rope::RopeBst2D,
 };
 
 let mut rope = RopeBst2D::from_text("hello");
@@ -74,13 +74,21 @@ endpoints are destroyed.
 
 ## Backend selection
 
+Import concrete types directly from `texist::backends`. Shared types and
+traits are available under `texist::model`.
+
 | Import | Use |
 | --- | --- |
-| `rope::{SumTreeRope1D, SumTreeRope2D}` | Store text in adaptive chunks. |
-| `rope::{RopeBst1D, RopeBst2D}` | Store text with anchors backed by stable tree boundaries. |
-| `rope::{AnchoredSumTreeRope1D, AnchoredSumTreeRope2D}` | Store text with packed anchors in each leaf. |
-| `anchor::{StructuralAnchorBst1D, StructuralAnchorBst2D}` | Maintain tree-backed anchors for external text. Supply line metadata to the 2D variant. |
-| `anchor::ChunkedApl` | Maintain byte anchors for external text, using a fixed number of chunks. |
+| `backends::{AdaptiveSumTreeRope1D, AdaptiveSumTreeRope2D}` | Store text in adaptive chunks. |
+| `backends::{RopeBst1D, RopeBst2D}` | Store text with anchors backed by stable tree boundaries. |
+| `backends::{AnchoredAdaptiveSumTreeRope1D, AnchoredAdaptiveSumTreeRope2D}` | Store text with packed anchors in each leaf. |
+| `backends::{FixedSumTreeRope1D, FixedSumTreeRope2D}` | Store text in fixed-depth SumTree slots. |
+| `backends::{AnchoredFixedSumTreeRope1D, AnchoredFixedSumTreeRope2D}` | Store text with anchors in fixed-depth SumTree slots. |
+| `backends::{AdaptiveSumTreeAnchor1D, FixedSumTreeAnchor1D, FixedSumTreeAnchor2D}` | Maintain anchors for external text. The fixed-depth 2D variant accepts LF offsets. |
+| `backends::{RopeFenwick1D, RopeFenwick2D}` | Store text in fixed-identity chunks indexed by a Fenwick tree. |
+| `backends::{AnchoredRopeFenwick1D, AnchoredRopeFenwick2D}` | Store text and anchors in fixed-identity chunks indexed by a Fenwick tree. |
+| `backends::{StructuralAnchorBst1D, StructuralAnchorBst2D}` | Maintain tree-backed anchors for external text. Supply line metadata to the 2D variant. |
+| `backends::{AnchorFenwick1D, AnchorFenwick2D}` | Maintain byte anchors for external text in fixed chunks. The 2D variant also indexes caller-supplied LF metadata. |
 
 The `1D` rope aliases index offsets. The `2D` rope aliases also maintain LF
 line metadata. Particular position forms and conversions depend on the
@@ -88,7 +96,8 @@ backend's capability implementations.
 
 For external text, apply the same edit to your text buffer and anchor index.
 Byte-oriented indexes accept `StructuralEdit` and `StructuralEditBatch` via
-`StructuralEditModel` when only the lengths are needed.
+`StructuralEditModel`. For a 2D index, the edit also carries the replacement’s
+LF byte offsets. Converting a text edit supplies those offsets automatically.
 
 ## Edit history
 
@@ -101,6 +110,7 @@ the returned record's edits through the document's `EditText` API.
 
 - [Rust API reference](https://docs.rs/texist)
 - [Project documentation](https://codeberg.org/umukka/Texist/src/branch/main/docs)
-- [Executable examples](https://codeberg.org/umukka/Texist/src/branch/main/examples)
+- [Executable examples](https://codeberg.org/umukka/Texist/src/branch/main/texist/examples)
+- [0.11.0 benchmark results](https://codeberg.org/umukka/Texist/src/branch/main/docs/benchmarks/results/v0.11.0/results.md)
 - [Changelog](https://codeberg.org/umukka/Texist/src/branch/main/CHANGELOG.md)
 - [Apache-2.0 license](LICENSE)

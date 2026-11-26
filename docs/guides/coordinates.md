@@ -23,11 +23,11 @@ visible in types such as `AbsolutePosition<CharUnit>` at interfaces and
 avoid reinterpreting the underlying integer across units.
 
 Conversions require a model that implements the appropriate
-`PositionResolution<P, U>`. For example, `SumTreeRope` can resolve a byte
+`PositionResolution<P, U>`. For example, `AdaptiveSumTreeRope` can resolve a byte
 position at a scalar boundary to a scalar or UTF-16 offset. A rope with
 anchors can resolve a retained anchor in a requested supported unit. A split
 inside a scalar's UTF-8 encoding or within a UTF-16 surrogate pair is invalid
-for a text edit. [Unicode coordinates example](../../examples/unicode_coordinates.rs)
+for a text edit. [Unicode coordinates example](../../texist/examples/unicode_coordinates.rs)
 
 ## Lines and viewport data
 
@@ -42,5 +42,5 @@ For a viewport, pass a half-open row range to
 string and pushes byte ranges for the individual lines. The ranges index
 the whole output buffer, even when it already contains text. Clear both
 buffers before a new frame to reuse their allocation. Use each range to
-slice the string for rendering. [Viewport example](../../examples/viewport_rendering.rs) ·
+slice the string for rendering. [Viewport example](../../texist/examples/viewport_rendering.rs) ·
 [Line semantics](../semantics.md#lines)

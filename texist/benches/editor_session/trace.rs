@@ -5,6 +5,7 @@ pub enum Session {
     Coding,
     Intensive,
     Navigation,
+    Stable,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -374,6 +375,31 @@ impl Builder {
             self.view(if step % 20 >= 16 { 3 } else { 1 }, step % 5 == 0);
         }
     }
+
+    fn stable(&mut self) {
+        let count = self.blocks.len();
+        let first = count / 2 - 16;
+        for step in 0..1000 {
+            let block = first + (step / 2) % 32;
+            let note = self.blocks[block].note();
+            if step.is_multiple_of(2) {
+                self.edit(&[(block, note.end..note.end)], "x", None, false, "type");
+            } else {
+                self.edit(
+                    &[(block, note.end - 1..note.end)],
+                    "",
+                    None,
+                    false,
+                    "backspace",
+                );
+            }
+            if step % 10 == 9 {
+                self.scroll_to_block(block);
+                self.pick(block, false, step);
+                self.view(1, true);
+            }
+        }
+    }
 }
 
 pub fn build(case: Case, viewport: usize) -> Trace {
@@ -480,6 +506,7 @@ pub fn build(case: Case, viewport: usize) -> Trace {
         Session::Coding => builder.coding(case.frames),
         Session::Intensive => builder.intensive(),
         Session::Navigation => builder.navigation(),
+        Session::Stable => builder.stable(),
     }
     Trace {
         chars: text.chars().count(),

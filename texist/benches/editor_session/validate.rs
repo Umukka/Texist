@@ -5,7 +5,7 @@ use super::{
     trace::{Action, RowWindow, Trace},
 };
 
-struct Reference {
+pub struct Reference {
     text: String,
     lines: Vec<usize>,
     anchors: Vec<Option<usize>>,
@@ -348,15 +348,42 @@ pub fn prepare_row_windows(trace: &mut Trace, viewport: usize) {
         .collect();
 }
 
-pub fn validate<A: Backend, B: Backend, C: Backend>(
+pub trait ValidateReplay<'a> {
+    fn check_step(
+        &mut self,
+        reference: &Reference,
+        trace: &Trace,
+        action: &'a Action,
+        step: usize,
+        full: bool,
+        len: usize,
+    );
+}
+
+impl<'a, B: Backend> ValidateReplay<'a> for Replay<'a, B, false> {
+    fn check_step(
+        &mut self,
+        reference: &Reference,
+        trace: &Trace,
+        action: &'a Action,
+        step: usize,
+        full: bool,
+        len: usize,
+    ) {
+        step_and_check(self, reference, trace, action, step, full, len);
+    }
+}
+
+pub fn replay<B: Backend + 'static>(
     trace: &Trace,
     policy: Policy,
     viewport: usize,
-) {
+) -> Box<dyn ValidateReplay<'_> + '_> {
+    Box::new(Replay::<B, false>::new(trace, policy, viewport))
+}
+
+pub fn validate<'a>(trace: &'a Trace, states: &mut [Box<dyn ValidateReplay<'a> + 'a>]) {
     let mut reference = Reference::new(trace);
-    let mut texist = Replay::<A, false>::new(trace, policy, viewport);
-    let mut core = Replay::<B, false>::new(trace, policy, viewport);
-    let mut alternate = Replay::<C, false>::new(trace, policy, viewport);
     let mut len = trace.chars;
     for (step, action) in trace.actions.iter().enumerate() {
         reference.step(trace, action);
@@ -365,8 +392,8 @@ pub fn validate<A: Backend, B: Backend, C: Backend>(
                 - edits.iter().map(|e| e.chars.len()).sum::<usize>();
         }
         let full = step % 113 == 0 || step + 1 == trace.actions.len();
-        step_and_check(&mut texist, &reference, trace, action, step, full, len);
-        step_and_check(&mut core, &reference, trace, action, step, full, len);
-        step_and_check(&mut alternate, &reference, trace, action, step, full, len);
+        for state in &mut *states {
+            state.check_step(&reference, trace, action, step, full, len);
+        }
     }
 }

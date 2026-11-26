@@ -29,10 +29,10 @@ edit need application-level state if you want to restore them.
 
 `LinearEditHistory` keeps a sequence and an applied prefix. Undo moves back
 one record, redo moves forward one, and recording after undo discards the
-redo tail. [Linear history example](../../examples/linear_history.rs)
+redo tail. [Linear history example](../../texist/examples/linear_history.rs)
 
 `BranchingEditHistory` preserves existing continuations when you record
 from an earlier state. `redo_choice_count` reports how many continuations
 are available at the current state, and `redo(index)` selects one. A
 branch can be revisited by undoing to a shared state and redoing the chosen
-continuation. [Branching history example](../../examples/branching_history.rs)
+continuation. [Branching history example](../../texist/examples/branching_history.rs)

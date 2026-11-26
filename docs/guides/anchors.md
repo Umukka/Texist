@@ -11,7 +11,7 @@ Use `Before` when an insertion at the anchor should appear after it, and
 `After` when an insertion at the anchor should appear before it. For
 example, a caret that should advance when the user types uses `After`.
 Two anchors at the same starting offset can resolve to different positions
-after an insertion there. [Persistent anchors example](../../examples/persistent_anchors.rs)
+after an insertion there. [Persistent anchors example](../../texist/examples/persistent_anchors.rs)
 
 An edit can destroy an anchor. At the start of a deletion, `Before` survives
 and `After` is covered. At the end, `After` survives and `Before` is covered.
@@ -35,7 +35,7 @@ pair into numeric bounds on supported backends. The original endpoint order
 matters, and each endpoint follows its own affinity. Resolve and normalize
 the bounds when the operation expects an ordered interval. Call
 `DestroyPair` to remove a live pair. An edit that covers one endpoint
-automatically removes both. [Anchor pairs example](../../examples/anchor_pairs.rs)
+automatically removes both. [Anchor pairs example](../../texist/examples/anchor_pairs.rs)
 
 ## Compare or inspect positions
 

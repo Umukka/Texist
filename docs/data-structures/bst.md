@@ -17,9 +17,9 @@ The same core supports a structural anchor model and a UTF-8 rope with anchors.
 ## 1. Scope and terminology
 
 This document specifies the abstract representation, then describes Texist's
-layout and algorithms. The generic tree is in [`src/bst/mod.rs`](../../texist/src/bst/mod.rs).
+layout and algorithms. The generic tree is in [`src/sumtree/bst.rs`](../../texist/src/sumtree/bst.rs).
 The ownership and edit policy for anchors is in
-[`src/anchor/bst/mod.rs`](../../texist/src/anchor/bst/mod.rs). Structural and rope segments
+[`src/backends/sumtree/bst/anchor/mod.rs`](../../texist/src/backends/sumtree/bst/anchor/mod.rs). Structural and rope segments
 supply different interpretations of the same tree.
 
 | Term | Meaning |
@@ -125,9 +125,9 @@ are insufficient when the summary stores line or Unicode counts.
 | Capability | Contract |
 | --- | --- |
 | `sumtree::Segment` | Declare the associated summary type and compute a summary from segment content. |
-| `sumtree::Summary` | Provide the empty identity, ordered composition, and canonical size. `same_summary` can identify equivalent summaries. Also available as `bst::TextSummary`. |
+| `sumtree::Summary` | Provide the empty identity, ordered composition, and canonical size. `same_summary` can identify equivalent summaries. Also available as `sumtree::bst::TextSummary`. |
 | `sumtree::DeltaSummary` | Describe and apply summary changes for purely additive metadata. |
-| `bst::TextSegment` | Extend `Segment` with text mutation, including valid byte splits and ordered merges. |
+| `sumtree::bst::TextSegment` | Extend `Segment` with text mutation, including valid byte splits and ordered merges. |
 | `SizeIn<U>` | Report the size in unit U. For coordinate navigation, that size must be additive under composition. |
 | `BytePosition<U>` | Convert a leaf-local coordinate in U to a legal byte split position. The leaf end is a valid split position. |
 | `LineSummary`, `LineLookup<U>` | Count line breaks and find line starts or ends within a leaf in the requested unit. |
@@ -555,7 +555,7 @@ them. Builds with `panic = "abort"` can use the internal unchecked paths.
 
 ## 10. Validation and empirical scope
 
-The BST tests in [`src/bst/mod.rs`](../../texist/src/bst/mod.rs) include a recursive
+The BST tests in [`src/sumtree/bst.rs`](../../texist/src/sumtree/bst.rs) include a recursive
 invariant checker for heights, subtree summaries, prefix sizes, boundary
 locations, and in-order cut coordinates. The integration tests under
 [`tests/`](../../texist/tests/) exercise the model and rope behavior, including

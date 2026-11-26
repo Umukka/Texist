@@ -2,6 +2,35 @@
 
 Version history for Texist.
 
+## 0.11.0
+
+- Import concrete rope and anchor types directly from `texist::backends`.
+  The former crate-root `rope` and `anchor` modules were removed.
+- Renamed the `FromTextReader` trait to `LoadFromReader`. Use its
+  `try_from_reader` method to load UTF-8 text.
+- Renamed the chunked anchor index to `AnchorFenwick` and made it generic
+  over chunk payloads. `AnchorFenwick1D` uses byte lengths, and
+  `AnchorFenwick2D` stores LF offsets in each chunk.
+- Structural edits and batches carry replacement-local LF byte offsets.
+  Both 2D anchor backends use `StructuralEditModel` for line-aware edits.
+  The 1D backends ignore the LF offsets.
+- Added `RopeFenwick1D` and `RopeFenwick2D` for UTF-8 text in fixed-identity
+  Fenwick chunks. `AnchoredRopeFenwick1D` and `AnchoredRopeFenwick2D` also
+  support anchors. The 2D variants index lines.
+- Renamed the adaptive binary index to `sumtree::AdaptiveSumTree`. The
+  adaptive backends are `AdaptiveSumTreeRope`, `AdaptiveSumTreeAnchor1D`,
+  and `AnchoredAdaptiveSumTreeRope`.
+- Added fixed-depth SumTree backends for text, external anchors, and text
+  with anchors. Both 1D and line-aware 2D variants are available.
+- Moved the Boundary Subdivision Tree to `sumtree::bst` and shared binary
+  topology with the other sum trees. Text and anchor adapters use
+  `backends::BackendEditError`.
+- Grouped BST implementations under `backends::sumtree::bst` and moved the
+  Fenwick-backed implementations under `backends::fenwick`. Standardized the
+  index and rope model names on `Fenwick`.
+- Added bounded text pieces and anchor pages within each Fenwick slot.
+  Local splits preserve anchor handles.
+
 ## 0.10.0
 
 - Import rope and anchor models and their supporting types directly from
@@ -14,7 +43,7 @@ Version history for Texist.
   `AnchoredSumTreeRope1D` for anchors and text without line metadata.
 - All four aliases support byte, Unicode scalar, and UTF-16 coordinates.
 - Added repository-level [documentation](docs/README.md) and
-  [executable examples](examples/README.md), and moved benchmark scripts and
+  [executable examples](texist/examples/README.md), and moved benchmark scripts and
   versioned reports out of the crate directory.
 
 ## 0.9.1
@@ -131,7 +160,7 @@ Version history for Texist.
 
 ## 0.6.0
 
-- Replaced `anchor::chunked::Chunked<M>` and `ChunkModel` with
+- Replaced `anchor::fenwick::Chunked<M>` and `ChunkModel` with
   `anchor::capl::ChunkedApl` (CAPL). CAPL stores pair ownership on each
   endpoint and uses one document-wide pair pool.
 - Removed standalone `anchor::apl::Apl`. Use CAPL for packed anchors over
@@ -270,7 +299,7 @@ Version history for Texist.
   reuse the resulting offsets while they remain valid.
 - Added the flat `anchor::apl::Apl` model with packed absolute positions,
   stable handles, per-anchor affinity, owned pairs, and batch edits.
-- Added `anchor::chunked::Chunked<M>` with fixed-identity child models, a
+- Added `anchor::fenwick::Chunked<M>` with fixed-identity child models, a
   `SlabArray` Fenwick index, and cross-chunk anchor pairs. The wrapper applies
   its own affinity rules at chunk seams. APL implements the public
   `ChunkModel` contract.

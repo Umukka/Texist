@@ -20,7 +20,7 @@ how often it edits text, moves through lines, or resolves retained positions.
 ## Getting started
 
 ```sh
-cargo run --locked --manifest-path examples/Cargo.toml --example basic_rope
+cargo run --locked --manifest-path texist/Cargo.toml --example basic_rope
 ```
 
 The crate guide covers installation, public imports, and working examples for
@@ -30,10 +30,15 @@ use in an application. [Crate guide](texist/README.md)
 
 | What your editor needs | Backend |
 | --- | --- |
-| Text storage and coordinate lookup | `SumTreeRope1D` or `SumTreeRope2D` |
+| Text storage in adaptive chunks | `AdaptiveSumTreeRope1D` or `AdaptiveSumTreeRope2D` |
 | Text with anchors attached to stable tree boundaries | `RopeBst1D` or `RopeBst2D` |
-| Text with anchors packed into adaptive leaves | `AnchoredSumTreeRope1D` or `AnchoredSumTreeRope2D` |
-| Anchors for external text, with fixed chunk identities | `ChunkedApl` |
+| Text with anchors packed into adaptive leaves | `AnchoredAdaptiveSumTreeRope1D` or `AnchoredAdaptiveSumTreeRope2D` |
+| Text storage in fixed-depth SumTree slots | `FixedSumTreeRope1D` or `FixedSumTreeRope2D` |
+| Text with anchors in fixed-depth SumTree slots | `AnchoredFixedSumTreeRope1D` or `AnchoredFixedSumTreeRope2D` |
+| Anchors for external text in SumTree slots | `AdaptiveSumTreeAnchor1D`, `FixedSumTreeAnchor1D`, or `FixedSumTreeAnchor2D` |
+| Text storage in fixed-identity Fenwick chunks | `RopeFenwick1D` or `RopeFenwick2D` |
+| Text with anchors in fixed-identity Fenwick chunks | `AnchoredRopeFenwick1D` or `AnchoredRopeFenwick2D` |
+| Anchors for external text, with fixed chunk identities | `AnchorFenwick1D` or `AnchorFenwick2D` |
 | Anchors for external text, with tree subdivisions | `StructuralAnchorBst1D` or `StructuralAnchorBst2D` |
 
 Choose a 2D variant when the model needs to index lines. The architecture guide
@@ -43,26 +48,24 @@ differ. [Architecture](docs/architecture.md)
 ## Benchmarks
 
 Texist benchmarks standalone text operations, anchor-only editor sessions, and
-sessions that combine text and anchors. The 0.10.0 run included these results.
+sessions that combine text and anchors. The 0.11.0 run included these results.
 
-| Workload | 0.10.0 timing observations |
+| Workload | 0.11.0 timing observations |
 | --- | --- |
-| Combined editor sessions | Rope BST had the lowest point estimate in 9 of 14 replays. Anchored SumTree led the other 5. |
-| Anchor-only editor sessions | Chunked APL had the lowest point estimate in 12 of 14 replays. |
-| Standalone rope | SumTree Rope led 3 of 4 edit replays. Rope BST led all 3 bulk row-start workloads. |
+| Combined editor sessions | Lowest replay estimates across 15 cases: Rope BST (8), Anchored adaptive SumTree (5), Anchored fixed SumTree (2). |
+| Anchor-only editor sessions | Lowest replay estimates across 15 cases: Anchor Fenwick (10), editor-core (2), Anchor BST (2), Fixed SumTree (1). |
+| Standalone rope | Lowest edit replay estimates across four cases: Fixed SumTree (2), Adaptive SumTree (1), Rope Fenwick (1). |
 
-In the hardware-counter run, Anchored SumTree recorded the fewest cache misses
-in 8 of 14 combined replays and the fewest branch misses in 9 of 14. The
-release report includes the full counter matrix, timing confidence intervals,
-and heap profiles.
-[0.10.0 results](docs/benchmarks/results/v0.10.0/results.md) ·
+The release report includes 274 timing measurements, 420 heap
+phase measurements, and 290 hardware-counter cases.
+[0.11.0 results](docs/benchmarks/results/v0.11.0/results.md) ·
 [All benchmark results](docs/benchmarks/results/README.md) ·
 [Methodology and reproduction](docs/benchmarks/methodology.md)
 
 ## Documentation
 
 - [Documentation index](docs/README.md)
-- [Executable examples](examples/README.md)
+- [Executable examples](texist/examples/README.md)
 - [Crate API on docs.rs](https://docs.rs/texist)
 - [Changelog](CHANGELOG.md)
 

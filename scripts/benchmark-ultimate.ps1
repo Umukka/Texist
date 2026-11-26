@@ -17,7 +17,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Timing benchmarks failed with exit code $LASTEXITCODE" }
 
     Write-Host 'Running memory profiles...'
-    & cargo bench --locked --manifest-path Cargo.toml --features bench-memory @benchTargets -- --profile-memory *> (Join-Path $outputDir 'memory-results.txt')
+    & cargo bench --locked --manifest-path Cargo.toml @benchTargets -- --profile-memory *> (Join-Path $outputDir 'memory-results.txt')
     if ($LASTEXITCODE -ne 0) { throw "Memory profiles failed with exit code $LASTEXITCODE" }
 }
 finally {

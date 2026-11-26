@@ -1,11 +1,15 @@
 # Benchmark methodology
 
-To run all three suites for timing and memory, run this from the repository
-root:
+To run timing and memory for all three suites, launch the script from the
+repository root:
 
-```fish
+```sh
 ./scripts/benchmark-ultimate.sh
 ```
+
+On Unix, the executable selects `/bin/sh` and can be launched from Bash,
+Zsh, Fish, Nushell, and other shells. You can also run
+`sh scripts/benchmark-ultimate.sh` directly.
 
 The runner stores timing and memory reports under the repository-level
 `benchmarks/`. It changes into the crate directory before invoking Cargo.
@@ -15,13 +19,13 @@ Criterion writes samples, SVG plots, and HTML reports to its default
 Use `fish scripts/benchmark-ultimate.fish` from Fish, or
 `.\scripts\benchmark-ultimate.ps1` from PowerShell. From Windows Command
 Prompt, run `.\scripts\benchmark-ultimate.bat`. Hardware-counter profiling is
-available separately through the `perf-*` scripts on Linux.
+available separately through the Bash `perf-*` scripts on Linux.
 
 ## Rope storage
 
-The `editor-session-rope-only` target compares `SumTreeRope2D`, `RopeBst2D`,
-editor-core 0.4.1's rope-backed `LineIndex`, and Ropey 1.6.1 without application
-anchors. Its four edit workloads use the same initial documents and exact text
+The `editor-session-rope-only` target compares four 2D Texist ropes with
+editor-core 0.4.1's rope-backed `LineIndex` and Ropey 1.6.1. It runs without
+application anchors. Its four edit workloads use the same initial documents and exact text
 edit transactions as representative editor-session cases, while excluding
 anchor maintenance and editor replay. The coding-medium workload uses the
 `coding_medium_persistent` fixture; reuse, frame-ratio, and anchor-density
@@ -38,10 +42,11 @@ mkdir -p benchmarks && cargo bench --locked --manifest-path texist/Cargo.toml --
 ## Editor sessions
 
 The `editor-session-combined` target replays deterministic editing sessions
-over mutable Unicode source files. The `texist_rope_bst` lane uses `RopeBst2D`
-and editor-core 0.4.1 uses its rope-backed `LineIndex` and `TextAnchor` values.
-The `texist_anchored_sumtree` lane uses `AnchoredSumTreeRope2D`, which stores
-packed anchors in each text leaf and caps leaves at 2 KiB.
+over mutable Unicode source files using 2D Texist models. Editor-core 0.4.1
+uses its rope-backed `LineIndex` and `TextAnchor` values. The adaptive
+anchored SumTree packs anchors into text leaves capped at 2 KiB. The fixed
+SumTree and Fenwick ropes both initialize 4 KiB slots and split UTF-8 text
+pieces within those slots.
 The adapters produce the same text, selections, fold ranges, diagnostics and
 viewport positions. The workload measures positional state and viewport
 preparation. It supplies editor commands and derived feature positions as
@@ -49,14 +54,13 @@ inputs, so parsing, language services, shaping and drawing are outside the
 measurement.
 
 The `editor-session-anchor-only` target uses the same case matrix, actions and
-scalar coordinates. The `texist_anchor_bst` lane stores only lengths in
-`StructuralAnchorBst1D` and uses sorted anchor creation and its structural
-batch edit API.
-Editor-core keeps the same sorted `TextAnchor` values and updates the
-affected slices. The `texist_chunked_apl` lane initializes
-one APL per 1,024 Unicode scalar positions, maintains a Fenwick index over
-current chunk lengths, and can reuse resolved feature positions. All three
-receive edit lengths and viewport row starts computed before timing. The replay
+scalar coordinates. All Texist lanes use 1D models. The BST uses sorted
+anchor creation and its structural batch edit API. The adaptive SumTree
+starts with leaves of up to 2,048 scalar positions. The fixed SumTree and
+Fenwick initialize slots of 1,024 scalar positions. Editor-core keeps sorted
+`TextAnchor` values and updates affected slices. All lanes receive edit
+lengths and precomputed viewport row starts.
+The replay keeps a line count from the trace and its edit deltas. The replay
 maintains anchors, tracks selection and fold state, resolves feature endpoints,
 and assembles viewport snapshots.
 The reference editor validates those results in both suites. Text content
@@ -122,9 +126,9 @@ as reused can still update selection state or run a scheduled point query.
 Counters distinguish native anchor reads, Texist handle lookups, row
 positions requested, position cache activity and viewport cache activity.
 Row requests in the anchor suite read the supplied viewport input.
-They count adapter-level operations through the public APIs. Cache refresh
-counts include first fills. Rebase counts track individual edit translations
-that change a cached position.
+They count adapter-level operations through the public APIs. Position cache
+hits reuse a value from the current document revision. Refresh counts include
+first fills and backend lookups for positions cached before an edit.
 
 ### Hardware performance counters
 
@@ -137,21 +141,39 @@ backend skips reference validation and avoids constructing other models, so
 their setup does not swamp the hardware counters. Normal benchmark runs still
 validate every backend. These commands profile feature-position resolution
 with 10,000 retained marks on the 10,000-line structural fixture for the
-anchor BST, CAPL, and editor-core. Select `navigation_large` for the
+anchor BST, AnchorFenwick, and editor-core. Select `navigation_large` for the
 100,000-line, 100,000-mark case, or a `density_*` case to vary mark density:
 
 ```fish
 env TEXIST_SESSION_CASE=structural_medium scripts/perf-bench.sh editor-session-anchor-only texist_anchor_bst 'uncached_feature_resolution/texist_anchor_bst'
-env TEXIST_SESSION_CASE=structural_medium scripts/perf-bench.sh editor-session-anchor-only texist_chunked_apl 'uncached_feature_resolution/texist_chunked_apl'
+env TEXIST_SESSION_CASE=structural_medium scripts/perf-bench.sh editor-session-anchor-only texist_anchor_fenwick 'uncached_feature_resolution/texist_anchor_fenwick'
 env TEXIST_SESSION_CASE=structural_medium scripts/perf-bench.sh editor-session-anchor-only editor_core 'uncached_feature_resolution/editor_core'
 ```
 
-For rope sessions, the backend names are `texist_rope_bst`,
-`texist_anchored_sumtree`, and `editor_core`. Standalone rope names are
-`texist_rope_bst`, `texist_sumtree`, `editor_core_line_index`, and `ropey`;
-for example, use `editor-session-rope-only` with backend `texist_rope_bst` and filter
-`editor-session-rope-only/coding_small/texist_rope_bst` or
-`editor-session-rope-only/row_starts/coding_small/texist_rope_bst`.
+Use these backend IDs with `TEXIST_PERF_BACKEND` and the perf scripts.
+
+| Suite | Backend ID | Model |
+| --- | --- | --- |
+| Anchor-only | `texist_anchor_bst` | `StructuralAnchorBst1D` |
+| Anchor-only | `texist_anchor_fenwick` | `AnchorFenwick1D` |
+| Anchor-only | `texist_adaptive_sumtree_anchor` | `AdaptiveSumTreeAnchor1D` |
+| Anchor-only | `texist_fixed_sumtree_anchor` | `FixedSumTreeAnchor1D` |
+| Anchor-only | `editor_core` | editor-core anchors |
+| Rope-only | `texist_rope_bst` | `RopeBst2D` |
+| Rope-only | `texist_rope_fenwick` | `RopeFenwick2D` |
+| Rope-only | `texist_adaptive_sumtree_rope` | `AdaptiveSumTreeRope2D` |
+| Rope-only | `texist_fixed_sumtree_rope` | `FixedSumTreeRope2D` |
+| Rope-only | `editor_core_line_index` | editor-core line index |
+| Rope-only | `ropey` | Ropey |
+| Combined | `texist_rope_bst` | `RopeBst2D` |
+| Combined | `texist_anchored_rope_fenwick` | `AnchoredRopeFenwick2D` |
+| Combined | `texist_anchored_adaptive_sumtree_rope` | `AnchoredAdaptiveSumTreeRope2D` |
+| Combined | `texist_anchored_fixed_sumtree_rope` | `AnchoredFixedSumTreeRope2D` |
+| Combined | `editor_core` | editor-core line index and anchors |
+
+For example, use `editor-session-rope-only` with backend
+`texist_fixed_sumtree_rope` and filter
+`editor-session-rope-only/row_starts/coding_small/texist_fixed_sumtree_rope`.
 
 Counters cover the selected benchmark process, including trace construction,
 selected-model setup, and Criterion's warm-up and timed samples. For session
@@ -174,7 +196,7 @@ hardware-counter matrix from the repository root.
 scripts/perf-all-operations.sh
 ```
 
-It runs 172 exact model/operation cases by default, using a one-second target
+It runs 280 exact model/operation cases by default, using a one-second target
 measurement time per case. Set `PERF_MEASUREMENT_TIME` and `PERF_SAMPLE_SIZE`
 to change the Criterion run. To run one suite, pass `editor-session-rope-only`,
 `editor-session-combined`, or `editor-session-anchor-only`. The reports and raw output
@@ -219,6 +241,16 @@ or reach the end of the file.
 | Frames per edit | `ratio_01`, `ratio_02`, `ratio_05`, `ratio_10`, `ratio_30` | Same coding commands and 650 edit transactions. Only the render schedule varies. These rates are sensitivity tests. |
 | Retained marks | `density_100`, `density_1000`, `density_10000`, `navigation_large` | Same 100,000-line document, 20 queried symbols with fold and diagnostic ranges, and exact action sequence. Extra marks exercise retained position maintenance. |
 
+`steady_state` starts with 10,000 lines and 10,000 retained anchors.
+It alternates one-character insertions and deletions in 32 nearby functions.
+Each sampled frame scrolls to the active function.
+
+The rope-only `paste_tail_reads` group measures 64 short reads near the end
+of a large UTF-8 insertion. It compares constructing a rope from the final
+text with inserting that text into a rope initialized with two brackets.
+Construction and insertion happen before timing. Both variants read the same
+character ranges.
+
 With no reuse, layout, selection and diagnostic passes each request their own
 viewport geometry. Frame-local reuse shares geometry within one frame.
 Persistent reuse keeps the geometry across frames and updates it for edits
@@ -228,16 +260,16 @@ the same newline count translate it by the net scalar change. Inline edits
 preserve the source row starts' left affinity and the ranges' right affinity.
 Structural edits that can change the visible rows or ranges force a refresh.
 Scrolling and visible fold changes rebuild geometry. Under persistent reuse,
-the BST and chunked APL adapters also retain resolved feature offsets and
-translate them through intervening edit transactions when read. Editor-core
+the Texist anchor adapters also retain resolved feature offsets for the
+current document revision and resolve stale entries on demand. Editor-core
 reads its maintained scalar offsets directly. All adapters share view-local
 scalar caret and selection offsets, which follow edits without creating or
 removing anchors.
 
 The BST adapters create initial anchors with sorted subdivision. The
-Anchored SumTree adapter creates them in a batch in byte coordinates.
-Both Texist rope adapters visit adjacent row starts together and apply
-rename transactions through their batch edit APIs.
+anchored SumTree and Fenwick adapters create them in a batch in byte
+coordinates. The Texist rope adapters visit adjacent row starts together
+and apply rename transactions through their batch edit APIs.
 Editor-core retains its `LineIndex` through all edits and updates sorted
 native anchor offsets by shifted slices. Its public line index applies the
 individual text replacements in reverse snapshot order. This workload uses
@@ -264,7 +296,8 @@ cache bypassed.
 
 ## Memory profiling
 
-Enable memory profiling with `--features bench-memory` and `--profile-memory`.
+Benchmark binaries install the counting allocator. Pass `--profile-memory`
+to record allocation counts instead of timings.
 The all-suite command above profiles memory for all three targets and stores the
 report in `benchmarks/memory-results.txt`.
 
@@ -273,14 +306,15 @@ total bytes requested, and successful allocation calls. The operation phase
 starts with setup's live bytes and resets the allocation totals. Reallocations
 count as a request for the full new size and a release of the old size. These
 are requested heap bytes on the benchmark thread. They exclude allocator
-overhead, stack memory, and process RSS. Omit the feature for regular timings.
+overhead, stack memory, and process RSS. During regular timing runs,
+the allocator forwards requests to the system allocator with recording disabled.
 
 To profile one target, pass only its `--bench` flag. For either editor
 session target, use `TEXIST_SESSION_CASE` to select one case.
 
 ```fish
 mkdir -p benchmarks
-env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --features bench-memory --bench editor-session-combined -- --profile-memory > benchmarks/editor-session-combined-structural-memory.txt
+env TEXIST_SESSION_CASE=structural_medium cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-combined -- --profile-memory > benchmarks/editor-session-combined-structural-memory.txt
 ```
 
 ## Reading the results

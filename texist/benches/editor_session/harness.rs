@@ -18,7 +18,9 @@ use std::{
 };
 
 use backend::{
-    Backend, ChunkedApl, Core, CursorQueries, Texist, TexistAnchor, TexistAnchoredSumTree,
+    Backend, Core, CursorQueries, Texist, TexistAdaptiveSumTreeAnchor1D, TexistAnchorBst1D,
+    TexistAnchorFenwick1D, TexistAnchoredAdaptiveSumTreeRope2D, TexistAnchoredFixedSumTreeRope2D,
+    TexistAnchoredRopeFenwick2D, TexistFixedSumTreeAnchor1D,
 };
 use criterion::{BatchSize, BenchmarkId, Criterion, PlottingBackend, Throughput};
 use replay::Replay;
@@ -173,7 +175,7 @@ fn profile<B: Backend>(case: Case, trace: &Trace, viewport: usize) {
     let elapsed = started.elapsed();
     let c = &mut state.counts;
     println!(
-        "PROFILE {} {} setup_us={:.3} replay_us={:.3} anchor_resolutions={} row_positions={} native_handle_lookups={} position_hits={} position_misses={} invalidations={} position_refreshes={} position_rebases={} frame_builds={} frame_hits={} frame_invalidations={} frame_translations={}",
+        "PROFILE {} {} setup_us={:.3} replay_us={:.3} anchor_resolutions={} row_positions={} native_handle_lookups={} position_hits={} position_misses={} invalidations={} position_refreshes={} frame_builds={} frame_hits={} frame_invalidations={} frame_translations={}",
         case.name,
         B::NAME,
         setup.as_secs_f64() * 1e6,
@@ -185,7 +187,6 @@ fn profile<B: Backend>(case: Case, trace: &Trace, viewport: usize) {
         c.misses,
         c.invalidations,
         c.refreshes,
-        c.rebases,
         c.frame_builds,
         c.frame_hits,
         c.frame_invalidations,
@@ -215,15 +216,54 @@ fn profile_memory<B: Backend>(case: Case, trace: &Trace, viewport: usize) {
     );
 }
 
-pub fn run<const ANCHOR_ONLY: bool>() {
-    if ANCHOR_ONLY {
-        run_suite::<TexistAnchor, Core<false>, ChunkedApl>("editor-session-anchor-only");
-    } else {
-        run_suite::<Texist, Core<true>, TexistAnchoredSumTree>("editor-session-combined");
+struct SessionBackend {
+    name: &'static str,
+    new_replay: for<'a> fn(&'a Trace, Policy, usize) -> Box<dyn validate::ValidateReplay<'a> + 'a>,
+    profile_memory: fn(Case, &Trace, usize),
+    profile: fn(Case, &Trace, usize),
+    bench: fn(&mut Criterion, &str, Case, &Trace, usize, bool),
+}
+
+impl SessionBackend {
+    const fn new<B: Backend + 'static, const WITH_TEXT: bool>() -> Self {
+        assert!(B::STORES_TEXT == WITH_TEXT);
+        Self {
+            name: B::NAME,
+            new_replay: validate::replay::<B>,
+            profile_memory: profile_memory::<B>,
+            profile: profile::<B>,
+            bench: bench_backend::<B>,
+        }
     }
 }
 
-fn run_suite<A: CursorQueries, B: Backend, C: Backend>(suite: &str) {
+pub fn run<const ANCHOR_ONLY: bool>() {
+    if ANCHOR_ONLY {
+        run_suite::<false, TexistAnchorBst1D>(
+            "editor-session-anchor-only",
+            &[
+                SessionBackend::new::<TexistAnchorBst1D, false>(),
+                SessionBackend::new::<TexistAnchorFenwick1D, false>(),
+                SessionBackend::new::<TexistAdaptiveSumTreeAnchor1D, false>(),
+                SessionBackend::new::<TexistFixedSumTreeAnchor1D, false>(),
+                SessionBackend::new::<Core<false>, false>(),
+            ],
+        );
+    } else {
+        run_suite::<true, Texist>(
+            "editor-session-combined",
+            &[
+                SessionBackend::new::<Texist, true>(),
+                SessionBackend::new::<TexistAnchoredRopeFenwick2D, true>(),
+                SessionBackend::new::<TexistAnchoredAdaptiveSumTreeRope2D, true>(),
+                SessionBackend::new::<TexistAnchoredFixedSumTreeRope2D, true>(),
+                SessionBackend::new::<Core<true>, true>(),
+            ],
+        );
+    }
+}
+
+fn run_suite<const WITH_TEXT: bool, A: CursorQueries>(suite: &str, backends: &[SessionBackend]) {
     let args: Vec<_> = std::env::args().collect();
     let validate_only = args.iter().any(|arg| arg == "--validate");
     let memory_only = args.iter().any(|arg| arg == "--profile-memory");
@@ -232,7 +272,7 @@ fn run_suite<A: CursorQueries, B: Backend, C: Backend>(suite: &str) {
     let perf_filter = std::env::var("TEXIST_PERF_FILTER").ok();
     if let Some(name) = perf_backend.as_deref() {
         assert!(
-            [A::NAME, B::NAME, C::NAME].contains(&name),
+            backends.iter().any(|backend| backend.name == name),
             "unknown TEXIST_PERF_BACKEND"
         );
         assert!(
@@ -264,7 +304,7 @@ fn run_suite<A: CursorQueries, B: Backend, C: Backend>(suite: &str) {
             continue;
         }
         let mut trace = trace::build(case, viewport);
-        if !A::STORES_TEXT {
+        if !WITH_TEXT {
             validate::prepare_row_windows(&mut trace, viewport);
         }
         let edits = trace
@@ -295,7 +335,11 @@ fn run_suite<A: CursorQueries, B: Backend, C: Backend>(suite: &str) {
         );
         if perf_backend.is_none() {
             eprintln!("Validating {}", case.name);
-            validate::validate::<A, B, C>(&trace, case.policy, viewport);
+            let mut states: Vec<_> = backends
+                .iter()
+                .map(|backend| (backend.new_replay)(&trace, case.policy, viewport))
+                .collect();
+            validate::validate(&trace, &mut states);
         }
         validated.push((case, trace));
     }
@@ -321,22 +365,23 @@ fn run_suite<A: CursorQueries, B: Backend, C: Backend>(suite: &str) {
         );
     }
     for &(case, ref trace) in &validated {
-        if memory_only {
-            profile_memory::<A>(case, trace, viewport);
-            profile_memory::<B>(case, trace, viewport);
-            profile_memory::<C>(case, trace, viewport);
-        }
-        if profile_only {
-            profile::<A>(case, trace, viewport);
-            profile::<B>(case, trace, viewport);
-            profile::<C>(case, trace, viewport);
+        for lane in backends {
+            if memory_only {
+                (lane.profile_memory)(case, trace, viewport);
+            }
+            if profile_only {
+                (lane.profile)(case, trace, viewport);
+            }
         }
         if let Some(criterion) = &mut criterion {
             let backend = perf_backend.as_deref();
             let resolve = should_profile_resolution(backend, perf_filter.as_deref(), case.name);
-            bench_backend::<A>(criterion, suite, case, trace, viewport, backend, resolve);
-            bench_backend::<B>(criterion, suite, case, trace, viewport, backend, resolve);
-            bench_backend::<C>(criterion, suite, case, trace, viewport, backend, resolve);
+            for lane in backends
+                .iter()
+                .filter(|lane| backend_selected(backend, lane.name))
+            {
+                (lane.bench)(criterion, suite, case, trace, viewport, resolve);
+            }
             if matches!(case.name, "structural_medium" | "navigation_large")
                 && backend_selected(backend, A::NAME)
             {
@@ -355,12 +400,8 @@ fn bench_backend<B: Backend>(
     case: Case,
     trace: &Trace,
     viewport: usize,
-    backend: Option<&str>,
     resolve: bool,
 ) {
-    if !backend_selected(backend, B::NAME) {
-        return;
-    }
     bench::<B>(criterion, suite, case, trace, viewport);
     if matches!(
         case.name,

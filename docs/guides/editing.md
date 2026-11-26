@@ -12,7 +12,7 @@ be a live anchor on backends that resolve that position form.
 Call `try_apply_edit` for a checked operation. Its `Box<str>` result
 contains the previous text selected by the edit, which the application can
 store in an undo record. Insertions return empty removed text.
-[Basic rope example](../../examples/basic_rope.rs) ·
+[Basic rope example](../../texist/examples/basic_rope.rs) ·
 [Error and mutation behavior](../semantics.md#checked-operations)
 
 ## Apply a snapshot batch
@@ -24,7 +24,7 @@ against the original document and returns removed strings in that same
 caller order. Snapshot coordinates are especially useful for multicursor
 edits that change the length of the document. If an operation needs
 different replacements at different positions, it cannot express them as
-one `TextEditBatch`. [Batch editing example](../../examples/batch_editing.rs)
+one `TextEditBatch`. [Batch editing example](../../texist/examples/batch_editing.rs)
 
 For structural batches whose positions are already sorted, the
 `SortedAbsolutePositionBatch` wrapper checks that order at construction.
@@ -34,7 +34,7 @@ resolved selections to be ordered and non-overlapping.
 
 ## Coordinate with an external text buffer
 
-Use `ChunkedApl` or `StructuralAnchorBst1D` to track byte positions without
+Use `AnchorFenwick` or `StructuralAnchorBst1D` to track byte positions without
 duplicating the text. Initialize with the current byte length. Validate the
 range and UTF-8 boundary points using the text buffer. Convert the
 `TextEdit` to length-only data with `try_structural_edit`, then use
@@ -43,8 +43,10 @@ replacement to the buffer. The application's commit and recovery logic
 must keep both sides synchronized. A plain string replacement with
 prevalidated boundaries is one way to arrange this.
 
-For `StructuralAnchorBst2D`, the caller also supplies line-break positions
-for the affected segments. Use the structural segment API when line
-metadata needs to change.
-[External text storage example](../../examples/external_text_storage.rs) ·
-[Structural BST operations](../../texist/src/anchor/bst/structural.rs)
+For `StructuralAnchorBst2D` and `AnchorFenwick2D`, use the same trait.
+A structural edit carries the replacement's LF byte offsets in `new_lines`,
+measured from the replacement start. Converting from a text edit or text
+batch captures those offsets automatically. An empty slice means the
+replacement has zero LF bytes. The 1D backends ignore the field.
+[External text storage example](../../texist/examples/external_text_storage.rs) ·
+[Structural BST operations](../../texist/src/backends/sumtree/bst/anchor/structural.rs)
