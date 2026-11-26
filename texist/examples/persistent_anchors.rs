@@ -1,3 +1,4 @@
+use texist::model::anchor::AnchorDeleteBehaviour;
 use texist::{
     backends::RopeBst2D,
     model::{
@@ -10,8 +11,8 @@ use texist::{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut rope = RopeBst2D::from_text("hello");
     let at = CharUnit::position(5);
-    let before = rope.create_anchor(at, AnchorAffinity::Before);
-    let after = rope.create_anchor(at, AnchorAffinity::After);
+    let before = rope.create_anchor(at, AnchorAffinity::Before, AnchorDeleteBehaviour::Destroy);
+    let after = rope.create_anchor(at, AnchorAffinity::After, AnchorDeleteBehaviour::Destroy);
 
     rope.try_apply_edit(TextEdit::new(after, CharUnit::offset(0), "🙂"))?;
     let left: AbsolutePosition<CharUnit> = rope.try_resolve_position(before)?;

@@ -1,4 +1,5 @@
 use std::ops::Range;
+use texist::model::anchor::AnchorDeleteBehaviour;
 
 use editor_core::{AnchorBias, LineIndex, TextAnchor};
 use texist::{
@@ -122,7 +123,12 @@ where
         .collect::<Box<[_]>>();
     let batch = SortedAbsolutePositionBatch::from_sorted(&batch);
     let mut sorted = vec![Anchor::START_SENTINEL; ids.len()];
-    model.batch_create_anchors(&batch, &mut sorted, AnchorAffinity::After);
+    model.batch_create_anchors(
+        &batch,
+        &mut sorted,
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let mut anchors = vec![Anchor::START_SENTINEL; ids.len()];
     for (id, handle) in ids.into_iter().zip(sorted) {
         anchors[id] = handle;
@@ -261,7 +267,7 @@ impl Backend for $adapter {
             .collect::<Box<[_]>>();
         let positions = PositionSliceBatch::new(&positions);
         let mut anchors = vec![<$anchor>::START_SENTINEL; trace.anchors.len()];
-        model.batch_create_anchors(&positions, &mut anchors, AnchorAffinity::After);
+        model.batch_create_anchors(&positions, &mut anchors, AnchorAffinity::After, AnchorDeleteBehaviour::Destroy);
         Self {
             model,
             anchors,
@@ -480,7 +486,12 @@ macro_rules! combined_backend {
                     .collect::<Box<[_]>>();
                 let positions = PositionSliceBatch::new(&positions);
                 let mut anchors = vec![<$anchor>::START_SENTINEL; trace.anchors.len()];
-                rope.batch_create_anchors(&positions, &mut anchors, AnchorAffinity::After);
+                rope.batch_create_anchors(
+                    &positions,
+                    &mut anchors,
+                    AnchorAffinity::After,
+                    AnchorDeleteBehaviour::Destroy,
+                );
                 Self {
                     rope,
                     anchors,

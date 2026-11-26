@@ -1,3 +1,4 @@
+use texist::model::anchor::AnchorDeleteBehaviour;
 use texist::{
     backends::{
         AnchorFenwick1D, AnchorFenwickAnchor as Anchor, AnchorFenwickEditError as EditError,
@@ -23,13 +24,13 @@ fn span(start: u32, end: u32) -> BoundsSpan<Position> {
 #[test]
 fn edits_preserve_both_affinities_across_empty_chunks() {
     let mut model = Model::with_size(TextSize::new(20), TextSize::new(5));
-    let before = model.create_anchor(Position::new(5), Before);
-    let after = model.create_anchor(Position::new(15), After);
+    let before = model.create_anchor(Position::new(5), Before, AnchorDeleteBehaviour::Destroy);
+    let after = model.create_anchor(Position::new(15), After, AnchorDeleteBehaviour::Destroy);
     let covered = [
-        model.create_anchor(Position::new(5), After),
-        model.create_anchor(Position::new(10), Before),
-        model.create_anchor(Position::new(10), After),
-        model.create_anchor(Position::new(15), Before),
+        model.create_anchor(Position::new(5), After, AnchorDeleteBehaviour::Destroy),
+        model.create_anchor(Position::new(10), Before, AnchorDeleteBehaviour::Destroy),
+        model.create_anchor(Position::new(10), After, AnchorDeleteBehaviour::Destroy),
+        model.create_anchor(Position::new(15), Before, AnchorDeleteBehaviour::Destroy),
     ];
 
     model.delete_span(span(5, 15));
@@ -50,8 +51,8 @@ fn edits_preserve_both_affinities_across_empty_chunks() {
     assert_eq!(model.try_resolve_anchor(before), Ok(Position::new(5)));
     assert_eq!(model.try_resolve_anchor(after), Ok(Position::new(8)));
 
-    let bof = model.create_anchor(Position::new(0), Before);
-    let eof = model.create_anchor(Position::new(13), After);
+    let bof = model.create_anchor(Position::new(0), Before, AnchorDeleteBehaviour::Destroy);
+    let eof = model.create_anchor(Position::new(13), After, AnchorDeleteBehaviour::Destroy);
     model.delete_span(span(0, 13));
     model.insert(Position::new(0), TextSize::new(8));
     assert_eq!(model.try_resolve_anchor(bof), Ok(Position::new(0)));
@@ -65,8 +66,12 @@ fn edits_preserve_both_affinities_across_empty_chunks() {
 #[test]
 fn pair_ownership_crosses_chunks_and_removes_the_other_endpoint() {
     let mut model = Model::with_size(TextSize::new(40), TextSize::new(10));
-    let standalone = model.create_anchor(Position::new(2), Before);
-    let pair = model.create_pair(span(10, 34), PairAffinity::Outer);
+    let standalone = model.create_anchor(Position::new(2), Before, AnchorDeleteBehaviour::Destroy);
+    let pair = model.create_pair(
+        span(10, 34),
+        PairAffinity::Outer,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let bounds = model.pair_anchors(pair);
     model.try_destroy_anchor(standalone).unwrap();
     assert_eq!(model.anchor_pair(bounds.start), Some(pair));
@@ -88,7 +93,11 @@ fn pair_ownership_crosses_chunks_and_removes_the_other_endpoint() {
     );
     assert_eq!(model.try_destroy_pair(pair), Err(EditError::InvalidHandle));
 
-    let pair = model.create_pair(span(15, 25), PairAffinity::Outer);
+    let pair = model.create_pair(
+        span(15, 25),
+        PairAffinity::Outer,
+        AnchorDeleteBehaviour::Destroy,
+    );
     model.delete_span(span(10, 30));
     assert_eq!(model.try_destroy_pair(pair), Err(EditError::InvalidHandle));
 }
@@ -110,8 +119,8 @@ fn batches_match_one_chunk_at_touching_ranges_and_duplicate_insertions() {
             .flat_map(|at| [Before, After].map(move |affinity| (Position::new(at), affinity)))
             .map(|(at, bias)| {
                 (
-                    flat.create_anchor(at, bias),
-                    chunked.create_anchor(at, bias),
+                    flat.create_anchor(at, bias, AnchorDeleteBehaviour::Destroy),
+                    chunked.create_anchor(at, bias, AnchorDeleteBehaviour::Destroy),
                 )
             })
             .collect();
@@ -132,7 +141,7 @@ fn batches_match_one_chunk_at_touching_ranges_and_duplicate_insertions() {
 #[test]
 fn rejected_batches_preserve_state_and_large_replacements_do_not_overflow() {
     let mut model = Model::with_size(TextSize::new(9), TextSize::new(3));
-    let anchor = model.create_anchor(Position::new(9), After);
+    let anchor = model.create_anchor(Position::new(9), After, AnchorDeleteBehaviour::Destroy);
     let overlap = [span(1, 5), span(3, 7)];
     let overlap = SpanSliceBatch::new(&overlap);
     assert_eq!(
@@ -154,8 +163,8 @@ fn rejected_batches_preserve_state_and_large_replacements_do_not_overflow() {
 
     let mut empty = Model::with_size(TextSize::new(0), TextSize::new(6));
     assert_eq!(empty.chunk_count(), 1);
-    let before = empty.create_anchor(Position::new(0), Before);
-    let after = empty.create_anchor(Position::new(0), After);
+    let before = empty.create_anchor(Position::new(0), Before, AnchorDeleteBehaviour::Destroy);
+    let after = empty.create_anchor(Position::new(0), After, AnchorDeleteBehaviour::Destroy);
     empty.insert(Position::new(0), TextSize::new(1));
     assert_eq!(empty.try_resolve_anchor(before), Ok(Position::new(0)));
     assert_eq!(empty.try_resolve_anchor(after), Ok(Position::new(1)));

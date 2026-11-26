@@ -1,6 +1,10 @@
 //! UTF-8 ropes backed by fixed-identity chunk indexes.
 
+mod cursor;
 mod lines;
+
+pub use cursor::SlotRopeCursor;
+use cursor::{CursorLocation, CursorRope};
 
 use super::{
     anchor::AnchoredFixedSumTree,
@@ -14,9 +18,10 @@ use crate::backends::{
 use crate::{
     fenwick::{FenwickChunk, FenwickSummary},
     model::{
-        AbsolutePosition, BatchTextEditError, BoundsSpan, EditText, LoadFromReader, PositionError,
-        ReadTextPosition, ReadTextSpan, ReplaceTextError, TextEdit, TextEditBatch, TextLength,
-        TextOffset, TextPosition, TextPositionBatch, TextSize, WriteText,
+        AbsolutePosition, BatchTextEditError, BoundsSpan, CursorAt, CursorMutAt, EditText,
+        LoadFromReader, PositionError, ReadTextPosition, ReadTextSpan, ReplaceTextError, TextEdit,
+        TextEditBatch, TextLength, TextOffset, TextPosition, TextPositionBatch, TextSize,
+        WriteText,
         anchor::PositionResolution,
         unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
     },
@@ -401,29 +406,8 @@ macro_rules! impl_rope {
             where
                 TextMetadata: SizeIn<U>,
             {
-                if position.raw > self.size_in::<U>().raw {
-                    return Err(PositionError::OutOfBounds);
-                }
-                let measure = SizeIn::<U>::size_in;
-                let (slot, prefix) = self.chunks.locate_with_prefix(position.raw, false, measure);
-                let parts = self.chunk(slot).unwrap();
-                let (piece, local_prefix) =
-                    locate(parts, position.raw - measure(&prefix), false, &measure);
-                let part_prefix = prefix
-                    .checked_add(local_prefix)
-                    .expect("payload prefix overflow");
-                let local = U::try_byte_position_in(
-                    parts[piece].as_ref(),
-                    position.raw - measure(&part_prefix),
-                )
-                .ok_or(PositionError::InvalidSplit)?;
-                Ok((
-                    part_prefix.size() + local,
-                    slot,
-                    prefix.size(),
-                    piece,
-                    part_prefix,
-                ))
+                let at = self.cursor_locate(position)?;
+                Ok((at.byte, at.slot, at.slot_prefix.size(), at.piece, at.prefix))
             }
 
             fn units_at_byte<U: TextUnit>(
@@ -523,6 +507,125 @@ macro_rules! impl_rope {
             }
         }
 
+        impl<R: RopeRows, U: TextUnit> CursorAt<U> for $rope<R>
+        where
+            TextMetadata: SizeIn<U>,
+        {
+            type Cursor<'a>
+                = SlotRopeCursor<&'a Self, R>
+            where
+                Self: 'a;
+
+            fn cursor_at(
+                &self,
+                position: AbsolutePosition<U>,
+            ) -> Result<Self::Cursor<'_>, PositionError> {
+                SlotRopeCursor::new(self, position)
+            }
+        }
+
+        impl<R: RopeRows, U: TextUnit> CursorMutAt<U> for $rope<R>
+        where
+            TextMetadata: SizeIn<U>,
+        {
+            type CursorMut<'a>
+                = SlotRopeCursor<&'a mut Self, R>
+            where
+                Self: 'a;
+
+            fn cursor_mut_at(
+                &mut self,
+                position: AbsolutePosition<U>,
+            ) -> Result<Self::CursorMut<'_>, PositionError> {
+                SlotRopeCursor::new(self, position)
+            }
+        }
+
+        impl<R: RopeRows> CursorRope<R> for $rope<R> {
+            fn cursor_pieces(&self, slot: usize) -> Option<&[RopeFenwickChunk<R>]> {
+                self.chunk(slot)
+            }
+
+            fn cursor_slot_summary(&self, slot: usize) -> ChunkCounts<R> {
+                self.chunks.summary(slot)
+            }
+
+            fn cursor_total(&self) -> ChunkCounts<R> {
+                self.chunk_prefix(self.chunk_count())
+            }
+
+            fn cursor_locate<U: TextUnit>(
+                &self,
+                position: AbsolutePosition<U>,
+            ) -> Result<CursorLocation<R>, PositionError>
+            where
+                TextMetadata: SizeIn<U>,
+            {
+                if position.raw > self.size_in::<U>().raw {
+                    return Err(PositionError::OutOfBounds);
+                }
+                let measure = SizeIn::<U>::size_in;
+                let (slot, prefix) = self.chunks.locate_with_prefix(position.raw, false, measure);
+                let parts = self.chunk(slot).unwrap();
+                let (piece, local_prefix) =
+                    locate(parts, position.raw - measure(&prefix), false, &measure);
+                let part_prefix = prefix
+                    .checked_add(local_prefix)
+                    .expect("payload prefix overflow");
+                let local = U::try_byte_position_in(
+                    parts[piece].as_ref(),
+                    position.raw - measure(&part_prefix),
+                )
+                .ok_or(PositionError::InvalidSplit)?;
+                Ok(CursorLocation {
+                    byte: part_prefix.size() + local,
+                    slot,
+                    slot_prefix: prefix,
+                    piece,
+                    prefix: part_prefix,
+                })
+            }
+
+            fn cursor_copy(&self, first: CursorLocation<R>, end: u32, out: &mut String) {
+                self.read_bytes_from(
+                    first.byte..end,
+                    (first.slot, first.prefix.size()),
+                    first.piece,
+                    out,
+                );
+            }
+
+            fn cursor_replace(
+                &mut self,
+                first: CursorLocation<R>,
+                end: u32,
+                text: &str,
+            ) -> Result<Box<str>, ReplaceTextError> {
+                let range = first.byte..end;
+                let inserted =
+                    u32::try_from(text.len()).map_err(|_| ReplaceTextError::SizeOverflow)?;
+                (self.size().raw - (end - first.byte))
+                    .checked_add(inserted)
+                    .ok_or(ReplaceTextError::SizeOverflow)?;
+                let mut removed = String::with_capacity(range.len());
+                self.cursor_copy(first, end, &mut removed);
+                if !range.is_empty() || inserted != 0 {
+                    let added =
+                        (inserted <= INITIAL_CHUNK_BYTES).then(|| ChunkCounts::from_text(text));
+                    let plan =
+                        self.edit_plan(range, inserted, (first.slot, first.slot_prefix.size()));
+                    self.apply_slot_edits(plan, |part, range, first| {
+                        if first {
+                            part.replace_for_edit(range, text, added)
+                        } else {
+                            part.replace_for_edit(range, "", Some(ChunkCounts::ZERO))
+                        }
+                    });
+                }
+                Ok(removed.into_boxed_str())
+            }
+        }
+
         impl<R: RopeRows, U: TextUnit> ReadTextSpan<BoundsSpan<AbsolutePosition<U>>> for $rope<R>
         where
             TextMetadata: SizeIn<U>,
@@ -606,6 +709,22 @@ macro_rules! impl_rope {
                     });
                 }
                 Ok(removed)
+            }
+
+            fn try_apply_transaction(
+                &mut self,
+                transaction: &crate::model::TextTransaction<U>,
+            ) -> Result<Vec<Box<str>>, ReplaceTextError> {
+                crate::model::apply_text_transaction(
+                    self,
+                    transaction,
+                    self.size().raw,
+                    |rope, position| rope.byte_at(position).map_err(Into::into),
+                    |rope, bounds, content| {
+                        let first = rope.cursor_locate::<ByteUnit>(bounds.start)?;
+                        rope.cursor_replace(first, bounds.end.raw, content)
+                    },
+                )
             }
 
             fn try_apply_batch<B: TextPositionBatch>(

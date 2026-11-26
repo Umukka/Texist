@@ -1,3 +1,4 @@
+use texist::model::anchor::AnchorDeleteBehaviour;
 use texist::{
     backends::{
         AnchorFenwickEditError, AnchoredRopeFenwick1D, AnchoredRopeFenwick2D, RopeFenwickChunk,
@@ -20,24 +21,41 @@ fn text_chunks_keep_anchors_at_unicode_seams() {
         ["A🙂", "", "éZ"].map(|text| RopeFenwickChunk::from(text.to_owned())),
     );
     let before = rope
-        .try_create_anchor(ByteUnit::position(5), AnchorAffinity::Before)
+        .try_create_anchor(
+            ByteUnit::position(5),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        )
         .unwrap();
     let after = rope
-        .try_create_anchor(ByteUnit::position(5), AnchorAffinity::After)
+        .try_create_anchor(
+            ByteUnit::position(5),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        )
         .unwrap();
 
     assert_eq!(
-        rope.try_create_anchor(ByteUnit::position(2), AnchorAffinity::After),
+        rope.try_create_anchor(
+            ByteUnit::position(2),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy
+        ),
         Err(AnchorFenwickEditError::InvalidSplit)
     );
     let origin = rope
-        .try_create_anchor(ByteUnit::position(0), AnchorAffinity::Before)
+        .try_create_anchor(
+            ByteUnit::position(0),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        )
         .unwrap();
     let group = rope.coincident_anchors_of(origin);
     assert!(
         rope.try_create_pair(
             BoundsSpan::new(ByteUnit::position(0), ByteUnit::position(2)),
             PairAffinity::Outer,
+            AnchorDeleteBehaviour::Destroy,
         )
         .is_err()
     );
@@ -107,6 +125,7 @@ fn cross_chunk_replacement_updates_lines_and_pairs() {
         .try_create_pair(
             BoundsSpan::new(ByteUnit::position(2), ByteUnit::position(8)),
             PairAffinity::Outer,
+            AnchorDeleteBehaviour::Destroy,
         )
         .unwrap();
     let removed = rope
@@ -142,10 +161,18 @@ fn an_oversized_rope_slot_splits_and_edits_across_its_local_seams() {
     let mut rope = AnchoredRopeFenwick2D::from_text("left\nright");
     let mut reference = String::from("left\nright");
     let before = rope
-        .try_create_anchor(ByteUnit::position(5), AnchorAffinity::Before)
+        .try_create_anchor(
+            ByteUnit::position(5),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        )
         .unwrap();
     let after = rope
-        .try_create_anchor(ByteUnit::position(5), AnchorAffinity::After)
+        .try_create_anchor(
+            ByteUnit::position(5),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        )
         .unwrap();
     let inserted = "🙂\né".repeat(2000);
 

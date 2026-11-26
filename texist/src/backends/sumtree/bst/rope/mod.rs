@@ -21,6 +21,8 @@ use crate::{
 };
 use std::ops::Range;
 
+mod cursor;
+pub use cursor::BstRopeMutationCursor;
 pub(in crate::backends) mod segment;
 
 #[cfg(test)]
@@ -70,6 +72,31 @@ macro_rules! rope_edits {
                 )
                 .map_err(crate::backends::replace_error)?;
                 Ok(deleted.into_boxed_str())
+            }
+
+            fn try_apply_transaction(
+                &mut self,
+                transaction: &crate::model::TextTransaction<U>,
+            ) -> Result<Vec<Box<str>>, ReplaceTextError> {
+                crate::model::apply_text_transaction(
+                    self,
+                    transaction,
+                    self.bst().byte_len(),
+                    |rope, position| {
+                        if position.raw > rope.bst().size_in::<U>() {
+                            return Err(ReplaceTextError::OutOfBounds);
+                        }
+                        rope.bst()
+                            .byte_position_in_bounds::<U>(position.raw)
+                            .map_err(|error| crate::backends::replace_error(error.into()))
+                    },
+                    |rope, bounds, content| {
+                        let removed = rope.try_read_span(bounds.clone())?.into_boxed_str();
+                        rope.try_replace::<ByteUnit>(bounds, content)
+                            .map_err(crate::backends::replace_error)?;
+                        Ok(removed)
+                    },
+                )
             }
 
             fn try_apply_batch<B: TextPositionBatch>(

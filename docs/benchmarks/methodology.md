@@ -24,16 +24,24 @@ available separately through the Bash `perf-*` scripts on Linux.
 ## Rope storage
 
 The `editor-session-rope-only` target compares four 2D Texist ropes with
-editor-core 0.4.1's rope-backed `LineIndex` and Ropey 1.6.1. It runs without
-application anchors. Its four edit workloads use the same initial documents and exact text
-edit transactions as representative editor-session cases, while excluding
+editor-core 0.4.1's rope-backed `LineIndex`, Ropey 1.6.1, Crop 0.4.3, and
+Xi Rope 0.3.0. It runs without application anchors. Its five edit workloads
+use the same initial documents and text edit transactions as representative
+editor-session cases, while excluding
 anchor maintenance and editor replay. The coding-medium workload uses the
 `coding_medium_persistent` fixture; reuse, frame-ratio, and anchor-density
 variants are omitted because their rope text and edits are identical. It also
 measures 60-row windows and owned text range reads on the `coding_small`,
-`structural_medium`, and `navigation_large` documents. All backends use Unicode
-scalar coordinates. Edit measurements exclude rope construction, and each
-workload checks its results against a UTF-8 string.
+`structural_medium`, and `navigation_large` documents. Crop and Xi Rope
+receive native UTF-8 byte coordinates. The other backends receive Unicode
+scalar coordinates. On consecutive single edits at the same moving caret,
+including steady-state typing and backspacing, the Texist ropes open a
+mutation cursor using a scalar position and reuse it with signed byte offsets.
+The harness prepares equivalent positions outside the
+timed loop and validates row offsets in each backend's unit. Comparisons
+with Crop or Xi Rope therefore include a difference in coordinate work.
+Edit measurements exclude rope construction, and each workload checks its
+results against a UTF-8 string.
 
 ```bash
 mkdir -p benchmarks && cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope-only -- --noplot --color never > benchmarks/editor-session-rope-only-results.txt
@@ -165,6 +173,8 @@ Use these backend IDs with `TEXIST_PERF_BACKEND` and the perf scripts.
 | Rope-only | `texist_fixed_sumtree_rope` | `FixedSumTreeRope2D` |
 | Rope-only | `editor_core_line_index` | editor-core line index |
 | Rope-only | `ropey` | Ropey |
+| Rope-only | `crop` | Crop |
+| Rope-only | `xi_rope` | Xi Rope |
 | Combined | `texist_rope_bst` | `RopeBst2D` |
 | Combined | `texist_anchored_rope_fenwick` | `AnchoredRopeFenwick2D` |
 | Combined | `texist_anchored_adaptive_sumtree_rope` | `AnchoredAdaptiveSumTreeRope2D` |

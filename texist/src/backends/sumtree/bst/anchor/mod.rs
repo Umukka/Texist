@@ -18,10 +18,10 @@ use crate::{
         Point, PositionError, PositionSliceBatch, Row, SortedAbsolutePositionBatch, TextOffset,
         TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
         anchor::{
-            AnchorAffinity, AnchorContainsRelation, AnchorDistance, AnchorHandle, AnchorModel,
-            AtRelation, BatchCreateAnchors, BatchCreatePairs, BetweenRelation,
-            CoincidentAnchorAccess, CoincidentAnchorsHandle, ContainsRelation, CreateAnchor,
-            CreatePair, DestroyAnchor, DestroyPair, PairAffinity, PairAnchors,
+            AnchorAffinity, AnchorContainsRelation, AnchorDeleteBehaviour, AnchorDistance,
+            AnchorHandle, AnchorModel, AtRelation, BatchCreateAnchors, BatchCreatePairs,
+            BetweenRelation, CoincidentAnchorAccess, CoincidentAnchorsHandle, ContainsRelation,
+            CreateAnchor, CreatePair, DestroyAnchor, DestroyPair, PairAffinity, PairAnchors,
             PairContainsRelation, PairHandle, PositionOperations, PositionQuery,
             PositionQueryResult, PositionResolution, SpanOperations, SpanQuery, SpanQueryResult,
             SpanResolution, SurroundingAnchors,
@@ -68,6 +68,7 @@ struct AnchorEntry {
     group_slot: usize,
     /// Independent insertion stickiness and deletion-edge inclusion.
     affinity: AnchorAffinity,
+    delete_behaviour: AnchorDeleteBehaviour,
     /// Direct ownership or the pair owning this endpoint.
     user: AnchorUser,
 }
@@ -565,6 +566,11 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         &self.bst
     }
 
+    /// Update a bounded leaf without moving or editing its surrounding cuts.
+    pub(super) fn update_cursor_leaf(&mut self, index: NodeIndex, update: impl FnOnce(&mut S)) {
+        self.bst.update_cursor_leaf(index, update);
+    }
+
     /// Construct a tree with one owned leaf, an empty prefix, and no allocated boundaries.
     #[inline]
     pub fn with_root(segment: S) -> Self {
@@ -596,17 +602,20 @@ where
         batch: &SortedAbsolutePositionBatch<'_, U>,
         out: &mut [Self::Anchor],
         affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<(), BatchAnchorCreationError> {
-        AnchorBst::try_batch_create_anchors(self, batch, out, affinity).map_err(|error| {
-            if error == EditError::OutputTooShort {
-                BatchAnchorCreationError::OutputTooShort
-            } else {
-                BatchAnchorCreationError::Create {
-                    completed: 0,
-                    error: error.into(),
+        AnchorBst::try_batch_create_anchors(self, batch, out, affinity, delete_behaviour).map_err(
+            |error| {
+                if error == EditError::OutputTooShort {
+                    BatchAnchorCreationError::OutputTooShort
+                } else {
+                    BatchAnchorCreationError::Create {
+                        completed: 0,
+                        error: error.into(),
+                    }
                 }
-            }
-        })
+            },
+        )
     }
 
     fn batch_create_anchors(
@@ -614,6 +623,7 @@ where
         batch: &SortedAbsolutePositionBatch<'_, U>,
         out: &mut [Self::Anchor],
         affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> () {
         let positions = batch.as_raw_ref();
         assert!(out.len() >= positions.len(), "output buffer is too short");
@@ -641,7 +651,7 @@ where
         for i in 0..positions.len() {
             // Every requested slot was initialized by the boundary batch above.
             let boundary = unsafe { out.as_ptr().add(i).cast::<BoundaryHandle>().read() };
-            out[i] = self.acquire_anchor(boundary, affinity, AnchorUser::Direct);
+            out[i] = self.acquire_anchor(boundary, affinity, delete_behaviour);
         }
     }
 }
@@ -855,6 +865,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         &mut self,
         position: AbsolutePosition<U>,
         affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Anchor, EditError>
     where
         S: BytePosition<U>,
@@ -863,7 +874,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         let boundary = self
             .bst
             .try_create_boundary_at_absolute_position::<U>(position.raw)?;
-        Ok(self.acquire_anchor(boundary, affinity, AnchorUser::Direct))
+        Ok(self.acquire_anchor(boundary, affinity, delete_behaviour))
     }
 
     /// Create anchors at checked sorted coordinates.
@@ -872,6 +883,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         batch: &SortedAbsolutePositionBatch<'_, U>,
         out: &mut [Anchor],
         affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<(), EditError>
     where
         S: BytePosition<U>,
@@ -899,7 +911,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         for slot in &mut out[..positions.len()] {
             // SAFETY: A successful batch wrote one boundary into each slot.
             let boundary = unsafe { (slot as *mut Anchor).cast::<BoundaryHandle>().read() };
-            *slot = self.acquire_anchor(boundary, affinity, AnchorUser::Direct);
+            *slot = self.acquire_anchor(boundary, affinity, delete_behaviour);
         }
         Ok(())
     }
@@ -909,30 +921,33 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         &mut self,
         bounds: BoundsSpan<AbsolutePosition<U>>,
         affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Pair, EditError>
     where
         S: BytePosition<U>,
         S::Summary: SizeIn<U>,
     {
-        self.try_create_pair_impl::<U, false>(bounds, affinity)
+        self.try_create_pair_impl::<U, false>(bounds, affinity, delete_behaviour)
     }
 
     fn try_create_pair_in_bounds<U: TextUnit>(
         &mut self,
         bounds: BoundsSpan<AbsolutePosition<U>>,
         affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Pair, EditError>
     where
         S: BytePosition<U>,
         S::Summary: SizeIn<U>,
     {
-        self.try_create_pair_impl::<U, true>(bounds, affinity)
+        self.try_create_pair_impl::<U, true>(bounds, affinity, delete_behaviour)
     }
 
     fn try_create_pair_impl<U: TextUnit, const BOUNDS_CHECKED: bool>(
         &mut self,
         bounds: BoundsSpan<AbsolutePosition<U>>,
         affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Pair, EditError>
     where
         S: BytePosition<U>,
@@ -962,8 +977,8 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             std::mem::swap(&mut start, &mut end);
         }
         let (start_affinity, end_affinity) = affinity.anchors();
-        let start = self.acquire_anchor(start, start_affinity, AnchorUser::Direct);
-        let end = self.acquire_anchor(end, end_affinity, AnchorUser::Direct);
+        let start = self.acquire_anchor(start, start_affinity, delete_behaviour);
+        let end = self.acquire_anchor(end, end_affinity, delete_behaviour);
         Ok(self.own_pair(start, end))
     }
 
@@ -971,6 +986,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         &mut self,
         bounds: BoundsSpan<AbsolutePosition<U>>,
         affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Pair
     where
         S: BytePosition<U>,
@@ -979,8 +995,8 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         let (start_affinity, end_affinity) = affinity.anchors();
         let start = self.bst.create_boundary_at_in_bounds::<U>(bounds.start.raw);
         let end = self.bst.create_boundary_at_in_bounds::<U>(bounds.end.raw);
-        let start = self.acquire_anchor(start, start_affinity, AnchorUser::Direct);
-        let end = self.acquire_anchor(end, end_affinity, AnchorUser::Direct);
+        let start = self.acquire_anchor(start, start_affinity, delete_behaviour);
+        let end = self.acquire_anchor(end, end_affinity, delete_behaviour);
         self.own_pair(start, end)
     }
 
@@ -1002,7 +1018,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         &mut self,
         boundary: BoundaryHandle,
         affinity: AnchorAffinity,
-        user: AnchorUser,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Anchor {
         let index = boundary.as_usize();
         while self.coincident_anchors.len() < index {
@@ -1014,7 +1030,8 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             boundary,
             group_slot,
             affinity,
-            user,
+            delete_behaviour,
+            user: AnchorUser::Direct,
         });
         let id = u32::try_from(id).expect("anchor ID overflow");
         assert!(
@@ -2207,6 +2224,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> CreateAnchor<Anchor> for AnchorBst<S
         &mut self,
         pos: Anchor,
         affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Anchor, AnchorCreationError> {
         let boundary = match pos {
             Anchor::START_SENTINEL => self.bst.try_create_endpoint_boundary::<Left>()?,
@@ -2217,10 +2235,15 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> CreateAnchor<Anchor> for AnchorBst<S
                 boundary
             }
         };
-        Ok(self.acquire_anchor(boundary, affinity, AnchorUser::Direct))
+        Ok(self.acquire_anchor(boundary, affinity, delete_behaviour))
     }
 
-    fn create_anchor(&mut self, pos: Anchor, affinity: AnchorAffinity) -> Anchor {
+    fn create_anchor(
+        &mut self,
+        pos: Anchor,
+        affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
+    ) -> Anchor {
         let boundary = match pos {
             Anchor::START_SENTINEL => self.bst.create_endpoint_boundary::<Left>(),
             Anchor::END_SENTINEL => self.bst.create_endpoint_boundary::<Right>(),
@@ -2231,7 +2254,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> CreateAnchor<Anchor> for AnchorBst<S
                 boundary
             }
         };
-        self.acquire_anchor(boundary, affinity, AnchorUser::Direct)
+        self.acquire_anchor(boundary, affinity, delete_behaviour)
     }
 }
 
@@ -2248,13 +2271,19 @@ where
         &mut self,
         pos: AbsolutePosition<U>,
         affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Anchor, AnchorCreationError> {
-        AnchorBst::try_create_anchor(self, pos, affinity).map_err(Into::into)
+        AnchorBst::try_create_anchor(self, pos, affinity, delete_behaviour).map_err(Into::into)
     }
 
-    fn create_anchor(&mut self, pos: AbsolutePosition<U>, affinity: AnchorAffinity) -> Anchor {
+    fn create_anchor(
+        &mut self,
+        pos: AbsolutePosition<U>,
+        affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
+    ) -> Anchor {
         let boundary = self.create_boundary_from_origin::<U>((None, i64::from(pos.raw)));
-        self.acquire_anchor(boundary, affinity, AnchorUser::Direct)
+        self.acquire_anchor(boundary, affinity, delete_behaviour)
     }
 }
 
@@ -2273,16 +2302,22 @@ where
         &mut self,
         pos: Extent<P, U>,
         affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Anchor, AnchorCreationError> {
         let at = <Self as PositionResolution<Extent<P, U>, U>>::try_resolve_position(self, pos)?;
         let boundary = self.bst.try_create_boundary_in_bounds::<U>(at.raw)?;
-        Ok(self.acquire_anchor(boundary, affinity, AnchorUser::Direct))
+        Ok(self.acquire_anchor(boundary, affinity, delete_behaviour))
     }
 
-    fn create_anchor(&mut self, pos: Extent<P, U>, affinity: AnchorAffinity) -> Anchor {
+    fn create_anchor(
+        &mut self,
+        pos: Extent<P, U>,
+        affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
+    ) -> Anchor {
         let origin = pos.query_origin(self);
         let boundary = self.create_boundary_from_origin::<U>(origin);
-        self.acquire_anchor(boundary, affinity, AnchorUser::Direct)
+        self.acquire_anchor(boundary, affinity, delete_behaviour)
     }
 }
 
@@ -2295,16 +2330,16 @@ macro_rules! resolved_anchor_creation {
             S::Summary: SizeIn<$unit>,
         {
             /// Resolve the line or point input once, then create its anchor at that absolute coordinate.
-            fn try_create_anchor(&mut self, pos: $position, affinity: AnchorAffinity) -> Result<Anchor, AnchorCreationError> {
+            fn try_create_anchor(&mut self, pos: $position, affinity: AnchorAffinity, delete_behaviour: AnchorDeleteBehaviour) -> Result<Anchor, AnchorCreationError> {
                 let at = self.try_resolve_position(pos)?;
                 let boundary = self.bst.try_create_boundary_in_bounds::<$unit>(at.raw)?;
-                Ok(self.acquire_anchor(boundary, affinity, AnchorUser::Direct))
+                Ok(self.acquire_anchor(boundary, affinity, delete_behaviour))
             }
 
-            fn create_anchor(&mut self, pos: $position, affinity: AnchorAffinity) -> Anchor {
+            fn create_anchor(&mut self, pos: $position, affinity: AnchorAffinity, delete_behaviour: AnchorDeleteBehaviour) -> Anchor {
                 let position = self.resolve_position(pos);
                 let boundary = self.bst.create_boundary_at_in_bounds::<$unit>(position.raw);
-                self.acquire_anchor(boundary, affinity, AnchorUser::Direct)
+                self.acquire_anchor(boundary, affinity, delete_behaviour)
             }
         }
     };
@@ -2341,10 +2376,16 @@ where
         &mut self,
         span: BoundsSpan<P>,
         affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Pair, AnchorCreationError> {
         let (start_affinity, end_affinity) = affinity.anchors();
-        let start = CreateAnchor::<P>::try_create_anchor(self, span.start, start_affinity)?;
-        match CreateAnchor::<P>::try_create_anchor(self, span.end, end_affinity) {
+        let start = CreateAnchor::<P>::try_create_anchor(
+            self,
+            span.start,
+            start_affinity,
+            delete_behaviour,
+        )?;
+        match CreateAnchor::<P>::try_create_anchor(self, span.end, end_affinity, delete_behaviour) {
             Ok(end) => Ok(self.own_pair(start, end)),
             Err(error) => {
                 self.release_anchor(start);
@@ -2353,10 +2394,15 @@ where
         }
     }
 
-    fn create_pair(&mut self, span: BoundsSpan<P>, affinity: PairAffinity) -> Pair {
+    fn create_pair(
+        &mut self,
+        span: BoundsSpan<P>,
+        affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
+    ) -> Pair {
         let (start_affinity, end_affinity) = affinity.anchors();
-        let start = self.create_anchor(span.start, start_affinity);
-        let end = self.create_anchor(span.end, end_affinity);
+        let start = self.create_anchor(span.start, start_affinity, delete_behaviour);
+        let end = self.create_anchor(span.end, end_affinity, delete_behaviour);
         // Custom CreateAnchor implementations must supply independent live endpoints.
         assert_ne!(start, end, "pair endpoints must own separate anchors");
         assert_eq!(self.get_anchor_entry(start).user, AnchorUser::Direct);
@@ -2377,15 +2423,15 @@ macro_rules! resolved_pair_creation {
             ///
             /// OffsetSpan and Extent evaluate their base once rather than resolving a base
             /// independently for each offset.
-            fn try_create_pair(&mut self, span: $span, affinity: PairAffinity) -> Result<Pair, AnchorCreationError> {
+            fn try_create_pair(&mut self, span: $span, affinity: PairAffinity, delete_behaviour: AnchorDeleteBehaviour) -> Result<Pair, AnchorCreationError> {
                 let bounds = self.try_resolve_span(span)?;
-                self.try_create_pair_in_bounds::<$unit>(bounds, affinity).map_err(Into::into)
+                self.try_create_pair_in_bounds::<$unit>(bounds, affinity, delete_behaviour).map_err(Into::into)
             }
 
-            fn create_pair(&mut self, span: $span, affinity: PairAffinity) -> Pair {
+            fn create_pair(&mut self, span: $span, affinity: PairAffinity, delete_behaviour: AnchorDeleteBehaviour) -> Pair {
                 // Resolve OffsetSpan and Extent once before either endpoint is created.
                 let bounds = self.resolve_span(span);
-                self.create_pair_in_bounds::<$unit>(bounds, affinity)
+                self.create_pair_in_bounds::<$unit>(bounds, affinity, delete_behaviour)
             }
         }
     };
@@ -2405,13 +2451,24 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> CreatePair<Pair> for AnchorBst<S, MA
         &mut self,
         pair: Pair,
         affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Pair, AnchorCreationError> {
         let endpoints = self.try_pair_anchors(pair)?;
-        CreatePair::<BoundsSpan<Anchor>>::try_create_pair(self, endpoints, affinity)
+        CreatePair::<BoundsSpan<Anchor>>::try_create_pair(
+            self,
+            endpoints,
+            affinity,
+            delete_behaviour,
+        )
     }
 
-    fn create_pair(&mut self, pair: Pair, affinity: PairAffinity) -> Pair {
-        self.create_pair(self.pair_anchors(pair), affinity)
+    fn create_pair(
+        &mut self,
+        pair: Pair,
+        affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
+    ) -> Pair {
+        self.create_pair(self.pair_anchors(pair), affinity, delete_behaviour)
     }
 }
 
@@ -2986,12 +3043,19 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         };
         let mut interior = Vec::new();
         let mut edges = SmallVec::<Anchor, 4>::new();
+        let mut collapse = SmallVec::<Anchor, 4>::new();
         let mut pairs = HashSet::new();
-        let mut select = |anchor, owner, edge| match owner {
-            AnchorUser::Direct if edge => edges.push(anchor),
-            AnchorUser::Direct => interior.push(anchor),
-            AnchorUser::Pair(pair) => {
-                pairs.insert(pair);
+        let mut select = |anchor, entry: &AnchorEntry, edge| {
+            if entry.delete_behaviour == AnchorDeleteBehaviour::Collapse {
+                collapse.push(anchor);
+            } else {
+                match entry.user {
+                    AnchorUser::Direct if edge => edges.push(anchor),
+                    AnchorUser::Direct => interior.push(anchor),
+                    AnchorUser::Pair(pair) => {
+                        pairs.insert(pair);
+                    }
+                }
             }
         };
         self.bst
@@ -3000,7 +3064,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
                     // SAFETY: The cut's reverse group contains only live anchors.
                     let entry = self.live_anchor_entry(anchor);
                     if Some(boundary) != left || entry.affinity == AnchorAffinity::After {
-                        select(anchor, entry.user, position == start);
+                        select(anchor, entry, position == start);
                     }
                 }
             });
@@ -3009,38 +3073,42 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
                 // SAFETY: The cut's reverse group contains only live anchors.
                 let entry = self.live_anchor_entry(anchor);
                 if entry.affinity == AnchorAffinity::Before {
-                    select(anchor, entry.user, true);
+                    select(anchor, entry, true);
                 }
             }
         }
 
-        if let (Some(left), Some(right)) = (left, right) {
-            if self.bst.boundary_ref_count(left) + self.bst.boundary_ref_count(right)
-                > usize::from(crate::sumtree::bst::MAX_BOUNDARY_REFS)
-            {
-                let survivors = [
-                    (left, AnchorAffinity::Before),
-                    (right, AnchorAffinity::After),
-                ]
-                .into_iter()
-                .map(|(boundary, affinity)| {
-                    self.coincident_anchors
-                        .get_strict(boundary.as_usize())
-                        .iter()
-                        .filter(|&&anchor| {
-                            let entry = self.get_anchor_entry(anchor);
-                            entry.affinity == affinity
-                                && match entry.user {
-                                    AnchorUser::Direct => true,
-                                    AnchorUser::Pair(pair) => !pairs.contains(&pair),
-                                }
-                        })
-                        .count()
-                })
-                .sum::<usize>();
-                if survivors > usize::from(crate::sumtree::bst::MAX_BOUNDARY_REFS) {
-                    return Err(EditError::ReferenceOverflow);
-                }
+        let survives_pair = |entry: &AnchorEntry| match entry.user {
+            AnchorUser::Direct => true,
+            AnchorUser::Pair(pair) => !pairs.contains(&pair),
+        };
+        collapse.retain(|&anchor| survives_pair(self.live_anchor_entry(anchor)));
+        let limit = usize::from(crate::sumtree::bst::MAX_BOUNDARY_REFS);
+        let edge_refs = [left, right]
+            .into_iter()
+            .flatten()
+            .map(|boundary| self.bst.boundary_ref_count(boundary))
+            .sum::<usize>();
+        if edge_refs + collapse.len() > limit {
+            let survivors = [
+                (left, AnchorAffinity::Before),
+                (right, AnchorAffinity::After),
+            ]
+            .into_iter()
+            .filter_map(|(boundary, affinity)| boundary.map(|b| (b, affinity)))
+            .map(|(boundary, affinity)| {
+                self.coincident_anchors
+                    .get_strict(boundary.as_usize())
+                    .iter()
+                    .filter(|&&anchor| {
+                        let entry = self.live_anchor_entry(anchor);
+                        entry.affinity == affinity && survives_pair(entry)
+                    })
+                    .count()
+            })
+            .sum::<usize>();
+            if survivors + collapse.len() > limit {
+                return Err(EditError::ReferenceOverflow);
             }
         }
 
@@ -3070,12 +3138,25 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
                 .get_strict(boundary.as_usize())
                 .is_empty()
         });
-        let seam = left.or(right);
-        if let (Some(destination), Some(source)) = (left, right) {
-            while let Some(&anchor) = self.coincident_anchors.get_strict(source.as_usize()).last() {
-                let old_boundary = self.rebind_anchor_group(anchor, destination).unwrap();
-                if self.bst.release_boundary_deferred(old_boundary) {
-                    released.push(old_boundary);
+        let seam = left
+            .or(right)
+            .or_else(|| collapse.first().map(|&anchor| self.boundary_of(anchor)));
+        if let Some(destination) = seam {
+            if let (Some(_), Some(source)) = (left, right) {
+                while let Some(&anchor) =
+                    self.coincident_anchors.get_strict(source.as_usize()).last()
+                {
+                    let old = self.rebind_anchor_group(anchor, destination).unwrap();
+                    if self.bst.release_boundary_deferred(old) {
+                        released.push(old);
+                    }
+                }
+            }
+            for anchor in collapse {
+                if let Some(old) = self.rebind_anchor_group(anchor, destination)
+                    && self.bst.release_boundary_deferred(old)
+                {
+                    released.push(old);
                 }
             }
         }

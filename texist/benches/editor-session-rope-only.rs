@@ -18,8 +18,9 @@ use ropey::Rope;
 use texist::{
     backends::{AdaptiveSumTreeRope2D, FixedSumTreeRope2D, RopeBst2D, RopeFenwick2D},
     model::{
-        AbsolutePosition, BoundsSpan, EditText, LoadFromReader, PositionSliceBatch, ReadTextSpan,
-        TextEdit, TextEditBatch, unit::CharUnit,
+        AbsolutePosition, BoundsSpan, CursorMutAt, EditText, EditTextCursor, LoadFromReader,
+        PositionSliceBatch, ReadTextSpan, TextCursor, TextEdit, TextEditBatch,
+        unit::{ByteUnit, CharUnit},
     },
 };
 
@@ -32,12 +33,23 @@ enum Policy {
 
 trait Backend: Sized {
     const NAME: &'static str;
+    const BYTE_COORDINATES: bool = false;
 
     fn new(text: &str) -> Self;
     fn load_for_read_comparison(text: &str) -> (&'static str, Self) {
         ("from_text", Self::new(text))
     }
     fn replace(&mut self, range: Range<usize>, text: &str) -> Box<str>;
+    fn replace_at_caret(&mut self, edits: &[SessionEdit<'_>]) {
+        for edit in edits {
+            let range = if Self::BYTE_COORDINATES {
+                &edit.bytes[0]
+            } else {
+                &edit.scalars[0]
+            };
+            black_box(self.replace(range.clone(), edit.text));
+        }
+    }
     fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) -> Vec<Box<str>>;
     fn read(&self, range: Range<usize>) -> String;
     fn row_starts(&self, rows: Range<usize>, out: &mut Vec<usize>);
@@ -72,6 +84,10 @@ macro_rules! texist_backend {
                     CharUnit::offset(i32::try_from(range.len()).expect("edit width fits i32")),
                     text,
                 ))
+            }
+
+            fn replace_at_caret(&mut self, edits: &[SessionEdit<'_>]) {
+                replay_at_caret(self, edits);
             }
 
             fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) -> Vec<Box<str>> {
@@ -193,9 +209,75 @@ impl Backend for Rope {
     }
 }
 
+// These ropes expose byte offsets but do not index Unicode scalar offsets.
+macro_rules! byte_backend {
+    ($rope:ty, $name:literal, $replace:ident, $line:ident, $read:expr) => {
+        impl Backend for $rope {
+            const NAME: &'static str = $name;
+            const BYTE_COORDINATES: bool = true;
+
+            fn new(text: &str) -> Self {
+                Self::from(text)
+            }
+
+            fn replace(&mut self, range: Range<usize>, text: &str) -> Box<str> {
+                let deleted = self.read(range.clone()).into_boxed_str();
+                <$rope>::$replace(self, range, text);
+                deleted
+            }
+
+            fn replace_batch(&mut self, ranges: &[Range<usize>], text: &str) -> Vec<Box<str>> {
+                let deleted = ranges
+                    .iter()
+                    .map(|range| self.read(range.clone()).into_boxed_str())
+                    .collect();
+                for range in ranges.iter().rev() {
+                    <$rope>::$replace(self, range.clone(), text);
+                }
+                deleted
+            }
+
+            fn read(&self, range: Range<usize>) -> String {
+                ($read)(self, range)
+            }
+
+            fn row_starts(&self, rows: Range<usize>, out: &mut Vec<usize>) {
+                out.extend(rows.map(|row| self.$line(row)));
+            }
+        }
+    };
+}
+
+byte_backend!(
+    crop::Rope,
+    "crop",
+    replace,
+    byte_of_line,
+    |rope: &crop::Rope, range| { rope.byte_slice(range).to_string() }
+);
+byte_backend!(
+    xi_rope::Rope,
+    "xi_rope",
+    edit,
+    offset_of_line,
+    |rope: &xi_rope::Rope, range| { rope.slice_to_cow(range).into_owned() }
+);
+
 struct SessionEdit<'a> {
-    ranges: Box<[Range<usize>]>,
+    scalars: Box<[Range<usize>]>,
+    bytes: Box<[Range<usize>]>,
     text: &'a str,
+    caret_run_len: usize,
+}
+
+impl SessionEdit<'_> {
+    fn continues_at_caret(&self, caret: usize) -> bool {
+        matches!(self.bytes.as_ref(), [range] if range.start == caret || range.end == caret)
+    }
+
+    fn caret_after(&self) -> usize {
+        self.bytes[0].start + self.text.len()
+    }
 }
 
 struct EditTrace<'a> {
@@ -218,9 +300,17 @@ fn edit_trace(trace: &trace::Trace) -> EditTrace<'_> {
                 expected.replace_range(change.bytes.clone(), text);
             }
             edits.push(SessionEdit {
-                ranges: changes.iter().map(|change| change.chars.clone()).collect(),
+                scalars: changes.iter().map(|change| change.chars.clone()).collect(),
+                bytes: changes.iter().map(|change| change.bytes.clone()).collect(),
                 text,
+                caret_run_len: 1,
             });
+        }
+    }
+    for i in (1..edits.len()).rev() {
+        let previous = &edits[i - 1];
+        if previous.bytes.len() == 1 && edits[i].continues_at_caret(previous.caret_after()) {
+            edits[i - 1].caret_run_len += edits[i].caret_run_len;
         }
     }
     let final_chars = expected.chars().count();
@@ -237,9 +327,41 @@ fn byte_offset(text: &str, scalar: usize) -> usize {
         .map_or(text.len(), |(byte, _)| byte)
 }
 
-fn replay<B: Backend>(rope: &mut B, edits: &[SessionEdit<'_>]) {
+fn replay_at_caret(rope: &mut impl CursorMutAt<CharUnit>, edits: &[SessionEdit<'_>]) {
+    let start = CharUnit::position(edits[0].scalars[0].start as u32);
+    let mut cursor = rope.cursor_mut_at(start).unwrap();
     for edit in edits {
-        match edit.ranges.as_ref() {
+        let range = &edit.bytes[0];
+        let caret = cursor.byte_position().raw as usize;
+        let width = i32::try_from(range.len()).expect("edit width fits i32");
+        let offset = if caret == range.start {
+            width
+        } else {
+            assert_eq!(caret, range.end);
+            -width
+        };
+        black_box(
+            cursor
+                .try_replace(ByteUnit::offset(offset), edit.text)
+                .unwrap(),
+        );
+    }
+}
+
+fn replay<B: Backend>(rope: &mut B, mut edits: &[SessionEdit<'_>]) {
+    while let Some((edit, rest)) = edits.split_first() {
+        if edit.caret_run_len > 1 {
+            let (run, rest) = edits.split_at(edit.caret_run_len);
+            rope.replace_at_caret(run);
+            edits = rest;
+            continue;
+        }
+        let ranges = if B::BYTE_COORDINATES {
+            &edit.bytes
+        } else {
+            &edit.scalars
+        };
+        match ranges.as_ref() {
             [] => {}
             [range] => {
                 black_box(rope.replace(range.clone(), edit.text));
@@ -248,6 +370,7 @@ fn replay<B: Backend>(rope: &mut B, edits: &[SessionEdit<'_>]) {
                 black_box(rope.replace_batch(ranges, edit.text));
             }
         }
+        edits = rest;
     }
 }
 
@@ -259,7 +382,13 @@ fn bench_edits<B: Backend>(
     let mut rope = B::new(source);
     replay(&mut rope, &trace.edits);
     assert_eq!(
-        rope.read(0..trace.final_chars),
+        rope.read(
+            0..if B::BYTE_COORDINATES {
+                trace.expected.len()
+            } else {
+                trace.final_chars
+            }
+        ),
         trace.expected,
         "{} edit replay",
         B::NAME
@@ -290,14 +419,22 @@ fn bench_rows<B: Backend>(
     group: &mut BenchmarkGroup<'_, WallTime>,
     source: &str,
     windows: &[Range<usize>],
-    starts: &[usize],
+    starts: &[(usize, usize)],
 ) {
     let rope = B::new(source);
     let mut out = Vec::with_capacity(ROWS_PER_WINDOW);
     for window in windows {
         out.clear();
         rope.row_starts(window.clone(), &mut out);
-        assert_eq!(out, starts[window.clone()], "{} row starts", B::NAME);
+        let expected: Vec<_> = starts[window.clone()]
+            .iter()
+            .map(
+                |&(scalar, byte)| {
+                    if B::BYTE_COORDINATES { byte } else { scalar }
+                },
+            )
+            .collect();
+        assert_eq!(out, expected, "{} row starts", B::NAME);
     }
     group.bench_function(BenchmarkId::from_parameter(B::NAME), |b| {
         b.iter(|| {
@@ -318,7 +455,11 @@ fn bench_reads<B: Backend>(
     let rope = B::new(source);
     for (scalars, bytes) in ranges {
         assert_eq!(
-            rope.read(scalars.clone()),
+            rope.read(if B::BYTE_COORDINATES {
+                bytes.clone()
+            } else {
+                scalars.clone()
+            }),
             source[bytes.clone()],
             "{} range read",
             B::NAME
@@ -326,8 +467,12 @@ fn bench_reads<B: Backend>(
     }
     group.bench_function(BenchmarkId::from_parameter(B::NAME), |b| {
         b.iter(|| {
-            for (scalars, _) in black_box(ranges) {
-                black_box(rope.read(scalars.clone()));
+            for (scalars, bytes) in black_box(ranges) {
+                black_box(rope.read(if B::BYTE_COORDINATES {
+                    bytes.clone()
+                } else {
+                    scalars.clone()
+                }));
             }
         });
     });
@@ -335,7 +480,7 @@ fn bench_reads<B: Backend>(
 
 macro_rules! rope_backends {
     ($apply:ident $(, $args:tt)*) => {
-        $apply!([RopeBst2D, AdaptiveSumTreeRope2D, FixedSumTreeRope2D, RopeFenwick2D, LineIndex, Rope] $(, $args)*)
+        $apply!([RopeBst2D, AdaptiveSumTreeRope2D, FixedSumTreeRope2D, RopeFenwick2D, LineIndex, Rope, crop::Rope, xi_rope::Rope] $(, $args)*)
     };
 }
 
@@ -401,12 +546,23 @@ fn profile_document<B: Backend>(source: &str, case: &str, queries: &Queries) {
             }
         },
     );
+    let reads: Vec<_> = queries
+        .reads
+        .iter()
+        .map(|range| {
+            if B::BYTE_COORDINATES {
+                byte_offset(source, range.start)..byte_offset(source, range.end)
+            } else {
+                range.clone()
+            }
+        })
+        .collect();
     memory::profile(
         &format!("editor-session-rope-only/range_reads/{case}"),
         B::NAME,
         || B::new(source),
         |rope| {
-            for range in &queries.reads {
+            for range in &reads {
                 black_box(rope.read(range.clone()));
             }
         },
@@ -415,12 +571,12 @@ fn profile_document<B: Backend>(source: &str, case: &str, queries: &Queries) {
 
 fn bench_document(c: &mut Criterion, trace: &trace::Trace, case: &str, queries: &Queries) {
     let source = trace.text.as_str();
-    let starts: Vec<_> = std::iter::once(0)
+    let starts: Vec<_> = std::iter::once((0, 0))
         .chain(
             source
-                .chars()
+                .char_indices()
                 .enumerate()
-                .filter_map(|(i, ch)| (ch == '\n').then_some(i + 1)),
+                .filter_map(|(i, (byte, ch))| (ch == '\n').then_some((i + 1, byte + 1))),
         )
         .collect();
     assert_eq!(starts.len(), trace.lines, "fixture line count");
@@ -455,12 +611,26 @@ fn bench_paste_reads<B: Backend>(
     let (loaded_label, loaded) = B::load_for_read_comparison(source);
     let mut pasted = B::new("[]");
     assert!(pasted.replace(1..1, paste).is_empty());
-    let end = source.chars().count();
+    let end = if B::BYTE_COORDINATES {
+        source.len()
+    } else {
+        source.chars().count()
+    };
     assert_eq!(pasted.read(0..end), source, "{}", B::NAME);
+    let ranges: Vec<_> = ranges
+        .iter()
+        .map(|range| {
+            if B::BYTE_COORDINATES {
+                byte_offset(source, range.start)..byte_offset(source, range.end)
+            } else {
+                range.clone()
+            }
+        })
+        .collect();
     for (layout, rope) in [(loaded_label, &loaded), ("after_paste", &pasted)] {
         group.bench_function(BenchmarkId::new(B::NAME, layout), |b| {
             b.iter(|| {
-                for range in black_box(ranges) {
+                for range in black_box(&ranges) {
                     black_box(rope.read(range.clone()));
                 }
             });
@@ -494,6 +664,7 @@ fn main() {
                 "coding_small"
                     | "coding_medium_persistent"
                     | "structural_medium"
+                    | "steady_state"
                     | "navigation_large"
             )
         })

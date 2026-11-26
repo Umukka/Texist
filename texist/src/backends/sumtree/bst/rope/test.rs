@@ -2,6 +2,7 @@ use super::{
     RopeBst1D, RopeBst2D,
     segment::{RopeSegment1D, RopeSegment2D},
 };
+use crate::model::anchor::AnchorDeleteBehaviour;
 use crate::{
     backends::{AnchorBst, BstAnchor as Anchor, StructuralSegment2D, TextMetadata},
     model::{
@@ -94,10 +95,18 @@ fn bounded_rope_edits_preserve_mixed_affinity_and_unicode_rows() {
     let mut expected = "aé🙂\n".repeat(200);
     let mut rope = AnchorBst::<RopeSegment2D, 100>::from_text(expected.clone());
     let before = rope
-        .try_create_anchor(pos(80), AnchorAffinity::Before)
+        .try_create_anchor(
+            pos(80),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        )
         .unwrap();
     let after = rope
-        .try_create_anchor(pos(80), AnchorAffinity::After)
+        .try_create_anchor(
+            pos(80),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        )
         .unwrap();
     let inserted = "界🙂\n".repeat(32);
     rope.try_insert(pos(80), &inserted).unwrap();
@@ -200,7 +209,11 @@ fn reads_cross_leaf_boundaries_and_handle_all_native_units() {
     let mut rope = RopeBst2D::from_text(original);
     let mut anchors = Vec::new();
     for at in boundaries(original) {
-        anchors.push(rope.create_anchor(pos(at), AnchorAffinity::Before));
+        anchors.push(rope.create_anchor(
+            pos(at),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        ));
     }
     assert_text(&rope, original);
     for (at, &byte) in original.as_bytes().iter().enumerate() {
@@ -237,7 +250,11 @@ fn reads_cross_leaf_boundaries_and_handle_all_native_units() {
     let base = anchors[3];
     let relative = OffsetSpan::new(base, TextOffset::<ByteUnit>::new(-6), TextOffset::new(0));
     assert_eq!(rope.read_span(relative), "é🙂");
-    let pair = rope.create_pair(Row::new(1), PairAffinity::Outer);
+    let pair = rope.create_pair(
+        Row::new(1),
+        PairAffinity::Outer,
+        AnchorDeleteBehaviour::Destroy,
+    );
     assert_eq!(rope.read_span(pair), "界x");
     for anchor in anchors {
         rope.destroy_anchor(anchor);
@@ -325,9 +342,19 @@ fn batch_edits_inside_leaves_match_snapshot_string_replacements() {
     let mut rope = RopeBst2D::from_text(original);
     let marks: Vec<_> = [7, 12, 17]
         .into_iter()
-        .map(|at| rope.create_anchor(pos(bytes[at]), AnchorAffinity::After))
+        .map(|at| {
+            rope.create_anchor(
+                pos(bytes[at]),
+                AnchorAffinity::After,
+                AnchorDeleteBehaviour::Destroy,
+            )
+        })
         .collect();
-    let pair = rope.create_pair(BoundsSpan::new(marks[0], marks[2]), PairAffinity::Outer);
+    let pair = rope.create_pair(
+        BoundsSpan::new(marks[0], marks[2]),
+        PairAffinity::Outer,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let edits = [(13, 15), (8, 9), (2, 4), (8, 8), (9, 11), (8, 8), (20, 20)];
     let replacement = "🧪\n";
     let utf16_at = |at| {
@@ -442,7 +469,8 @@ fn deterministic_edit_sequences_match_string_and_anchor_reference_models() {
                     } else {
                         AnchorAffinity::After
                     };
-                    let handle = rope.create_anchor(pos(a), affinity);
+                    let handle =
+                        rope.create_anchor(pos(a), affinity, AnchorDeleteBehaviour::Destroy);
                     anchors.push(ExpectedAnchor {
                         handle,
                         byte: a,
@@ -570,6 +598,7 @@ fn line_point_and_nested_extent_coverage() {
     let anchor = rope.create_anchor(
         Point::<CharUnit>::new(row, TextSize::new(1)),
         AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
     );
     let relative = Extent {
         base: row.start(),
@@ -579,7 +608,11 @@ fn line_point_and_nested_extent_coverage() {
         base: relative.clone(),
         offset: TextOffset::<CharUnit>::new(-1),
     };
-    let nested_anchor = rope.create_anchor(nested, AnchorAffinity::Before);
+    let nested_anchor = rope.create_anchor(
+        nested,
+        AnchorAffinity::Before,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let byte: AbsolutePosition<ByteUnit> = rope.resolve_position(nested_anchor);
     assert_eq!(byte.raw, 6);
     let query = rope
@@ -601,6 +634,7 @@ fn line_point_and_nested_extent_coverage() {
             TextOffset::new(3),
         ),
         PairAffinity::Inner,
+        AnchorDeleteBehaviour::Destroy,
     );
     assert_eq!(rope.read_span(pair), "🙂x");
     let common: Option<BoundsSpan<AbsolutePosition<CharUnit>>> = rope.resolve_intersection(
@@ -629,7 +663,11 @@ fn line_point_and_nested_extent_coverage() {
 fn point_bounds_preserve_direction_and_validate_columns_across_rope_leaves() {
     let mut rope = RopeBst2D::from_text("ab\n界🙂xyz\n\nq");
     for byte in [2, 6, 10, 13] {
-        rope.create_anchor(pos(byte), AnchorAffinity::Before);
+        rope.create_anchor(
+            pos(byte),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        );
     }
     let point = |row, col| Point::<Utf16Unit>::new(Row::new(row), TextSize::new(col));
     let on_row = |from, to| BoundsSpan::new(point(1, from), point(1, to));
@@ -675,8 +713,16 @@ fn point_bounds_preserve_direction_and_validate_columns_across_rope_leaves() {
 #[test]
 fn extent_bounds_share_a_base_without_changing_span_algebra() {
     let mut rope = RopeBst2D::from_text("0123456789abcdefghij");
-    let anchor = rope.create_anchor(pos(8), AnchorAffinity::After);
-    let other = rope.create_anchor(pos(11), AnchorAffinity::Before);
+    let anchor = rope.create_anchor(
+        pos(8),
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
+    let other = rope.create_anchor(
+        pos(11),
+        AnchorAffinity::Before,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let at = |base, offset| Extent {
         base,
         offset: TextOffset::<ByteUnit>::new(offset),
@@ -716,9 +762,21 @@ fn mixed_batch_handles_pair_destruction_between_leaf_runs() {
     let original = "0123456789012345678901234567890123456789";
     let setup = || {
         let mut rope = RopeBst2D::from_text(original);
-        rope.create_pair(span(10, 27), PairAffinity::Outer);
-        let before = rope.create_anchor(pos(18), AnchorAffinity::Before);
-        let after = rope.create_anchor(pos(18), AnchorAffinity::After);
+        rope.create_pair(
+            span(10, 27),
+            PairAffinity::Outer,
+            AnchorDeleteBehaviour::Destroy,
+        );
+        let before = rope.create_anchor(
+            pos(18),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        );
+        let after = rope.create_anchor(
+            pos(18),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        );
         (rope, [before, after])
     };
     let edits = [
@@ -759,9 +817,21 @@ fn mixed_batch_handles_pair_destruction_between_leaf_runs() {
 #[test]
 fn viewport_rows_and_manual_anchor_snapshot_preserve_caller_order() {
     let mut rope = RopeBst2D::from_text("ab\n界🙂\n\n猫x\nz\n");
-    let first = rope.create_anchor(pos(3), AnchorAffinity::After);
-    let second = rope.create_anchor(pos(10), AnchorAffinity::After);
-    rope.create_anchor(pos(12), AnchorAffinity::Before);
+    let first = rope.create_anchor(
+        pos(3),
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
+    let second = rope.create_anchor(
+        pos(10),
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
+    rope.create_anchor(
+        pos(12),
+        AnchorAffinity::Before,
+        AnchorDeleteBehaviour::Destroy,
+    );
 
     let mut starts = Vec::new();
     rope.visit_row_starts(1..6, |at: AbsolutePosition<Utf16Unit>| starts.push(at.raw));
@@ -778,9 +848,21 @@ fn viewport_rows_and_manual_anchor_snapshot_preserve_caller_order() {
 fn leaf_replacements_keep_before_cut_pairs_and_refresh_changed_metadata() {
     let original = "abcdefgh\nijklm\nno";
     let mut rope = RopeBst2D::from_text(original);
-    let caret = rope.create_anchor(pos(2), AnchorAffinity::Before);
-    let later = rope.create_anchor(pos(14), AnchorAffinity::After);
-    let pair = rope.create_pair(BoundsSpan::new(caret, later), PairAffinity::Outer);
+    let caret = rope.create_anchor(
+        pos(2),
+        AnchorAffinity::Before,
+        AnchorDeleteBehaviour::Destroy,
+    );
+    let later = rope.create_anchor(
+        pos(14),
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
+    let pair = rope.create_pair(
+        BoundsSpan::new(caret, later),
+        PairAffinity::Outer,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let edits = [span(2, 4), span(6, 8), span(10, 12)];
     let edits = SpanSliceBatch::new(&edits);
 
@@ -809,23 +891,43 @@ fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
     let mut right = Vec::new();
     for _ in 0..32_767 {
         left.push(
-            rope.try_create_anchor(pos(1), AnchorAffinity::Before)
-                .unwrap(),
+            rope.try_create_anchor(
+                pos(1),
+                AnchorAffinity::Before,
+                AnchorDeleteBehaviour::Destroy,
+            )
+            .unwrap(),
         );
         right.push(
-            rope.try_create_anchor(pos(5), AnchorAffinity::After)
-                .unwrap(),
+            rope.try_create_anchor(
+                pos(5),
+                AnchorAffinity::After,
+                AnchorDeleteBehaviour::Destroy,
+            )
+            .unwrap(),
         );
     }
     left.push(
-        rope.try_create_anchor(pos(1), AnchorAffinity::Before)
-            .unwrap(),
+        rope.try_create_anchor(
+            pos(1),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        )
+        .unwrap(),
     );
     let interior = rope
-        .try_create_anchor(pos(3), AnchorAffinity::After)
+        .try_create_anchor(
+            pos(3),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        )
         .unwrap();
     let pair = rope
-        .try_create_pair(span(2, 6), PairAffinity::Outer)
+        .try_create_pair(
+            span(2, 6),
+            PairAffinity::Outer,
+            AnchorDeleteBehaviour::Destroy,
+        )
         .unwrap();
     assert_eq!(
         rope.try_destroy_anchor(rope.pair_anchors(pair).start),
@@ -925,7 +1027,11 @@ fn checked_creation_and_edits_report_unicode_and_batch_errors() {
     );
 
     let original = rope
-        .try_create_anchor(pos(1), AnchorAffinity::Before)
+        .try_create_anchor(
+            pos(1),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        )
         .unwrap();
     // The endpoint paths diverge at the retained cut. The invalid right
     // endpoint must be detected before that interior anchor is destroyed.
@@ -938,7 +1044,12 @@ fn checked_creation_and_edits_report_unicode_and_batch_errors() {
     let batch = SortedAbsolutePositionBatch::from_sorted(&batch);
     let mut output = [Anchor::START_SENTINEL; 3];
     assert_eq!(
-        rope.try_batch_create_anchors(&batch, &mut output, AnchorAffinity::After),
+        rope.try_batch_create_anchors(
+            &batch,
+            &mut output,
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy
+        ),
         Err(EditError::InvalidSplit)
     );
     assert_eq!(output, [Anchor::START_SENTINEL; 3]);
@@ -962,8 +1073,16 @@ fn bulk_subdivision_preserves_unicode_lines_duplicates_and_existing_cuts() {
     let byte_cuts = [0, 2, 3, 3, 7, 8, 10, original.len()];
     let mut rope = RopeBst2D::from_text(original);
     let mut structural = StructuralAnchorBst2D::with_root(StructuralSegment2D::from(original));
-    let existing_rope = rope.create_anchor(pos(8), AnchorAffinity::After);
-    let existing_structural = structural.create_anchor(pos(8), AnchorAffinity::After);
+    let existing_rope = rope.create_anchor(
+        pos(8),
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
+    let existing_structural = structural.create_anchor(
+        pos(8),
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let utf16_batch = byte_cuts
         .iter()
         .map(|&byte| {
@@ -975,10 +1094,20 @@ fn bulk_subdivision_preserves_unicode_lines_duplicates_and_existing_cuts() {
     let byte_batch = SortedAbsolutePositionBatch::from_sorted(&byte_batch);
     let mut rope_anchors = [Anchor::START_SENTINEL; 8];
     let mut structural_anchors = [Anchor::START_SENTINEL; 8];
-    rope.try_batch_create_anchors(&utf16_batch, &mut rope_anchors, AnchorAffinity::Before)
-        .unwrap();
+    rope.try_batch_create_anchors(
+        &utf16_batch,
+        &mut rope_anchors,
+        AnchorAffinity::Before,
+        AnchorDeleteBehaviour::Destroy,
+    )
+    .unwrap();
     structural
-        .try_batch_create_anchors(&byte_batch, &mut structural_anchors, AnchorAffinity::Before)
+        .try_batch_create_anchors(
+            &byte_batch,
+            &mut structural_anchors,
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        )
         .unwrap();
 
     for ((rope_anchor, structural_anchor), byte) in rope_anchors

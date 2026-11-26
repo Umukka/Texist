@@ -2,6 +2,21 @@
 
 Version history for Texist.
 
+## 0.12.0
+
+- Added owned text transactions with independent replacements, builder-time
+  overlap validation, and pre-commit document validation through `EditText`.
+- Added read and mutation cursors to Fenwick and Fixed SumTree ropes,
+  including their anchored variants. BST ropes and standalone Adaptive
+  SumTree ropes also have a mutation cursor that reuses the current leaf.
+- Standardized rope cursor creation, navigation, reading, and editing through
+  shared traits in `texist::model`.
+- Anchor and pair creation, including batch creation, takes an immutable
+  `AnchorDeleteBehaviour`. Pass `Destroy` for the existing behaviour.
+  `Collapse` keeps covered anchors at the deletion seam and uses their
+  affinity to choose a side of replacement text.
+- Added Crop and Xi Rope to the standalone rope benchmark suite.
+
 ## 0.11.0
 
 - Import concrete rope and anchor types directly from `texist::backends`.

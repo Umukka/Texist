@@ -1,3 +1,4 @@
+use texist::model::anchor::AnchorDeleteBehaviour;
 use texist::{
     backends::{
         AdaptiveSumTreeAnchor1D, AnchoredAdaptiveSumTree, BackendEditError as EditError,
@@ -116,10 +117,18 @@ fn fixed_slots_split_without_reordering_noncommutative_summaries() {
 fn custom_segments_can_split_with_live_anchor_handles() {
     let mut tree = AnchoredAdaptiveSumTree::from_segments([Token("aé"), Token("z")]);
     let before = tree
-        .try_create_anchor(ByteUnit::position(3), AnchorAffinity::Before)
+        .try_create_anchor(
+            ByteUnit::position(3),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        )
         .unwrap();
     let after = tree
-        .try_create_anchor(ByteUnit::position(3), AnchorAffinity::After)
+        .try_create_anchor(
+            ByteUnit::position(3),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        )
         .unwrap();
 
     let position = ByteUnit::position(2);
@@ -156,8 +165,12 @@ fn custom_segments_can_split_with_live_anchor_handles() {
 fn length_only_edits_update_pairs_and_reject_overlapping_batches() {
     let mut tree = AdaptiveSumTreeAnchor1D::with_size(ByteUnit::size(6000));
     let at = ByteUnit::position(2048);
-    let before = tree.try_create_anchor(at, AnchorAffinity::Before).unwrap();
-    let after = tree.try_create_anchor(at, AnchorAffinity::After).unwrap();
+    let before = tree
+        .try_create_anchor(at, AnchorAffinity::Before, AnchorDeleteBehaviour::Destroy)
+        .unwrap();
+    let after = tree
+        .try_create_anchor(at, AnchorAffinity::After, AnchorDeleteBehaviour::Destroy)
+        .unwrap();
     let group = tree.coincident_anchors_of(before);
     assert_eq!(tree.coincident_anchors(group).len(), 2);
 
@@ -173,6 +186,7 @@ fn length_only_edits_update_pairs_and_reject_overlapping_batches() {
         .try_create_pair(
             BoundsSpan::new(ByteUnit::position(5000), ByteUnit::position(7500)),
             PairAffinity::Outer,
+            AnchorDeleteBehaviour::Destroy,
         )
         .unwrap();
 

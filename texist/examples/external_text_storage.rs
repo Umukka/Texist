@@ -1,3 +1,4 @@
+use texist::model::anchor::AnchorDeleteBehaviour;
 use texist::{
     backends::AnchorFenwick1D,
     model::{
@@ -12,7 +13,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut anchors =
         AnchorFenwick1D::with_size(ByteUnit::size(text.len().try_into()?), ByteUnit::size(4));
     let end_of_emoji = ByteUnit::position(5);
-    let caret = anchors.create_anchor(end_of_emoji, AnchorAffinity::After);
+    let caret = anchors.create_anchor(
+        end_of_emoji,
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let bytes = 1..5;
     let edit = TextEdit::replace(ByteUnit::position(1), ByteUnit::offset(4), "é");
 

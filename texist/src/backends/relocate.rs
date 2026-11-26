@@ -1,6 +1,6 @@
 //! Anchor relocation rules shared by chunked and leaf-local storage.
 
-use crate::model::anchor::AnchorAffinity;
+use crate::model::anchor::{AnchorAffinity, AnchorDeleteBehaviour};
 
 /// One chunk's part of a document edit, in its original local coordinates.
 ///
@@ -29,16 +29,30 @@ impl ChunkEdit {
         }
     }
 
-    /// New position of a retained anchor, or None if it must be destroyed.
-    #[inline]
-    pub(crate) fn relocate(self, position: u32, affinity: AnchorAffinity) -> Option<u32> {
+    pub(crate) fn covers(self, position: u32, affinity: AnchorAffinity) -> bool {
         let before = affinity == AnchorAffinity::Before;
-        if self.deleting
+        self.deleting
             && (self.start..=self.end).contains(&position)
             && !(self.starts_here && position == self.start && before)
             && !(self.ends_here && position == self.end && !before)
-        {
-            return None;
+    }
+
+    /// New position of a retained anchor, or None if it must be destroyed.
+    #[inline]
+    pub(crate) fn relocate(
+        self,
+        position: u32,
+        affinity: AnchorAffinity,
+        behaviour: AnchorDeleteBehaviour,
+    ) -> Option<u32> {
+        let before = affinity == AnchorAffinity::Before;
+        if self.covers(position, affinity) {
+            return match behaviour {
+                AnchorDeleteBehaviour::Destroy => None,
+                AnchorDeleteBehaviour::Collapse => {
+                    Some(self.start + if before { 0 } else { self.inserted })
+                }
+            };
         }
         if position < self.start || (position == self.start && before) {
             Some(position)

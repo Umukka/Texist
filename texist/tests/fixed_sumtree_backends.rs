@@ -1,3 +1,4 @@
+use texist::model::anchor::AnchorDeleteBehaviour;
 use texist::{
     backends::{
         AnchoredFixedSumTreeRope1D, FixedSumTreeAnchor1D, FixedSumTreeAnchor2D, FixedSumTreeRope2D,
@@ -70,10 +71,10 @@ fn fixed_structural_indexes_keep_affinity_and_apply_line_metadata() {
     let mut byte_index = FixedSumTreeAnchor1D::with_size(ByteUnit::size(8), ByteUnit::size(4));
     let seam = ByteUnit::position(4);
     let left = byte_index
-        .try_create_anchor(seam, AnchorAffinity::Before)
+        .try_create_anchor(seam, AnchorAffinity::Before, AnchorDeleteBehaviour::Destroy)
         .unwrap();
     let right = byte_index
-        .try_create_anchor(seam, AnchorAffinity::After)
+        .try_create_anchor(seam, AnchorAffinity::After, AnchorDeleteBehaviour::Destroy)
         .unwrap();
     let positions = [seam, ByteUnit::position(1)];
     byte_index
@@ -116,13 +117,16 @@ fn fixed_anchored_rope_handles_survive_splits_and_pairs_follow_deletions() {
     let slots = rope.chunk_count();
     let seam = ByteUnit::position(4);
     let left = rope
-        .try_create_anchor(seam, AnchorAffinity::Before)
+        .try_create_anchor(seam, AnchorAffinity::Before, AnchorDeleteBehaviour::Destroy)
         .unwrap();
-    let right = rope.try_create_anchor(seam, AnchorAffinity::After).unwrap();
+    let right = rope
+        .try_create_anchor(seam, AnchorAffinity::After, AnchorDeleteBehaviour::Destroy)
+        .unwrap();
     let pair = rope
         .try_create_pair(
             BoundsSpan::new(ByteUnit::position(3), ByteUnit::position(7)),
             PairAffinity::Outer,
+            AnchorDeleteBehaviour::Destroy,
         )
         .unwrap();
 

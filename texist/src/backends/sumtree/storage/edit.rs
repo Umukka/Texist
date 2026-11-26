@@ -97,6 +97,17 @@ impl<R: RopeRows, L: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<st
 }
 
 impl<R: RopeRows, L: Segment<Summary = ChunkCounts<R>> + AsRef<str>> AdaptiveSumTree<L> {
+    /// Resolve a snapshot position to a UTF-8 split for transaction preflight.
+    pub(in crate::backends) fn transaction_byte_at<U: TextUnit>(
+        &self,
+        position: AbsolutePosition<U>,
+    ) -> Result<u32, EditError>
+    where
+        TextMetadata: SizeIn<U>,
+    {
+        Ok(self.locate_split::<U>(position.raw, true)?.absolute_byte())
+    }
+
     pub(in crate::backends) fn prepare_batch_returning_removed<U: TextUnit>(
         &self,
         spans: &impl TextSpanBatch<Member = BoundsSpan<AbsolutePosition<U>>>,
@@ -553,7 +564,12 @@ pub(in crate::backends) enum TextEdit<'a> {
 impl<R: RopeRows, L: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String>>
     AdaptiveSumTree<L>
 {
-    fn replace_in_chunk(&mut self, chunk: LeafIndex, range: Range<u32>, text: &str) {
+    pub(in crate::backends::sumtree) fn replace_in_chunk(
+        &mut self,
+        chunk: LeafIndex,
+        range: Range<u32>,
+        text: &str,
+    ) {
         self.update_delta(chunk, |chunk| {
             ChunkCounts::<R>::replace_text(chunk.as_mut(), range, text)
         });

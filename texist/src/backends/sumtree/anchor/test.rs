@@ -1,3 +1,4 @@
+use crate::model::anchor::AnchorDeleteBehaviour;
 use crate::model::unit::ByteUnit;
 
 type BytePosition = AbsolutePosition<ByteUnit>;
@@ -12,9 +13,18 @@ use crate::model::{
 #[test]
 fn split_and_merge_preserve_dense_locations_in_the_reused_leaf() {
     let mut rope = AnchoredAdaptiveSumTreeRope2D::from_text("a".repeat(1536));
-    let left =
-        [2, 3, 4].map(|at| rope.create_anchor(BytePosition::new(at), AnchorAffinity::Before));
-    let right = rope.create_anchor(BytePosition::new(1408), AnchorAffinity::After);
+    let left = [2, 3, 4].map(|at| {
+        rope.create_anchor(
+            BytePosition::new(at),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        )
+    });
+    let right = rope.create_anchor(
+        BytePosition::new(1408),
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let original = left.map(|anchor| rope.anchors[anchor.0.get()]);
 
     rope.try_replace(
@@ -56,11 +66,27 @@ fn span(start: usize, end: usize) -> BoundsSpan<AbsolutePosition<ByteUnit>> {
 #[test]
 fn direct_locations_survive_swap_removal_and_cross_leaf_pair_deletion() {
     let mut rope = AnchoredAdaptiveSumTreeRope2D::from_text("a".repeat(6144));
-    let first = rope.create_anchor(pos(1), AnchorAffinity::After);
-    let pair = rope.create_pair(span(10, 5200), PairAffinity::Outer);
+    let first = rope.create_anchor(
+        pos(1),
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
+    let pair = rope.create_pair(
+        span(10, 5200),
+        PairAffinity::Outer,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let endpoints = rope.pair_anchors(pair);
-    let left = rope.create_anchor(pos(30), AnchorAffinity::After);
-    let right = rope.create_anchor(pos(5400), AnchorAffinity::After);
+    let left = rope.create_anchor(
+        pos(30),
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
+    let right = rope.create_anchor(
+        pos(5400),
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
 
     rope.try_destroy_anchor(first).unwrap();
     assert_eq!(rope.anchors[left.0.get()].dense, 0);
@@ -88,14 +114,22 @@ fn local_apl_handles_follow_splits_merges_and_snapshot_batches() {
     for at in [0, 4095, 4096, 4097, 5000, 7000, 8100, 8192] {
         for affinity in [AnchorAffinity::Before, AnchorAffinity::After] {
             anchors.push((
-                rope.create_anchor(pos(at), affinity),
-                reference.create_anchor(pos(at), affinity),
+                rope.create_anchor(pos(at), affinity, AnchorDeleteBehaviour::Destroy),
+                reference.create_anchor(pos(at), affinity, AnchorDeleteBehaviour::Destroy),
             ));
         }
     }
-    let pair = rope.create_pair(span(5000, 8100), PairAffinity::Outer);
+    let pair = rope.create_pair(
+        span(5000, 8100),
+        PairAffinity::Outer,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let endpoints = rope.pair_anchors(pair);
-    let reference_pair = reference.create_pair(span(5000, 8100), PairAffinity::Outer);
+    let reference_pair = reference.create_pair(
+        span(5000, 8100),
+        PairAffinity::Outer,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let reference_endpoints = reference.pair_anchors(reference_pair);
     anchors.extend([
         (endpoints.start, reference_endpoints.start),

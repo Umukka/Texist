@@ -6,11 +6,11 @@ Line-aware variants also support line lookup and viewport reads.
 
 ## Installation
 
-Texist 0.11 requires Rust 1.95 or later. Add it to your dependencies.
+Texist 0.12 requires Rust 1.95 or later. Add it to your dependencies.
 
 ```toml
 [dependencies]
-texist = "0.11"
+texist = "0.12"
 ```
 
 ## Edit a rope
@@ -53,13 +53,17 @@ use texist::{
     backends::RopeBst2D,
     model::{
         AbsolutePosition, EditText, TextEdit,
-        anchor::{AnchorAffinity, CreateAnchor, DestroyAnchor, PositionResolution},
+        anchor::{AnchorAffinity, AnchorDeleteBehaviour, CreateAnchor, DestroyAnchor, PositionResolution},
         unit::CharUnit,
     },
 };
 
 let mut rope = RopeBst2D::from_text("hello");
-let caret = rope.create_anchor(CharUnit::position(5), AnchorAffinity::After);
+let caret = rope.create_anchor(
+    CharUnit::position(5),
+    AnchorAffinity::After,
+    AnchorDeleteBehaviour::Collapse,
+);
 rope.try_apply_edit(TextEdit::new(caret, CharUnit::offset(0), "!")).unwrap();
 
 let position: AbsolutePosition<CharUnit> = rope.try_resolve_position(caret).unwrap();
@@ -67,10 +71,12 @@ assert_eq!(position, CharUnit::position(6));
 rope.destroy_anchor(caret);
 ```
 
-Anchor handles belong to the model that created them. Deleting a nonempty range
-destroys anchors in its interior and anchors at its edges whose affinity points
-into the range. If either endpoint of a pair is deleted, the pair and both
-endpoints are destroyed.
+Anchor handles belong to the model that created them. A deletion covers
+anchors inside the range and edge anchors whose affinity points into it.
+Choose `Destroy` to retire a covered anchor or `Collapse` to retain its handle
+at the seam. A replacement keeps collapsed `Before` anchors before the new
+text and collapsed `After` anchors after it. A pair uses the selected
+behaviour for both endpoints.
 
 ## Backend selection
 

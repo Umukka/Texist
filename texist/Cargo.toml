@@ -1,6 +1,6 @@
 [package]
 name = "texist"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Ropes, anchors, and combined text structures for editors"
@@ -19,6 +19,8 @@ unyk = { version = "0.3.3", features = ["slab-array", "slab-pool", "small-vec", 
 criterion = { version = "=0.5.1", features = ["html_reports"] }
 editor-core = "=0.4.1"
 ropey = "=1.6.1"
+crop = "=0.4.3"
+xi-rope = "=0.3.0"
 
 [[bench]]
 name = "editor-session-combined"

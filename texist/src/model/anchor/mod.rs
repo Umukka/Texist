@@ -79,11 +79,22 @@ pub trait CoincidentAnchorAccess: AnchorModel {
     }
 }
 
+/// What happens to an anchor when a deletion covers it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnchorDeleteBehaviour {
+    /// Destroy the handle and its owning pair, if any.
+    #[default]
+    Destroy,
+    /// Keep the handle at the deletion seam. Affinity determines which
+    /// side of any replacement text it follows.
+    Collapse,
+}
+
 /// Create an independently owned anchor from a position representation.
 ///
 /// The input may carry a unit or be unit-independent, such as another anchor.
 pub trait CreateAnchor<P: TextPosition>: AnchorModel {
-    /// Create an independently owned anchor at pos with the supplied affinity.
+    /// Create an independently owned anchor with the supplied affinity and deletion behaviour.
     ///
     /// Inputs may be unit-bound coordinates or unit-independent identities. Cloning
     /// an identity must not require unit conversion merely to retain its boundary.
@@ -91,11 +102,17 @@ pub trait CreateAnchor<P: TextPosition>: AnchorModel {
         &mut self,
         pos: P,
         affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Self::Anchor, AnchorCreationError>;
 
     #[inline(always)]
-    fn create_anchor(&mut self, pos: P, affinity: AnchorAffinity) -> Self::Anchor {
-        self.try_create_anchor(pos, affinity)
+    fn create_anchor(
+        &mut self,
+        pos: P,
+        affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
+    ) -> Self::Anchor {
+        self.try_create_anchor(pos, affinity, delete_behaviour)
             .expect("create anchor failed")
     }
 }
@@ -112,6 +129,7 @@ pub trait BatchCreateAnchors<B: TextPositionBatch>: CreateAnchor<B::Member> {
         batch: &B,
         out: &mut [Self::Anchor],
         affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<(), BatchAnchorCreationError> {
         let count = batch.len() as usize;
         let out = out
@@ -119,7 +137,7 @@ pub trait BatchCreateAnchors<B: TextPositionBatch>: CreateAnchor<B::Member> {
             .ok_or(BatchAnchorCreationError::OutputTooShort)?;
         for (i, slot) in out.iter_mut().enumerate() {
             *slot = self
-                .try_create_anchor(batch.get(i as u32), affinity)
+                .try_create_anchor(batch.get(i as u32), affinity, delete_behaviour)
                 .map_err(|error| BatchAnchorCreationError::Create {
                     completed: i as u32,
                     error,
@@ -135,8 +153,9 @@ pub trait BatchCreateAnchors<B: TextPositionBatch>: CreateAnchor<B::Member> {
         batch: &B,
         out: &mut [Self::Anchor],
         affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) {
-        self.try_batch_create_anchors(batch, out, affinity)
+        self.try_batch_create_anchors(batch, out, affinity, delete_behaviour)
             .expect("batch creation failed");
     }
 }
@@ -160,11 +179,17 @@ pub trait CreatePair<S: TextSpan>: AnchorModel {
         &mut self,
         span: S,
         affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Self::Pair, AnchorCreationError>;
 
     #[inline(always)]
-    fn create_pair(&mut self, span: S, affinity: PairAffinity) -> Self::Pair {
-        self.try_create_pair(span, affinity)
+    fn create_pair(
+        &mut self,
+        span: S,
+        affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
+    ) -> Self::Pair {
+        self.try_create_pair(span, affinity, delete_behaviour)
             .expect("create pair failed")
     }
 }
@@ -179,6 +204,7 @@ pub trait BatchCreatePairs<B: TextSpanBatch>: CreatePair<B::Member> {
         batch: &B,
         out: &mut [Self::Pair],
         affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<(), BatchAnchorCreationError> {
         let count = batch.len() as usize;
         let out = out
@@ -186,7 +212,7 @@ pub trait BatchCreatePairs<B: TextSpanBatch>: CreatePair<B::Member> {
             .ok_or(BatchAnchorCreationError::OutputTooShort)?;
         for (i, slot) in out.iter_mut().enumerate() {
             *slot = self
-                .try_create_pair(batch.get(i as u32), affinity)
+                .try_create_pair(batch.get(i as u32), affinity, delete_behaviour)
                 .map_err(|error| BatchAnchorCreationError::Create {
                     completed: i as u32,
                     error,
@@ -197,8 +223,14 @@ pub trait BatchCreatePairs<B: TextSpanBatch>: CreatePair<B::Member> {
 
     /// Create a batch, panicking on failure.
     #[inline(always)]
-    fn batch_create_pairs(&mut self, batch: &B, out: &mut [Self::Pair], affinity: PairAffinity) {
-        self.try_batch_create_pairs(batch, out, affinity)
+    fn batch_create_pairs(
+        &mut self,
+        batch: &B,
+        out: &mut [Self::Pair],
+        affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
+    ) {
+        self.try_batch_create_pairs(batch, out, affinity, delete_behaviour)
             .expect("batch creation failed");
     }
 }
@@ -239,13 +271,13 @@ pub trait PairHandle: TextSpan + Hash {}
 
 /// Independent stickiness and deletion-edge inclusion for one anchor.
 ///
-/// At an insertion Before stays before the text and After moves after it. For
-/// deletion, After at the start and Before at the end are included in destruction.
+/// At an insertion Before stays before the text and After moves after it. A
+/// deletion covers After at its start and Before at its end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnchorAffinity {
-    /// Stay before insertion; exclude this endpoint at deletion start and include it at deletion end.
+    /// Stay before inserted text. Deletions cover this anchor at their end.
     Before,
-    /// Move after insertion; include this endpoint at deletion start and exclude it at deletion end.
+    /// Move after inserted text. Deletions cover this anchor at their start.
     After,
 }
 

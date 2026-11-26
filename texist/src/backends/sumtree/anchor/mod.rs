@@ -35,6 +35,7 @@ pub struct AnchoredAdaptiveSumTree<S: Segment> {
     slots: SlabPool<LeafAnchors>,
     anchors: SlabPool<AnchorEntry>,
     pairs: SlabPool<BoundsSpan<Anchor>>,
+    has_collapsing_anchors: bool,
 }
 
 /// Convert between one segment's local coordinates and canonical byte offsets.
@@ -58,6 +59,7 @@ struct LeafAnchors {
 
 #[derive(Clone, Copy)]
 struct LeafAnchor {
+    delete_behaviour: crate::model::anchor::AnchorDeleteBehaviour,
     anchor: Anchor,
     position: u32,
     affinity: AnchorAffinity,
@@ -145,6 +147,7 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
             slots,
             anchors: SlabPool::new(),
             pairs: SlabPool::new(),
+            has_collapsing_anchors: false,
         }
     }
 

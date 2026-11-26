@@ -20,6 +20,9 @@ use std::{
     ops::Range,
 };
 
+mod cursor;
+pub use cursor::AdaptiveRopeMutationCursor;
+
 #[cfg(test)]
 mod test;
 
@@ -259,6 +262,27 @@ where
         self.index
             .replace_returning_removed(BoundsSpan::new(position, end), edit.content)
             .map_err(crate::backends::replace_error)
+    }
+
+    fn try_apply_transaction(
+        &mut self,
+        transaction: &crate::model::TextTransaction<U>,
+    ) -> Result<Vec<Box<str>>, ReplaceTextError> {
+        crate::model::apply_text_transaction(
+            self,
+            transaction,
+            self.index.size_in::<ByteUnit>(),
+            |rope, position| {
+                rope.index
+                    .transaction_byte_at(position)
+                    .map_err(crate::backends::replace_error)
+            },
+            |rope, bounds, content| {
+                rope.index
+                    .replace_returning_removed::<ByteUnit>(bounds, content)
+                    .map_err(crate::backends::replace_error)
+            },
+        )
     }
 
     fn try_apply_batch<B: TextPositionBatch>(

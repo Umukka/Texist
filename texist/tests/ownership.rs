@@ -1,6 +1,7 @@
 //! Unit-independent anchor creation and exact ownership of moved leaf contents.
 
 use std::{cell::Cell, rc::Rc};
+use texist::model::anchor::AnchorDeleteBehaviour;
 use texist::{
     backends::{AnchorBst, BstAnchor as Anchor},
     model::{
@@ -80,7 +81,11 @@ impl TextSegment for UnitlessSegment {
 
 /// The generic body is also a compile-time regression against requiring explicit units.
 fn copy_anchor<S: TextSegment>(model: &mut AnchorBst<S>, source: Anchor) -> Anchor {
-    model.create_anchor(source, AnchorAffinity::After)
+    model.create_anchor(
+        source,
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    )
 }
 
 /// Sentinel creation, anchor copying, and pair ownership work with canonical-only segments.
@@ -90,17 +95,30 @@ fn anchor_and_pair_creation_need_no_unit_capabilities() {
     {
         let segment = UnitlessSegment(drops.iter().map(|count| Token(Rc::clone(count))).collect());
         let mut model = AnchorBst::with_root(segment);
-        let start = model.create_anchor(Anchor::START_SENTINEL, AnchorAffinity::Before);
-        let end = model.create_anchor(Anchor::END_SENTINEL, AnchorAffinity::After);
+        let start = model.create_anchor(
+            Anchor::START_SENTINEL,
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        );
+        let end = model.create_anchor(
+            Anchor::END_SENTINEL,
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        );
         let copied = copy_anchor(&mut model, start);
         assert_eq!(
             model.coincident_anchors_of(start),
             model.coincident_anchors_of(copied)
         );
-        let pair = model.create_pair(BoundsSpan::new(start, end), PairAffinity::Inner);
+        let pair = model.create_pair(
+            BoundsSpan::new(start, end),
+            PairAffinity::Inner,
+            AnchorDeleteBehaviour::Destroy,
+        );
         let endpoints = model.pair_anchors(pair);
         assert_eq!(model.anchor_pair(endpoints.start), Some(pair));
-        let pair_copy = model.create_pair(pair, PairAffinity::Outer);
+        let pair_copy =
+            model.create_pair(pair, PairAffinity::Outer, AnchorDeleteBehaviour::Destroy);
         model.destroy_anchor(start);
         model.destroy_anchor(copied);
         model.destroy_anchor(end);
@@ -151,7 +169,11 @@ fn interrupted_split_panics_when_traversal_encounters_a_missing_node() {
     )])));
     assert!(
         catch_unwind(AssertUnwindSafe(|| {
-            model.create_anchor(Anchor::START_SENTINEL, AnchorAffinity::Before);
+            model.create_anchor(
+                Anchor::START_SENTINEL,
+                AnchorAffinity::Before,
+                AnchorDeleteBehaviour::Destroy,
+            );
         }))
         .is_err()
     );

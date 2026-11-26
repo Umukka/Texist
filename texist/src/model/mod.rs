@@ -8,13 +8,16 @@
 pub mod anchor;
 mod batch;
 mod coordinates;
+mod cursor;
 mod edit;
 mod error;
 mod io;
 mod lines;
+mod query;
 mod read;
 mod resolve;
 mod span;
+mod transaction;
 pub mod unit;
 
 pub use batch::{
@@ -22,6 +25,9 @@ pub use batch::{
     TextPositionBatch, TextSpanBatch,
 };
 pub use coordinates::{AbsolutePosition, TextOffset, TextPosition, TextSize};
+pub use cursor::{
+    CursorAt, CursorMutAt, EditTextCursor, ReadTextCursor, SeekTextCursor, TextCursor,
+};
 pub(crate) use edit::validate_line_offsets;
 pub use edit::{
     BatchTextEditError, EditText, ReplaceTextError, StructuralEdit, StructuralEditBatch, TextEdit,
@@ -34,9 +40,12 @@ pub use error::{
 pub use io::{LoadFromReader, WriteText};
 pub(crate) use lines::append_line_ranges;
 pub use lines::{LineEnd, LineStart, Point, Row, TextLineCount, TextLineIndex, VisitTextLines};
+pub use query::TextQuery;
 pub use read::{ReadTextPosition, ReadTextSpan, TextLength};
 pub use resolve::{PositionResolution, SpanResolution};
 pub use span::{BoundsSpan, Extent, OffsetSpan, TextSpan};
+pub(crate) use transaction::apply_text_transaction;
+pub use transaction::{TextTransaction, TextTransactionBuildError, TextTransactionBuilder};
 
 #[cfg(test)]
 mod tests;

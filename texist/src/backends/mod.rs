@@ -22,7 +22,7 @@ pub use fenwick::rope::{
     AnchoredFixedSumTreeRope, AnchoredFixedSumTreeRope1D, AnchoredFixedSumTreeRope2D,
     AnchoredRopeFenwick, AnchoredRopeFenwick1D, AnchoredRopeFenwick2D, FixedSumTreeRope,
     FixedSumTreeRope1D, FixedSumTreeRope2D, RopeFenwick, RopeFenwick1D, RopeFenwick2D,
-    RopeFenwickChunk,
+    RopeFenwickChunk, SlotRopeCursor,
 };
 pub use fenwick::slots::SlotSummary as FixedSumTreeChunkSummary;
 pub use sumtree::anchor::{
@@ -41,11 +41,11 @@ pub use sumtree::bst::anchor::{
     },
 };
 pub use sumtree::bst::rope::{
-    RopeBst1D, RopeBst2D,
+    BstRopeMutationCursor, RopeBst1D, RopeBst2D,
     segment::{RopeSegment1D, RopeSegment2D, RopeSegmentSummary1D, RopeSegmentSummary2D},
 };
 pub use sumtree::rope::{
-    AdaptiveSumTreeRope, AdaptiveSumTreeRope1D, AdaptiveSumTreeRope2D,
+    AdaptiveRopeMutationCursor, AdaptiveSumTreeRope, AdaptiveSumTreeRope1D, AdaptiveSumTreeRope2D,
     MAX_LEAF_WEIGHT as SUMTREE_MAX_LEAF_BYTES, MIN_LEAF_WEIGHT as SUMTREE_MIN_LEAF_BYTES,
 };
 pub use sumtree::storage::SumTreeSegment;

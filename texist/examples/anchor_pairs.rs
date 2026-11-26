@@ -1,3 +1,4 @@
+use texist::model::anchor::AnchorDeleteBehaviour;
 use texist::{
     backends::AnchoredAdaptiveSumTreeRope1D,
     model::{
@@ -10,7 +11,7 @@ use texist::{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut rope = AnchoredAdaptiveSumTreeRope1D::from_text("abcde");
     let bounds = BoundsSpan::new(ByteUnit::position(1), ByteUnit::position(4));
-    let pair = rope.create_pair(bounds, PairAffinity::Outer);
+    let pair = rope.create_pair(bounds, PairAffinity::Outer, AnchorDeleteBehaviour::Destroy);
     let endpoints = rope.try_pair_anchors(pair)?;
 
     rope.try_apply_edit(TextEdit::insert(ByteUnit::position(1), "X"))?;

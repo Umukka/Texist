@@ -4,6 +4,7 @@ use super::{
     PositionSliceBatch, Row, SortedAbsolutePositionBatch, SortedBatchError, TextEditBatch,
     TextOffset, TextSize,
 };
+use crate::model::anchor::AnchorDeleteBehaviour;
 use crate::{
     backends::{BstAnchor as Anchor, RopeBst2D, StructuralAnchorBst1D},
     model::{
@@ -59,7 +60,8 @@ fn checked_anchor_batches_validate_buffers_and_report_completed_entries() {
             &mut model,
             &sorted,
             &mut out[..1],
-            AnchorAffinity::After
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy
         ),
         Err(BatchAnchorCreationError::OutputTooShort)
     );
@@ -69,6 +71,7 @@ fn checked_anchor_batches_validate_buffers_and_report_completed_entries() {
         &sorted,
         &mut out,
         AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
     )
     .unwrap();
     for anchor in out {
@@ -82,7 +85,8 @@ fn checked_anchor_batches_validate_buffers_and_report_completed_entries() {
             &mut model,
             &batch,
             &mut out,
-            AnchorAffinity::After
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy
         ),
         Err(BatchAnchorCreationError::Create {
             completed: 1,
@@ -172,6 +176,7 @@ fn borrowed_batches_work_with_model_operations() {
         &PositionSliceBatch::new(&positions),
         &mut borrowed,
         AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
     );
     assert_eq!(
         borrowed.map(|anchor| model.resolve_position(anchor)),
@@ -218,7 +223,12 @@ fn sorted_anchor_batches_preserve_duplicates_and_release_references() {
     let batch = values.map(AbsolutePosition::new);
     let batch = SortedAbsolutePositionBatch::<ByteUnit>::from_sorted(&batch);
     let mut out = vec![Anchor::START_SENTINEL; values.len()];
-    model.batch_create_anchors(&batch, &mut out, AnchorAffinity::After);
+    model.batch_create_anchors(
+        &batch,
+        &mut out,
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
     for (&handle, position) in out.iter().zip(values) {
         let actual: AbsolutePosition<ByteUnit> = model.resolve_position(handle);
         assert_eq!(actual.raw, position);
@@ -253,7 +263,12 @@ fn sorted_batches_convert_unicode_coordinates() {
             let batch = values.map(AbsolutePosition::new);
             let batch = SortedAbsolutePositionBatch::<$unit>::from_sorted(&batch);
             let mut out = vec![Anchor::START_SENTINEL; values.len()];
-            model.batch_create_anchors(&batch, &mut out, AnchorAffinity::Before);
+            model.batch_create_anchors(
+                &batch,
+                &mut out,
+                AnchorAffinity::Before,
+                AnchorDeleteBehaviour::Destroy,
+            );
             for (&handle, byte) in out.iter().zip([0, 1, 3, 3, 7, 8, 9]) {
                 let actual: AbsolutePosition<ByteUnit> = model.resolve_position(handle);
                 assert_eq!(actual.raw, byte);
@@ -279,10 +294,15 @@ fn sorted_batches_convert_unicode_coordinates() {
 fn extent_and_offset_batches_create_independent_owned_results() {
     let mut model = StructuralAnchorBst1D::with_size(TextSize::new(20));
     let bases = vec![
-        model.create_anchor(AbsolutePosition::<ByteUnit>::new(4), AnchorAffinity::Before),
+        model.create_anchor(
+            AbsolutePosition::<ByteUnit>::new(4),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        ),
         model.create_anchor(
             AbsolutePosition::<ByteUnit>::new(12),
             AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
         ),
     ];
     let extents: ExtentBatch<_, ByteUnit> = ExtentBatch {
@@ -290,19 +310,33 @@ fn extent_and_offset_batches_create_independent_owned_results() {
         offset: TextOffset::<ByteUnit>::new(2),
     };
     let mut anchors = [Anchor::START_SENTINEL; 2];
-    model.batch_create_anchors(&extents, &mut anchors, AnchorAffinity::After);
+    model.batch_create_anchors(
+        &extents,
+        &mut anchors,
+        AnchorAffinity::After,
+        AnchorDeleteBehaviour::Destroy,
+    );
     for (anchor, expected) in anchors.into_iter().zip([6, 14]) {
         let actual: AbsolutePosition<ByteUnit> = model.resolve_position(anchor);
         assert_eq!(actual.raw, expected);
     }
-    let first = model.create_pair(BoundsSpan::new(bases[0], bases[0]), PairAffinity::Outer);
+    let first = model.create_pair(
+        BoundsSpan::new(bases[0], bases[0]),
+        PairAffinity::Outer,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let offsets: OffsetSpanBatch<_, ByteUnit> = OffsetSpanBatch {
         bases: PositionSliceBatch::new(&bases),
         start: TextOffset::<ByteUnit>::new(-1),
         end: TextOffset::new(3),
     };
     let mut pairs = [first; 2];
-    model.batch_create_pairs(&offsets, &mut pairs, PairAffinity::Inner);
+    model.batch_create_pairs(
+        &offsets,
+        &mut pairs,
+        PairAffinity::Inner,
+        AnchorDeleteBehaviour::Destroy,
+    );
     for (pair, (start, end)) in pairs.into_iter().zip([(3, 7), (11, 15)]) {
         let actual: BoundsSpan<AbsolutePosition<ByteUnit>> = model.resolve_span(pair);
         assert_eq!((actual.start.raw, actual.end.raw), (start, end));

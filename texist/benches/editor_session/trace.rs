@@ -21,7 +21,7 @@ pub struct Case {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Edit {
     pub chars: Range<usize>,
-    pub bytes: Range<usize>, // Only used by the independent String validator.
+    pub bytes: Range<usize>, // Snapshot byte coordinates for native byte adapters and validation.
     pub removed_lines: usize,
 }
 

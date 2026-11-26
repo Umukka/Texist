@@ -344,6 +344,58 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         }
     }
 
+    /// Find a cursor leaf, its local offset in U, and its byte prefix.
+    /// Cuts select the leaf to their right, including at EOF.
+    pub(crate) fn cursor_leaf<U: TextUnit>(&self, position: u32) -> Option<(NodeIndex, u32, u32)>
+    where
+        S::Summary: SizeIn<U>,
+    {
+        if position > self.size_in::<U>() {
+            return None;
+        }
+        let mut index = NodeIndex::ROOT;
+        let mut local = position;
+        let mut byte_prefix = 0;
+        loop {
+            let node = self.node_slot(index).as_ref().expect("occupied cursor node");
+            if node.is_leaf() {
+                return Some((index, local, byte_prefix));
+            }
+            let left = index.left();
+            let left_node = self.node_slot(left).as_ref().expect("occupied left child");
+            let size = SizeIn::<U>::size_in(&left_node.local_summary);
+            if local < size {
+                index = left;
+            } else {
+                local -= size;
+                byte_prefix += left_node.weight();
+                index = index.right();
+            }
+        }
+    }
+
+    pub(crate) fn cursor_segment(&self, index: NodeIndex) -> &S {
+        let node = self.node_slot(index).as_ref().expect("occupied cursor leaf");
+        assert!(node.is_leaf());
+        // SAFETY: The occupied node is a leaf.
+        unsafe { node.leaf_unchecked() }
+    }
+
+    /// Update a leaf whose new weight fits without changing topology.
+    pub(crate) fn update_cursor_leaf(&mut self, index: NodeIndex, update: impl FnOnce(&mut S)) {
+        assert!(self.node_slot(index).as_ref().is_some_and(Node::is_leaf));
+        let mut oversized = Vec::new();
+        self.update_leaf_segment(
+            index,
+            |mut segment| {
+                update(&mut segment);
+                segment
+            },
+            &mut oversized,
+        );
+        debug_assert!(oversized.is_empty());
+    }
+
     /// Visit intersecting segments in text order. Input bounds use U and are
     /// normalized; the callback receives segment-local byte ranges. Full leaves
     /// require no unit conversion, and subtrees outside the range are skipped.
@@ -3134,7 +3186,6 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// Borrow a node slot, panicking if the topology index is not allocated.
     #[inline]
-    #[cfg(test)]
     fn node_slot(&self, index: NodeIndex) -> &Option<Node<S>> {
         self.nodes.get_strict(index.as_usize())
     }

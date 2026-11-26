@@ -1,7 +1,7 @@
 //! Packed APL entries and their stable slot lookup.
 
 use super::EditError;
-use crate::model::anchor::AnchorAffinity;
+use crate::model::anchor::{AnchorAffinity, AnchorDeleteBehaviour};
 use std::num::NonZeroU32;
 use unyk::collections::{SlabPool, SmallVec};
 
@@ -32,6 +32,7 @@ pub(super) struct Entry {
     pub(super) anchor: LocalAnchor,
     pub(super) pair: Option<NonZeroU32>,
     pub(super) affinity: AnchorAffinity,
+    pub(super) delete_behaviour: AnchorDeleteBehaviour,
 }
 
 impl PackedAnchors {
@@ -62,8 +63,8 @@ impl PackedAnchors {
 
     pub(super) fn relocate(
         &mut self,
-        mut relocate: impl FnMut(u32, AnchorAffinity) -> Option<u32>,
-        mut removed: impl FnMut(Entry),
+        mut relocate: impl FnMut(&Entry) -> Option<u32>,
+        mut removed: impl FnMut(Entry) -> bool,
     ) {
         let mut page = 0;
         let mut local = 0;
@@ -71,8 +72,8 @@ impl PackedAnchors {
             let entries = &mut self.pages[page];
             let mut covered = None;
             for entry in &mut entries[local..] {
-                let Some(position) = relocate(entry.position, entry.affinity) else {
-                    covered = Some(entry.anchor);
+                let Some(position) = relocate(entry) else {
+                    covered = Some(*entry);
                     break;
                 };
                 if position != entry.position {
@@ -80,8 +81,9 @@ impl PackedAnchors {
                 }
                 local += 1;
             }
-            if let Some(anchor) = covered {
-                removed(self.remove(anchor));
+            if let Some(entry) = covered {
+                let reserve = removed(entry);
+                self.remove_entry(entry.anchor, reserve);
             } else {
                 page += 1;
                 local = 0;
@@ -94,10 +96,31 @@ impl PackedAnchors {
             .slots
             .get(anchor.slot())
             .ok_or(EditError::InvalidHandle)?;
-        Ok(self.entry_at(index).expect("live anchor has a dense entry"))
+        self.entry_at(index).ok_or(EditError::InvalidHandle)
     }
 
-    pub(super) fn allocate(&mut self, position: u32, affinity: AnchorAffinity) -> LocalAnchor {
+    pub(super) fn entry_mut(&mut self, anchor: LocalAnchor) -> Result<&mut Entry, EditError> {
+        let &index = self
+            .slots
+            .get(anchor.slot())
+            .ok_or(EditError::InvalidHandle)?;
+        self.pages
+            .get_mut(index / ANCHORS_PER_PAGE)
+            .and_then(|page| page.get_mut(index % ANCHORS_PER_PAGE))
+            .ok_or(EditError::InvalidHandle)
+    }
+
+    pub(super) fn release_reserved(&mut self, anchor: LocalAnchor) {
+        debug_assert_eq!(self.slots[anchor.slot()], usize::MAX);
+        self.slots.release_strict(anchor.slot());
+    }
+
+    pub(super) fn allocate(
+        &mut self,
+        position: u32,
+        affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
+    ) -> LocalAnchor {
         let index = self.len;
         let page_index = index / ANCHORS_PER_PAGE;
         if page_index == self.pages.len() {
@@ -121,13 +144,23 @@ impl PackedAnchors {
             anchor,
             pair: None,
             affinity,
+            delete_behaviour,
         });
         self.len += 1;
         anchor
     }
 
     pub(super) fn remove(&mut self, anchor: LocalAnchor) -> Entry {
-        let index = self.slots.take_strict(anchor.slot());
+        self.remove_entry(anchor, false)
+    }
+
+    // Keep a moved anchor's original ID reserved until its public handle is destroyed.
+    fn remove_entry(&mut self, anchor: LocalAnchor, reserve: bool) -> Entry {
+        let index = if reserve {
+            std::mem::replace(&mut self.slots[anchor.slot()], usize::MAX)
+        } else {
+            self.slots.take_strict(anchor.slot())
+        };
         let page = index / ANCHORS_PER_PAGE;
         let local = index % ANCHORS_PER_PAGE;
         self.len -= 1;
@@ -156,7 +189,7 @@ mod tests {
     fn dense_coincident_anchors_spill_into_bounded_pages_and_keep_handles() {
         let mut anchors = PackedAnchors::new();
         let handles: Vec<_> = (0..(ANCHORS_PER_PAGE * 2 + 1))
-            .map(|_| anchors.allocate(3, AnchorAffinity::After))
+            .map(|_| anchors.allocate(3, AnchorAffinity::After, AnchorDeleteBehaviour::Destroy))
             .collect();
 
         assert_eq!(
@@ -168,7 +201,7 @@ mod tests {
         assert_eq!(anchors.pages[2].len(), 0);
         let last = *handles.last().unwrap();
         assert_eq!(anchors.entry(last).unwrap().position, 3);
-        anchors.relocate(|position, _| Some(position + 2), |_| unreachable!());
+        anchors.relocate(|entry| Some(entry.position + 2), |_| unreachable!());
         assert_eq!(anchors.entry(last).unwrap().position, 5);
 
         for &handle in &handles[1..] {

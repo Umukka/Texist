@@ -10,9 +10,9 @@ use crate::{
         AbsolutePosition, AnchorCreationError, BoundsSpan, DestroyAnchorError, InvalidHandle,
         PositionError,
         anchor::{
-            AnchorAffinity, AnchorHandle, AnchorModel, BatchCreateAnchors, CoincidentAnchorAccess,
-            CreateAnchor, CreatePair, DestroyAnchor, DestroyPair, PairAffinity, PairAnchors,
-            PositionResolution, SpanResolution,
+            AnchorAffinity, AnchorDeleteBehaviour, AnchorHandle, AnchorModel, BatchCreateAnchors,
+            CoincidentAnchorAccess, CreateAnchor, CreatePair, DestroyAnchor, DestroyPair,
+            PairAffinity, PairAnchors, PositionResolution, SpanResolution,
         },
         unit::{ByteUnit, TextUnit},
     },
@@ -25,13 +25,14 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
         &mut self,
         at: AbsolutePosition<U>,
         affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Anchor, EditError>
     where
         S: SumTreeAnchorSegment<U>,
         S::Summary: SizeIn<U>,
     {
         let at = self.leaf_byte_position(at, affinity == AnchorAffinity::After)?;
-        Ok(self.create_in_leaf(at, affinity))
+        Ok(self.create_in_leaf(at, affinity, delete_behaviour))
     }
 
     fn leaf_byte_position<U: TextUnit>(
@@ -60,7 +61,9 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
         &mut self,
         (index, byte): (LeafIndex, u32),
         affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Anchor {
+        self.has_collapsing_anchors |= delete_behaviour == AnchorDeleteBehaviour::Collapse;
         let slot = self.tree.get(index).slot;
         let entries = &mut self.slots[slot].entries;
         entries.reserve(1);
@@ -71,6 +74,7 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
         });
         let anchor = Anchor(NonZeroUsize::new(id).expect("public anchor slot"));
         entries.push(LeafAnchor {
+            delete_behaviour,
             anchor,
             position: byte,
             affinity,
@@ -135,6 +139,7 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
         &mut self,
         span: BoundsSpan<AbsolutePosition<U>>,
         affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Pair, EditError>
     where
         S: SumTreeAnchorSegment<U>,
@@ -143,8 +148,8 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
         let (start_affinity, end_affinity) = affinity.anchors();
         let start = self.leaf_byte_position(span.start, start_affinity == AnchorAffinity::After)?;
         let end = self.leaf_byte_position(span.end, end_affinity == AnchorAffinity::After)?;
-        let start = self.create_in_leaf(start, start_affinity);
-        let end = self.create_in_leaf(end, end_affinity);
+        let start = self.create_in_leaf(start, start_affinity, delete_behaviour);
+        let end = self.create_in_leaf(end, end_affinity, delete_behaviour);
         let id = self.pairs.acquire(BoundsSpan::new(start, end));
         let pair = Pair(NonZeroUsize::new(id).expect("public pair slot"));
         self.anchors[start.0.get()].pair = Some(pair);
@@ -178,12 +183,19 @@ where
         &mut self,
         at: AbsolutePosition<U>,
         affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Anchor, AnchorCreationError> {
-        self.try_create_anchor(at, affinity).map_err(Into::into)
+        self.try_create_anchor(at, affinity, delete_behaviour)
+            .map_err(Into::into)
     }
 
-    fn create_anchor(&mut self, at: AbsolutePosition<U>, affinity: AnchorAffinity) -> Anchor {
-        self.try_create_anchor(at, affinity)
+    fn create_anchor(
+        &mut self,
+        at: AbsolutePosition<U>,
+        affinity: AnchorAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
+    ) -> Anchor {
+        self.try_create_anchor(at, affinity, delete_behaviour)
             .expect("valid anchor position")
     }
 }
@@ -205,16 +217,19 @@ where
         &mut self,
         span: BoundsSpan<AbsolutePosition<U>>,
         affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Result<Pair, AnchorCreationError> {
-        self.try_create_pair(span, affinity).map_err(Into::into)
+        self.try_create_pair(span, affinity, delete_behaviour)
+            .map_err(Into::into)
     }
 
     fn create_pair(
         &mut self,
         span: BoundsSpan<AbsolutePosition<U>>,
         affinity: PairAffinity,
+        delete_behaviour: AnchorDeleteBehaviour,
     ) -> Pair {
-        self.try_create_pair(span, affinity)
+        self.try_create_pair(span, affinity, delete_behaviour)
             .expect("valid pair bounds")
     }
 }

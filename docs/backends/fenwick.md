@@ -29,9 +29,9 @@ the chunks they touch.
 Each anchor stores its chunk number and a local handle. Resolving an anchor
 looks up its local entry, then adds the prefix size of all preceding chunks.
 The local entry stores its byte position, affinity, and optional owning pair.
-The handle remains associated with the same chunk as edits change its size.
-Destroying an anchor releases its local handle, which that chunk may later
-reuse.
+The handle keeps its identity through edits. When a collapse moves an
+anchor to a different chunk, the model redirects the original handle.
+Destroying an anchor releases its handle for later reuse.
 
 Within a slot, packed anchors use pages of up to 256 entries. A slot can
 hold multiple pages even when all its anchors are coincident. The slot's
@@ -102,8 +102,9 @@ document size fits in `u32` before changing any chunks. It then visits only the
 chunks intersecting the range, from right to left.
 
 For each affected chunk, AnchorFenwick computes local edit bounds and relocates its
-anchors using the shared `ChunkEdit` rules. Covered anchors are removed
-according to their affinity. Anchors after the edit shift by the net byte
+anchors using the shared deletion coverage and affinity rules. A covered
+anchor is destroyed or collapses to the seam according to the behaviour
+selected at creation. Anchors after the edit shift by the net byte
 change. The first affected chunk receives the inserted length. Each changed
 chunk updates its Fenwick weight, and the model updates the total size once the
 edit completes.
@@ -128,8 +129,9 @@ A pair owns two endpoint anchors and one pair record. The endpoints may live
 in different chunks. Destroy a pair through its pair handle. Directly
 destroying either pair-owned endpoint returns `PairOwnedAnchor`.
 
-If an edit removes either endpoint of a pair, AnchorFenwick removes the pair and its
-other endpoint as well. The edit's affinity rules decide whether endpoints
+If an edit destroys either endpoint of a pair, AnchorFenwick removes the pair
+and its other endpoint as well. A pair created with `Collapse` keeps both
+endpoint handles. The edit's affinity rules decide whether endpoints
 on the replaced range's edges survive. An empty insertion removes no anchors.
 
 The start and end sentinels represent document offsets zero and the current

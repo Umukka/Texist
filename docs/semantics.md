@@ -53,14 +53,21 @@ order. [Editing guide](guides/editing.md)
 | --- | --- |
 | `Before` at an insertion point | Stays at the start of the insertion. |
 | `After` at an insertion point | Moves to the end of the insertion. |
-| Strictly inside a nonempty deletion | Destroyed. |
+| Strictly inside a nonempty deletion | Covered by the deletion. |
 | `Before` at deletion start, or `After` at deletion end | Survives. |
-| `After` at deletion start, or `Before` at deletion end | Destroyed. |
+| `After` at deletion start, or `Before` at deletion end | Covered by the deletion. |
 
-Replacement uses deletion coverage for the replaced range. The surviving
-outer edge anchors bracket the replacement. Dropping either endpoint of a
-pair destroys the pair and both endpoints. Pair-owned endpoints can be
-resolved individually, and their explicit destruction goes through the pair.
+Choose an immutable `AnchorDeleteBehaviour` when creating anchors or pairs.
+`Destroy` invalidates a covered handle. `Collapse` preserves the handle at
+the deletion seam. If the edit inserts replacement text, a covered
+`Before` anchor collapses to its start and a covered `After` anchor to
+its end. The surviving outer edge anchors still bracket the replacement.
+
+Both endpoints of a pair use its selected behaviour. Destroying a covered
+endpoint invalidates the pair and both endpoints. Collapsing a covered
+endpoint keeps the pair and both endpoint identities. Endpoint order remains
+the caller's original order, so resolve and normalize the bounds as needed.
+Explicit destruction of pair-owned endpoints goes through the pair.
 
 Handles are valid only while live and only with the originating model. Pool
 slots can be reused after destruction. Use the model's comparison and
@@ -71,7 +78,11 @@ end sentinels are reserved identities for the current document edges.
 ## Checked operations
 
 Prefer `try_*` for input that can be out of bounds, on an invalid split, or
-otherwise rejected. The plain wrappers panic on errors. A BST mutation that
+otherwise rejected. Checked text edits, batches, and transactions validate
+bounds, scalar boundaries, and size before mutating text or anchors.
+Homogeneous batches check overlap during preflight. The transaction builder
+checks overlap when building the transaction. The plain wrappers panic on
+errors. A BST mutation that
 reaches a storage limit can leave part of the edit applied. If a panic
 interrupts a model mutation, discard the affected model and its handles.
 
@@ -79,4 +90,4 @@ interrupts a model mutation, discard the affected model and its handles.
 `VisitTextLines::try_read_lines_into` preserves both output buffers on
 invalid input. The unsafe structural batch API relies on the caller to
 supply nondecreasing, disjoint resolved selections in snapshot coordinates.
-[Edit errors](../texist/src/model/edit.rs) · [Structural batch contract](../texist/src/model/anchor.rs)
+[Edit errors](../texist/src/model/edit.rs) · [Structural batch contract](../texist/src/model/anchor/mod.rs)

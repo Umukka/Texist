@@ -10,6 +10,9 @@ byte edits or `TextLineCount` for displaying line numbers.
 | Load or write text | `LoadFromReader`, `WriteText` |
 | Count, locate, or read lines | `TextLineCount`, `TextLineIndex<U>`, `VisitTextLines` |
 | Apply text changes | `EditText<U>` |
+| Group edits with independent replacement text | `TextTransactionBuilder<U>`, `TextTransaction<U>`, `EditText<U>` |
+| Open text cursors | `CursorAt<U>`, `CursorMutAt<U>` |
+| Navigate, read, or edit through a cursor | `TextCursor`, `SeekTextCursor<U>`, `ReadTextCursor<U>`, `EditTextCursor` |
 | Apply changes to an index over external text | `StructuralEditModel<P, U>`, `StructuralSpanEdit<U>` |
 | Create, resolve, or destroy persistent handles | `AnchorModel`, `CreateAnchor<P>`, `CreatePair<S>`, `PositionResolution<P, U>`, `SpanResolution<S, U>`, `DestroyAnchor`, `DestroyPair` |
 
@@ -20,6 +23,10 @@ In these signatures, `U` is the coordinate unit,
 `P` the position type, and `S` the span type. A backend can support
 multiple position types in one coordinate unit, such as a byte offset and a
 persistent anchor that resolves to a byte offset.
+
+`CursorAt<U>` and `CursorMutAt<U>` return cursors that borrow their model.
+The same cursor can support seeking in several coordinate units. Cursor edits
+use signed byte offsets relative to the caret.
 
 An edit's base position and signed offset select the affected range.
 `TextEdit` and `TextEditBatch` carry replacement text. Applying them returns

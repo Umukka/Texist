@@ -2,7 +2,7 @@ use crate::model::TextSize;
 
 use super::{
     AbsolutePosition, BoundsSpan, PositionError, ReadTextSpan, TextOffset, TextPosition,
-    TextPositionBatch, anchor::PositionResolution, unit::TextUnit,
+    TextPositionBatch, TextTransaction, anchor::PositionResolution, unit::TextUnit,
 };
 
 /// Replace the selection between a position and its signed offset.
@@ -292,6 +292,7 @@ pub trait EditText<U: TextUnit> {
     /// A zero offset inserts. An empty replacement deletes the selection.
     /// Returns the deleted UTF-8 text (empty for a pure insertion).
     ///
+    /// Invalid positions and size overflow leave the model unchanged.
     /// If mutation hits a storage limit after partially applying the edit, the
     /// error is returned without the deleted text.
     fn try_apply_edit<P: TextPosition>(
@@ -303,13 +304,30 @@ pub trait EditText<U: TextUnit> {
 
     /// Apply a shared offset and replacement to each position in the snapshot.
     /// Returns deleted text in the same order as the input positions.
-    /// Uses the same overlap and boundary rules as each model's batch edit.
+    /// Invalid positions, overlapping selections, and size overflow leave the
+    /// model unchanged. A backend storage limit may leave a batch partially applied.
     fn try_apply_batch<B: TextPositionBatch>(
         &mut self,
         edit: TextEditBatch<'_, B, U>,
     ) -> Result<Vec<Box<str>>, BatchTextEditError>
     where
         Self: PositionResolution<B::Member, U> + ReadTextSpan<BoundsSpan<AbsolutePosition<U>>>;
+
+    /// Apply independently specified edits to the original document.
+    ///
+    /// Returns the removed text in input order. Bounds, scalar boundaries,
+    /// and size are validated before mutation. A backend storage limit may
+    /// leave a transaction partially applied.
+    fn try_apply_transaction(
+        &mut self,
+        transaction: &TextTransaction<U>,
+    ) -> Result<Vec<Box<str>>, ReplaceTextError>;
+
+    /// Apply a transaction, panicking if it fails.
+    fn apply_transaction(&mut self, transaction: &TextTransaction<U>) -> Vec<Box<str>> {
+        self.try_apply_transaction(transaction)
+            .expect("text transaction failed")
+    }
 
     /// Insert text at a position.
     #[inline(always)]

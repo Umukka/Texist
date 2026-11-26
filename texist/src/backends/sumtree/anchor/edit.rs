@@ -18,7 +18,7 @@ use crate::{
     model::{
         AbsolutePosition, BatchTextEditError, BoundsSpan, EditText, ReplaceTextError,
         TextEdit as ModelTextEdit, TextEditBatch, TextPosition, TextPositionBatch, TextSize,
-        anchor::{AnchorAffinity, PositionResolution},
+        anchor::{AnchorAffinity, AnchorDeleteBehaviour, PositionResolution},
         unit::{ByteUnit, TextUnit},
     },
     sumtree::{DeltaSummary, Segment, SizeIn, Summary},
@@ -90,7 +90,8 @@ impl<R: RopeRows> AnchoredAdaptiveSumTreeRope<R> {
                     (span, shift)
                 })
                 .collect();
-            let relocate = |byte, affinity| relocate_batch(&positions, byte, affinity);
+            let relocate =
+                |byte, affinity, behaviour| relocate_batch(&positions, byte, affinity, behaviour);
             let mut removed = Vec::new();
             if group.chunks.len() == 1 {
                 let index = self.tree.leaf_at(group.chunks.start);
@@ -101,8 +102,9 @@ impl<R: RopeRows> AnchoredAdaptiveSumTreeRope<R> {
                     self.tree.update_delta(index, |leaf| {
                         self.slots[leaf.slot].relocate(
                             &mut self.anchors,
-                            |position, affinity| {
-                                relocate(base + position, affinity).map(|byte| byte - base)
+                            |position, affinity, behaviour| {
+                                relocate(base + position, affinity, behaviour)
+                                    .map(|byte| byte - base)
                             },
                             &mut removed,
                         );
@@ -124,6 +126,7 @@ impl<R: RopeRows> AnchoredAdaptiveSumTreeRope<R> {
                         }
                         delta
                     });
+                    self.repair_collapse_edges(group.chunks);
                     self.release_removed(removed);
                     continue;
                 }
@@ -138,14 +141,15 @@ impl<R: RopeRows> AnchoredAdaptiveSumTreeRope<R> {
                 self.tree.update_delta(index, |leaf| {
                     self.slots[leaf.slot].relocate(
                         &mut self.anchors,
-                        |position, affinity| {
-                            relocate(base + position, affinity).map(|byte| byte - base)
+                        |position, affinity, behaviour| {
+                            relocate(base + position, affinity, behaviour).map(|byte| byte - base)
                         },
                         &mut removed,
                     );
                     leaf.segment = SumTreeSegment::from(text);
                     new.delta(&old)
                 });
+                self.repair_collapse_edges(plan.leaves);
             } else {
                 self.replace_leaves(
                     plan.leaves,
@@ -168,11 +172,17 @@ impl<R: RopeRows> AnchoredAdaptiveSumTreeRope<R> {
                     let relocation = ChunkEdit::within(range.clone(), edit.inserted);
                     self.slots[leaf.slot].relocate(
                         &mut self.anchors,
-                        |position, affinity| relocation.relocate(position, affinity),
+                        |position, affinity, behaviour| {
+                            relocation.relocate(position, affinity, behaviour)
+                        },
                         &mut removed,
                     );
                     ChunkCounts::<R>::replace_text(leaf.segment.as_mut(), range, text)
                 });
+                if self.has_collapsing_anchors {
+                    let rank = self.tree.prefix(index).0;
+                    self.repair_collapse_edges(rank..rank + 1);
+                }
             }
             PreparedTextEdit::ReplaceChunks(range, chunks, base) => {
                 let relocation = ChunkEdit::within(edit.bytes, edit.inserted);
@@ -181,7 +191,7 @@ impl<R: RopeRows> AnchoredAdaptiveSumTreeRope<R> {
                     base,
                     chunks.into_iter().map(SumTreeSegment::from).collect(),
                     |segment| segment.as_ref().len() as u32,
-                    |byte, affinity| relocation.relocate(byte, affinity),
+                    |byte, affinity, behaviour| relocation.relocate(byte, affinity, behaviour),
                     &mut removed,
                 );
             }
@@ -252,11 +262,14 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
             self.tree.update(first, |leaf| {
                 self.slots[leaf.slot].relocate(
                     &mut self.anchors,
-                    |position, affinity| relocation.relocate(position, affinity),
+                    |position, affinity, behaviour| {
+                        relocation.relocate(position, affinity, behaviour)
+                    },
                     &mut removed,
                 );
                 leaf.segment = segment;
             });
+            self.repair_collapse_edges(ranks);
         } else {
             let relocation = ChunkEdit::within(bytes, inserted.raw);
             self.replace_leaves(
@@ -264,7 +277,7 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
                 base,
                 replacement,
                 |segment| segment.summary().size(),
-                |position, affinity| relocation.relocate(position, affinity),
+                |position, affinity, behaviour| relocation.relocate(position, affinity, behaviour),
                 &mut removed,
             );
         }
@@ -278,7 +291,7 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
         base: u32,
         chunks: Vec<S>,
         byte_size: impl Fn(&S) -> u32,
-        relocate: impl Fn(u32, AnchorAffinity) -> Option<u32>,
+        relocate: impl Fn(u32, AnchorAffinity, AnchorDeleteBehaviour) -> Option<u32>,
         removed: &mut Vec<Anchor>,
     ) {
         let mut end = base;
@@ -324,7 +337,11 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
             let mut kept = 0;
             for dense in 0..entries.len() {
                 let mut entry = entries[dense];
-                let Some(byte) = relocate(old_base + entry.position, entry.affinity) else {
+                let Some(byte) = relocate(
+                    old_base + entry.position,
+                    entry.affinity,
+                    entry.delete_behaviour,
+                ) else {
                     removed.push(entry.anchor);
                     continue;
                 };
@@ -361,12 +378,73 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
 
         // Promotion can report an old slot before replacing it. Retire
         // storage only once every leaf has reached its final position.
+        let new_range = range.start..range.start + replacement.len();
         self.tree
             .replace_tracking(range, replacement, |index, leaf| {
                 self.slots[leaf.slot].index = Some(index);
             });
         for (slot, _) in old_leaves.into_iter().skip(1) {
             self.slots.take_strict(slot);
+        }
+        self.repair_collapse_edges(new_range);
+    }
+
+    // Anchor affinity at a leaf seam determines which leaf receives future
+    // edits that touch it. A collapse can land on the outer edge of the
+    // edited leaves, where ordinary redistribution cannot reach the neighbour.
+    fn repair_collapse_edges(&mut self, ranks: Range<usize>) {
+        if !self.has_collapsing_anchors {
+            return;
+        }
+        if ranks.start > 0 {
+            let first = self.tree.leaf_at(ranks.start);
+            let previous = self.tree.leaf_at(ranks.start - 1);
+            self.move_collapsed_seam_anchors(
+                first,
+                0,
+                previous,
+                self.tree.leaf_summary(previous).size(),
+                AnchorAffinity::Before,
+            );
+        }
+        if ranks.end < self.tree.leaf_count() {
+            let last = self.tree.leaf_at(ranks.end - 1);
+            let next = self.tree.leaf_at(ranks.end);
+            self.move_collapsed_seam_anchors(
+                last,
+                self.tree.leaf_summary(last).size(),
+                next,
+                0,
+                AnchorAffinity::After,
+            );
+        }
+    }
+
+    fn move_collapsed_seam_anchors(
+        &mut self,
+        source: crate::sumtree::LeafIndex,
+        old_position: u32,
+        target: crate::sumtree::LeafIndex,
+        new_position: u32,
+        affinity: AnchorAffinity,
+    ) {
+        let source = self.tree.get(source).slot;
+        let target = self.tree.get(target).slot;
+        let mut dense = 0;
+        while let Some(entry) = self.slots[source].entries.get(dense) {
+            if entry.position == old_position
+                && entry.affinity == affinity
+                && entry.delete_behaviour == AnchorDeleteBehaviour::Collapse
+            {
+                let mut moved = self.slots[source].swap_remove(dense, &mut self.anchors);
+                moved.position = new_position;
+                let location = &mut self.anchors[moved.anchor.0.get()];
+                location.slot = target;
+                location.dense = self.slots[target].entries.len();
+                self.slots[target].entries.push(moved);
+            } else {
+                dense += 1;
+            }
         }
     }
 
@@ -392,12 +470,13 @@ impl LeafAnchors {
     fn relocate(
         &mut self,
         anchors: &mut SlabPool<AnchorEntry>,
-        mut relocate: impl FnMut(u32, AnchorAffinity) -> Option<u32>,
+        mut relocate: impl FnMut(u32, AnchorAffinity, AnchorDeleteBehaviour) -> Option<u32>,
         removed: &mut Vec<Anchor>,
     ) {
         let mut dense = 0;
         while let Some(entry) = self.entries.get_mut(dense) {
-            if let Some(position) = relocate(entry.position, entry.affinity) {
+            if let Some(position) = relocate(entry.position, entry.affinity, entry.delete_behaviour)
+            {
                 entry.position = position;
                 dense += 1;
             } else {
@@ -407,12 +486,37 @@ impl LeafAnchors {
     }
 }
 
-fn relocate_batch(edits: &[(Range<u32>, i64)], byte: u32, affinity: AnchorAffinity) -> Option<u32> {
+fn relocate_batch(
+    edits: &[(Range<u32>, i64)],
+    byte: u32,
+    affinity: AnchorAffinity,
+    behaviour: AnchorDeleteBehaviour,
+) -> Option<u32> {
     let after = affinity == AnchorAffinity::After;
     let count =
         edits.partition_point(|(span, _)| span.start < byte || (span.start == byte && after));
     match count.checked_sub(1).map(|index| &edits[index]) {
-        Some((span, _)) if byte < span.end || (byte == span.end && !after) => None,
+        Some((span, shift)) if byte < span.end || (byte == span.end && !after) => match behaviour {
+            AnchorDeleteBehaviour::Destroy => None,
+            AnchorDeleteBehaviour::Collapse => {
+                let mut seam = i64::from(span.end) + shift;
+                if !after {
+                    // Right-to-left edits can cover the collapsed Before anchor
+                    // again at the end of an adjacent deletion.
+                    let mut first = count - 1;
+                    while first != 0 {
+                        let previous = &edits[first - 1].0;
+                        if previous.is_empty() || previous.end != edits[first].0.start {
+                            break;
+                        }
+                        first -= 1;
+                    }
+                    let previous = first.checked_sub(1).map_or(0, |i| edits[i].1);
+                    seam = i64::from(edits[first].0.start) + previous;
+                }
+                Some(seam as u32)
+            }
+        },
         Some((_, shift)) => Some((i64::from(byte) + shift) as u32),
         None => Some(byte),
     }
@@ -445,6 +549,32 @@ where
             self.apply_prepared(prepared);
         }
         Ok(removed)
+    }
+
+    fn try_apply_transaction(
+        &mut self,
+        transaction: &crate::model::TextTransaction<U>,
+    ) -> Result<Vec<Box<str>>, ReplaceTextError> {
+        crate::model::apply_text_transaction(
+            self,
+            transaction,
+            self.tree.size_in::<ByteUnit>(),
+            |rope, position| {
+                rope.tree
+                    .transaction_byte_at(position)
+                    .map_err(replace_error)
+            },
+            |rope, bounds, content| {
+                let (prepared, removed) = rope
+                    .tree
+                    .prepare_edit_returning_removed::<ByteUnit>(bounds, content, MAX_LEAF_BYTES)
+                    .map_err(replace_error)?;
+                if let Some(prepared) = prepared {
+                    rope.apply_prepared(prepared);
+                }
+                Ok(removed)
+            },
+        )
     }
 
     fn try_apply_batch<B: TextPositionBatch>(

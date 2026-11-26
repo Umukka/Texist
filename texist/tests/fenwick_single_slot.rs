@@ -1,3 +1,4 @@
+use texist::model::anchor::AnchorDeleteBehaviour;
 use texist::{
     backends::{
         AnchorFenwick1D, AnchorFenwickAnchor as Anchor, AnchorFenwickEditError as EditError,
@@ -23,11 +24,15 @@ fn span(a: u32, b: u32) -> BoundsSpan<AbsolutePosition<ByteUnit>> {
 #[test]
 fn packed_removal_repairs_handles_and_pair_ownership() {
     let mut apl = AnchorFenwick1D::with_size(TextSize::new(20), TextSize::new(20));
-    let before = apl.create_anchor(pos(5), Before);
-    let after = apl.create_anchor(pos(5), After);
-    let pair = apl.create_pair(span(6, 18), PairAffinity::Outer);
+    let before = apl.create_anchor(pos(5), Before, AnchorDeleteBehaviour::Destroy);
+    let after = apl.create_anchor(pos(5), After, AnchorDeleteBehaviour::Destroy);
+    let pair = apl.create_pair(
+        span(6, 18),
+        PairAffinity::Outer,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let pair_bounds = apl.pair_anchors(pair);
-    let last = apl.create_anchor(pos(20), After);
+    let last = apl.create_anchor(pos(20), After, AnchorDeleteBehaviour::Destroy);
     assert_eq!(
         apl.try_destroy_anchor(pair_bounds.end),
         Err(EditError::PairOwnedAnchor)
@@ -49,7 +54,7 @@ fn packed_removal_repairs_handles_and_pair_ownership() {
     assert_eq!(apl.try_resolve_anchor(last), Ok(pos(18)));
     assert_eq!(apl.try_resolve_anchor(Anchor::END_SENTINEL), Ok(pos(18)));
 
-    let next = apl.create_anchor(pos(3), After);
+    let next = apl.create_anchor(pos(3), After, AnchorDeleteBehaviour::Destroy);
     assert_eq!(apl.try_resolve_anchor(next), Ok(pos(3)));
     assert_eq!(apl.try_resolve_anchor(last), Ok(pos(18)));
 }
@@ -70,8 +75,8 @@ fn batched_replacements_match_right_to_left_edits_at_every_boundary() {
                 .flat_map(|at| [Before, After].map(|bias| (at, bias)))
                 .map(|(at, bias)| {
                     (
-                        batch.create_anchor(pos(at), bias),
-                        sequential.create_anchor(pos(at), bias),
+                        batch.create_anchor(pos(at), bias, AnchorDeleteBehaviour::Destroy),
+                        sequential.create_anchor(pos(at), bias, AnchorDeleteBehaviour::Destroy),
                     )
                 })
                 .collect();
@@ -99,7 +104,7 @@ fn batched_replacements_match_right_to_left_edits_at_every_boundary() {
 #[test]
 fn rejected_batch_preserves_existing_anchors() {
     let mut apl = AnchorFenwick1D::with_size(TextSize::new(8), TextSize::new(8));
-    let old = apl.create_anchor(pos(5), After);
+    let old = apl.create_anchor(pos(5), After, AnchorDeleteBehaviour::Destroy);
     let edits = [span(1, 6), span(3, 5)];
     let edits = SpanSliceBatch::new(&edits);
     assert_eq!(
@@ -123,11 +128,17 @@ fn rejected_batch_preserves_existing_anchors() {
 fn pair_cleanup_crosses_anchor_pages_in_one_slot() {
     let mut model = AnchorFenwick1D::with_size(TextSize::new(20), TextSize::new(20));
     let mut coincident: Vec<_> = (0..255)
-        .map(|_| model.create_anchor(pos(12), After))
+        .map(|_| model.create_anchor(pos(12), After, AnchorDeleteBehaviour::Destroy))
         .collect();
-    let pair = model.create_pair(span(1, 18), PairAffinity::Inner);
+    let pair = model.create_pair(
+        span(1, 18),
+        PairAffinity::Inner,
+        AnchorDeleteBehaviour::Destroy,
+    );
     let endpoints = model.pair_anchors(pair);
-    coincident.extend((0..345).map(|_| model.create_anchor(pos(12), After)));
+    coincident.extend(
+        (0..345).map(|_| model.create_anchor(pos(12), After, AnchorDeleteBehaviour::Destroy)),
+    );
 
     model
         .try_replace_bounds(span(0, 2), TextSize::new(0))
