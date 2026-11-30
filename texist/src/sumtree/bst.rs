@@ -11,10 +11,7 @@
 pub use super::{Branch, Left, LineSummary, Right, SizeIn, Summary as TextSummary};
 use super::{NodeIndex, Segment, topology::complete_left_len};
 use crate::model::unit::TextUnit;
-use std::{
-    cmp, collections::HashSet, marker::PhantomData, mem::ManuallyDrop, num::NonZeroU32, ops::Range,
-    ptr,
-};
+use std::{cmp, collections::HashSet, marker::PhantomData, num::NonZeroU32, ops::Range};
 use unyk::{
     collections::{SlabArray, SlabPool},
     marker::PhantomInvariant,
@@ -331,7 +328,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         loop {
             let node = unsafe { self.get_node_unchecked(index) };
             if node.is_leaf() {
-                return Some((unsafe { node.leaf_unchecked() }, local));
+                return Some((node.leaf(), local));
             }
             let left = index.left();
             let size = self.subtree_size::<U>(left);
@@ -357,7 +354,10 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         let mut local = position;
         let mut byte_prefix = 0;
         loop {
-            let node = self.node_slot(index).as_ref().expect("occupied cursor node");
+            let node = self
+                .node_slot(index)
+                .as_ref()
+                .expect("occupied cursor node");
             if node.is_leaf() {
                 return Some((index, local, byte_prefix));
             }
@@ -375,10 +375,40 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     }
 
     pub(crate) fn cursor_segment(&self, index: NodeIndex) -> &S {
-        let node = self.node_slot(index).as_ref().expect("occupied cursor leaf");
-        assert!(node.is_leaf());
-        // SAFETY: The occupied node is a leaf.
-        unsafe { node.leaf_unchecked() }
+        let node = self
+            .node_slot(index)
+            .as_ref()
+            .expect("occupied cursor leaf");
+        node.leaf()
+    }
+
+    /// Borrow leaves in document order, starting at a checked byte coordinate.
+    pub(crate) fn segments_from_byte(&self, at: u32) -> (u32, impl Iterator<Item = &S>)
+    where
+        S::Summary: SizeIn<crate::model::unit::ByteUnit>,
+    {
+        let (leaf, _, base) = self
+            .cursor_leaf::<crate::model::unit::ByteUnit>(at)
+            .expect("search bounds are out of bounds");
+        let leaves = std::iter::successors(Some(leaf), |&leaf| self.next_segment_leaf(leaf))
+            .map(|leaf| self.cursor_segment(leaf));
+        (base, leaves)
+    }
+
+    fn next_segment_leaf(&self, mut index: NodeIndex) -> Option<NodeIndex> {
+        while !index.is_left() {
+            index = index.parent()?;
+        }
+        let mut next = index.parent()?.right();
+        while !self
+            .node_slot(next)
+            .as_ref()
+            .expect("occupied node")
+            .is_leaf()
+        {
+            next = next.left();
+        }
+        Some(next)
     }
 
     /// Update a leaf whose new weight fits without changing topology.
@@ -467,7 +497,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             return Ok(());
         }
         if node.is_leaf() {
-            let segment = unsafe { node.leaf_unchecked() };
+            let segment = node.leaf();
             let start = start.max(offset) - offset;
             let end = end.min(offset + size) - offset;
             let byte_start = if start == 0 {
@@ -536,8 +566,8 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         }
         let seam_node = seam.map(|boundary| self.boundary_node(boundary));
         let mut dirty = HashSet::new();
-        // Interior cuts are reached through range pruning. Pair destruction can
-        // also release cuts outside the range, so mark just those repair paths.
+        // Interior cuts are reached through range pruning. Mark the repair
+        // paths for released cuts at the edges or outside the range.
         for &boundary in released {
             let entry = self.get_boundary(boundary);
             debug_assert_eq!(entry.ref_count, 0);
@@ -601,7 +631,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             let (byte_start, byte_end) = if VALIDATED_BYTES {
                 (local_start, local_end)
             } else {
-                let segment = unsafe { entry.leaf_unchecked() };
+                let segment = entry.leaf();
                 (
                     segment.byte_position(local_start),
                     segment.byte_position(local_end),
@@ -615,7 +645,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             *self.node_slot_mut(node) = Some(Node::new_leaf(segment));
             return true;
         }
-        let boundary = unsafe { entry.get_boundary_unchecked() };
+        let boundary = entry.boundary();
         let cut = first + self.subtree_size::<U>(node.left());
         let left = self.reduce_deleted_range::<U, VALIDATED_BYTES>(
             node.left(),
@@ -696,7 +726,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     ///
     /// Merge the adjacent fringe leaves and repair local topology.
     fn coalesce_released_boundary(&mut self, node: NodeIndex) {
-        let boundary = unsafe { self.get_node_unchecked(node).get_boundary_unchecked() };
+        let boundary = unsafe { self.get_node_unchecked(node) }.boundary();
         debug_assert_eq!(self.get_boundary(boundary).ref_count, 0);
         let mut left = node.left();
         while unsafe { self.get_node_unchecked(left) }.is_internal() {
@@ -727,17 +757,14 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             self.replace_with_child::<Right>(node);
         } else {
             let predecessor = unsafe { left.parent_unchecked() };
-            let replacement = unsafe {
-                self.get_node_unchecked(predecessor)
-                    .get_boundary_unchecked()
-            };
+            let replacement = unsafe { self.get_node_unchecked(predecessor).boundary() };
             unsafe {
                 self.get_node_mut_unchecked(node)
-                    .replace_boundary_unchecked(replacement)
+                    .replace_boundary(replacement)
             };
             unsafe {
                 self.get_node_mut_unchecked(predecessor)
-                    .replace_boundary_unchecked(boundary)
+                    .replace_boundary(boundary)
             };
             // SAFETY: Both occupied nodes owned these cuts before exchanging them.
             self.boundary_entry_mut(replacement).node = node;
@@ -836,7 +863,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     where
         S: BytePosition<U>,
     {
-        let segment = unsafe { self.get_node_unchecked(node).leaf_unchecked() };
+        let segment = unsafe { self.get_node_unchecked(node) }.leaf();
         segment
             .try_byte_position(local)
             .ok_or(EditError::InvalidSplit)
@@ -916,7 +943,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                     break;
                 }
                 existing = true;
-                let handle = unsafe { self.get_node_unchecked(index).get_boundary_unchecked() };
+                let handle = unsafe { self.get_node_unchecked(index) }.boundary();
                 if self.boundary_ref_count(handle) + moved + 1 > usize::from(MAX_BOUNDARY_REFS) {
                     return Err(EditError::ReferenceOverflow);
                 }
@@ -1000,7 +1027,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     where
         S: BytePosition<U>,
     {
-        let segment = unsafe { self.get_node_unchecked(leaf).leaf_unchecked() };
+        let segment = unsafe { self.get_node_unchecked(leaf) }.leaf();
         let first = segment
             .try_byte_position(start - prefix)
             .ok_or(EditError::InvalidSplit)?;
@@ -1111,7 +1138,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         }
         let entry = unsafe { self.get_node_unchecked(node) };
         if entry.is_leaf() {
-            let segment = unsafe { entry.leaf_unchecked() };
+            let segment = entry.leaf();
             let byte = |position| {
                 let local = position - prefix;
                 if VALIDATED_BYTES {
@@ -1237,7 +1264,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 let (first, last) = if VALIDATED_BYTES {
                     (start, end)
                 } else {
-                    let leaf = unsafe { entry.leaf_unchecked() };
+                    let leaf = entry.leaf();
                     (
                         leaf.try_byte_position(start)
                             .ok_or(EditError::InvalidSplit)?,
@@ -1286,7 +1313,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         let (node, local) = self.query_relative::<U>(position, root);
         let entry = unsafe { self.get_node_unchecked(node) };
         if !VALIDATED_BYTES && entry.is_leaf() {
-            let leaf = unsafe { entry.leaf_unchecked() };
+            let leaf = entry.leaf();
             leaf.try_byte_position(local)
                 .ok_or(EditError::InvalidSplit)?;
         }
@@ -1706,7 +1733,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             return 0;
         }
         let (leaf, local_break, prefix) = self.line_break_leaf::<U>(row - 1);
-        prefix + unsafe { leaf.leaf_unchecked() }.line_start(local_break + 1)
+        prefix + leaf.leaf().line_start(local_break + 1)
     }
 
     /// Zero-based row end, excluding its line terminator.
@@ -1732,7 +1759,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             return Some(self.size_in::<U>());
         }
         let (leaf, local_break, prefix) = self.line_break_leaf::<U>(row);
-        Some(prefix + unsafe { leaf.leaf_unchecked() }.line_end(local_break))
+        Some(prefix + leaf.leaf().line_end(local_break))
     }
 
     /// Resolve both endpoints of a row, sharing the lookup when both breaks are in one leaf.
@@ -1759,7 +1786,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         }
 
         let (leaf, local_break, prefix) = self.line_break_leaf::<U>(row);
-        let segment = unsafe { leaf.leaf_unchecked() };
+        let segment = leaf.leaf();
         if local_break != 0 {
             let (start, end) = segment.line_bounds(local_break);
             return Some((prefix + start, prefix + end));
@@ -1814,7 +1841,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         }
         let entry = unsafe { self.get_node_unchecked(node) };
         if entry.is_leaf() {
-            let segment = unsafe { entry.leaf_unchecked() };
+            let segment = entry.leaf();
             segment.visit_line_starts(breaks.start + 1..breaks.end + 1, |start| {
                 visit(prefix + start)
             });
@@ -1867,7 +1894,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             return Some(preceding_breaks);
         }
 
-        let segment = unsafe { node.leaf_unchecked() };
+        let segment = node.leaf();
         let mut low = 0_u32;
         let mut high = node.local_summary.line_breaks().saturating_add(1);
         while low + 1 < high {
@@ -2097,7 +2124,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     /// Remove a subdivision while preserving all text and surviving boundary identities.
     ///
     /// Merge its adjacent fringe leaves, promote a replacement cut when needed, and
-    /// repair heights and summaries. The removed boundary must have no live owners.
+    /// repair summaries. The removed boundary must have no live owners.
     fn destroy_node(&mut self, idx: NodeIndex) {
         let boundary = unsafe { self.get_node_unchecked(idx) }
             .get_boundary()
@@ -2114,11 +2141,12 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 
         // These are the two leaves adjacent to the removed boundary. Keep the
         // merged segment in the right leaf's slot, starting at the left's offset.
-        let mut left_leaf = unsafe { self.take_node_unchecked(left) };
-        let mut right_leaf = unsafe { self.take_node_unchecked(right) };
-        let left_segment = unsafe { left_leaf.take_segment_unchecked(boundary, 1) };
-        let right_segment = unsafe { right_leaf.take_segment_unchecked(boundary, 1) };
-        let merged = Node::new_leaf(S::merge(left_segment, right_segment));
+        let left_leaf = unsafe { self.take_node_unchecked(left) };
+        let right_leaf = unsafe { self.take_node_unchecked(right) };
+        let merged = Node::new_leaf(S::merge(
+            left_leaf.into_leaf_segment(),
+            right_leaf.into_leaf_segment(),
+        ));
         *self.node_slot_mut(right) = Some(merged);
 
         // Refresh the ancestors of the merged leaf within the right subtree.
@@ -2135,19 +2163,16 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             // The predecessor boundary's right child was the consumed leaf.
             // Promote its left child and transfer that boundary to the hole at idx.
             let predecessor = unsafe { left.parent_unchecked() };
-            let replacement = unsafe {
-                self.get_node_unchecked(predecessor)
-                    .get_boundary_unchecked()
-            };
+            let replacement = unsafe { self.get_node_unchecked(predecessor).boundary() };
             // Exchange the boundaries before promotion: the predecessor survives
             // at idx, while replace_with_child releases the obsolete boundary.
             unsafe {
                 self.get_node_mut_unchecked(idx)
-                    .replace_boundary_unchecked(replacement)
+                    .replace_boundary(replacement)
             };
             unsafe {
                 self.get_node_mut_unchecked(predecessor)
-                    .replace_boundary_unchecked(boundary)
+                    .replace_boundary(boundary)
             };
             // SAFETY: Both occupied nodes owned these cuts before exchanging them.
             self.boundary_entry_mut(replacement).node = idx;
@@ -2163,45 +2188,14 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             self.refresh_node(idx);
         }
 
-        // Text is unchanged, but promotion can reduce ancestor heights.
-        let mut ancestor = idx.parent();
-        while let Some(current) = ancestor {
-            self.refresh_node(current);
-            ancestor = current.parent();
-        }
+        // The subtree still represents the same text, so ancestors keep their summaries.
     }
 
-    /// Recompute one internal node's local summary and height from its two occupied children.
+    /// Recompute an internal node's local summary from its two occupied children.
     fn refresh_node(&mut self, idx: NodeIndex) {
         let (left, right) = unsafe { self.get_children_unchecked(idx) };
         let summary = left.local_summary.combine(&right.local_summary);
-        let height = 1 + left.height.max(right.height);
-        let node = unsafe { self.get_node_mut_unchecked(idx) };
-        node.local_summary = summary;
-        node.set_internal_height(height);
-    }
-
-    /// A subdivision preserves local text summaries, so only the height changes.
-    fn refresh_height(&mut self, index: NodeIndex) -> bool {
-        let (left, right) = unsafe { self.get_children_unchecked(index) };
-        let height = 1 + left.height.max(right.height);
-        let parent = unsafe { self.get_node_mut_unchecked(index) };
-        if parent.height == height {
-            return false;
-        }
-        parent.set_internal_height(height);
-        true
-    }
-
-    /// Propagate a leaf-split height change upward, stopping when an ancestor height is unchanged.
-    fn refresh_ancestor_heights(&mut self, idx: NodeIndex) {
-        let mut ancestor = idx.parent();
-        while let Some(current) = ancestor {
-            if !self.refresh_height(current) {
-                break;
-            }
-            ancestor = current.parent();
-        }
+        unsafe { self.get_node_mut_unchecked(idx) }.local_summary = summary;
     }
 }
 
@@ -2271,12 +2265,11 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         if node.get() > u32::MAX / 2 {
             return Err(EditError::NodeIndexOverflow);
         }
-        let byte = unsafe { entry.leaf_unchecked() }
+        let byte = entry
+            .leaf()
             .try_byte_position(local)
             .ok_or(EditError::InvalidSplit)?;
-        let boundary = self.make_boundary_at_byte(node, byte);
-        self.refresh_ancestor_heights(node);
-        Ok(boundary)
+        Ok(self.make_boundary_at_byte(node, byte))
     }
 
     pub(crate) fn byte_len(&self) -> u32 {
@@ -2310,7 +2303,8 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         if entry.is_internal() {
             return Ok(bytes);
         }
-        let byte = unsafe { entry.leaf_unchecked() }
+        let byte = entry
+            .leaf()
             .try_byte_position(local)
             .ok_or(EditError::InvalidSplit)?;
         Ok(bytes + byte)
@@ -2445,7 +2439,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             self.check_boundary_batch::<U>(root.left(), prefix, &positions[..first], splits)?;
             self.check_boundary_batch::<U>(root.right(), cut, &positions[last..], splits)
         } else {
-            let text = unsafe { node.leaf_unchecked() };
+            let text = node.leaf();
             let mut cuts = 0;
             for group in positions.chunk_by(|a, b| a == b) {
                 checked_boundary_count(group.len())?;
@@ -2542,7 +2536,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         S::Summary: SizeIn<U>,
     {
         if offset == 0 {
-            let boundary = unsafe { self.get_node_unchecked(origin).get_boundary_unchecked() };
+            let boundary = unsafe { self.get_node_unchecked(origin) }.boundary();
             // SAFETY: The occupied focus node owns this cut.
             unsafe { self.retain_live_boundary(boundary) };
             return boundary;
@@ -2563,9 +2557,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 .expect("boundary reference count overflow");
             boundary
         } else {
-            let boundary = self.make_boundary::<U>(node, local_pos);
-            self.refresh_ancestor_heights(node);
-            boundary
+            self.make_boundary::<U>(node, local_pos)
         }
     }
 }
@@ -2643,7 +2635,6 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 splits,
             );
         }
-        self.refresh_height(root);
     }
 
     fn build_leaf_subdivision<U: TextUnit>(
@@ -2692,7 +2683,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             *splits = rest;
             bytes
         } else {
-            let segment = unsafe { self.get_node_unchecked(root).leaf_unchecked() };
+            let segment = unsafe { self.get_node_unchecked(root) }.leaf();
             computed_bytes.reserve_exact(counts.len());
             segment
                 .append_sorted_byte_positions(
@@ -2767,11 +2758,10 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             self.build_subdivision(right_index, middle + 1..cuts.end, pieces, count_at, visit);
 
         let summary = left.local_summary.combine(&right.local_summary);
-        let height = 1 + left.height.max(right.height);
         // The caller grew the slab through the highest planned slot.
         *self.node_slot_mut(left_index) = Some(left);
         *self.node_slot_mut(right_index) = Some(right);
-        Node::new_internal(summary, height, boundary)
+        Node::new_internal(summary, boundary)
     }
 
     fn allocate_cut(&mut self, node: NodeIndex, ref_count: u16) -> BoundaryHandle {
@@ -2836,7 +2826,6 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                     );
                     debug_assert!(pieces.next().is_none());
                     *self.node_slot_mut(index) = Some(node);
-                    self.refresh_ancestor_heights(index);
                 }
             }
             _ => self.repack_storage(plans, compact),
@@ -2855,7 +2844,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             self.plan_storage_under(index.right(), plans);
             return;
         }
-        let segment = unsafe { node.leaf_unchecked() };
+        let segment = node.leaf();
         let cuts = crate::sumtree::split_offsets(node.weight(), MAX_WEIGHT, |cut| {
             segment.split_before(cut)
         });
@@ -2887,7 +2876,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 )));
                 for piece in pieces {
                     let cut = self.allocate_cut(NodeIndex::ROOT, STORAGE_CUT);
-                    entries.push(Some(Node::new_internal(S::Summary::ZERO, 1, cut)));
+                    entries.push(Some(Node::new_internal(S::Summary::ZERO, cut)));
                     entries.push(Some(Node::new_leaf(piece)));
                 }
             } else {
@@ -2941,9 +2930,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 .expect("boundary reference count overflow");
             handle
         } else {
-            let boundary = self.make_boundary::<U>(idx, at);
-            self.refresh_ancestor_heights(idx);
-            boundary
+            self.make_boundary::<U>(idx, at)
         }
     }
 
@@ -2952,7 +2939,9 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     where
         S: BytePosition<U>,
     {
-        let split_at = unsafe { self.get_node_unchecked(idx).leaf_unchecked() }.byte_position(at);
+        let split_at = unsafe { self.get_node_unchecked(idx) }
+            .leaf()
+            .byte_position(at);
         self.make_boundary_at_byte(idx, split_at)
     }
 
@@ -2979,16 +2968,14 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
                 if index.get() > u32::MAX / 2 {
                     return Err(EditError::NodeIndexOverflow);
                 }
-                let boundary = self.make_boundary_at_byte(index, position);
-                self.refresh_ancestor_heights(index);
-                return Ok(boundary);
+                return Ok(self.make_boundary_at_byte(index, position));
             }
             let cut = unsafe { self.get_node_unchecked(index.left()) }
                 .local_summary
                 .size();
             match position.cmp(&cut) {
                 cmp::Ordering::Equal => {
-                    let boundary = unsafe { node.get_boundary_unchecked() };
+                    let boundary = node.boundary();
                     self.acquire_cut_refs(boundary, 1)?;
                     return Ok(boundary);
                 }
@@ -3003,7 +2990,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
 
     /// Split an occupied leaf at a byte offset and allocate its internal boundary.
     ///
-    /// The caller supplies a valid storage boundary and refreshes ancestor heights.
+    /// The caller supplies a valid split point.
     fn make_boundary_at_byte(&mut self, idx: NodeIndex, split_at: u32) -> BoundaryHandle {
         assert!(idx.get() <= u32::MAX / 2, "node index overflow");
         while self.nodes.len() < idx.right().as_usize() {
@@ -3016,7 +3003,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
             });
             let handle = BoundaryHandle::new(u32::try_from(id).expect("boundary ID overflow"));
             let node = unsafe { self.get_node_mut_unchecked(idx) };
-            let segment = unsafe { node.take_segment_unchecked(handle, 1) };
+            let segment = node.take_segment(handle);
             let (left_segment, right_segment) = segment.split(split_at);
             let left_node = Node::new_leaf(left_segment);
             let right_node = Node::new_leaf(right_segment);
@@ -3059,7 +3046,7 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
         }
         let src_node = unsafe { self.take_node_unchecked(src) };
         if src_node.is_internal() {
-            let boundary = unsafe { src_node.get_boundary_unchecked() };
+            let boundary = src_node.boundary();
             // SAFETY: The source node owns a distinct cut from the released destination.
             self.boundary_entry_mut(boundary).node = dst;
             *self.node_slot_mut(dst) = Some(src_node);
@@ -3304,68 +3291,50 @@ impl<S: TextSegment, const MAX_WEIGHT: u32> Bst<S, MAX_WEIGHT> {
     }
 }
 
-/// One occupied implicit-tree slot. Height zero selects the leaf union arm; a
-/// positive height selects the boundary arm. Internal nodes must have two children.
+/// One occupied implicit-tree slot. Internal nodes have two children.
 struct Node<S: TextSegment> {
     /// Summary of all leaf content contained in this subtree.
     local_summary: S::Summary,
-    /// Subtree height and union tag: zero is a leaf, positive is internal.
-    height: u8,
-    /// Leaf content or boundary identity, selected by height.
     data: NodeData<S>,
 }
 
-impl<S: TextSegment> Drop for Node<S> {
-    /// Drop owned leaf content only when height selects the leaf union arm.
-    #[inline]
-    fn drop(&mut self) {
-        if self.is_leaf() {
-            unsafe { ManuallyDrop::drop(&mut self.data.leaf) };
-        }
-    }
+enum NodeData<S> {
+    Leaf(S),
+    Internal(BoundaryHandle),
 }
 
 impl<S: TextSegment> Node<S> {
-    /// Consume a leaf and transfer its segment without running its leaf destructor twice.
-    fn into_leaf_segment(mut self) -> S {
-        assert!(self.is_leaf(), "only leaves contain segments");
-        // This node is consumed immediately. Suppress its leaf destructor after
-        // transferring the segment; its summary still drops normally.
-        self.height = 1;
-        unsafe { ManuallyDrop::take(&mut self.data.leaf) }
+    fn into_leaf_segment(self) -> S {
+        match self.data {
+            NodeData::Leaf(segment) => segment,
+            NodeData::Internal(_) => panic!("only leaves contain segments"),
+        }
     }
 
-    /// Construct leaf storage owning the supplied segment.
     #[inline]
     fn new_leaf(segment: S) -> Self {
         Self {
             local_summary: segment.summary(),
-            height: 0,
-            data: NodeData::new_leaf(segment),
+            data: NodeData::Leaf(segment),
         }
     }
 
-    /// Construct internal storage for a boundary; the caller establishes both child nodes.
     #[inline]
-    fn new_internal(local: S::Summary, height: u8, boundary: BoundaryHandle) -> Self {
-        debug_assert_ne!(height, 0);
+    fn new_internal(local_summary: S::Summary, boundary: BoundaryHandle) -> Self {
         Self {
-            local_summary: local,
-            height,
-            data: NodeData::new_internal(boundary),
+            local_summary,
+            data: NodeData::Internal(boundary),
         }
     }
 
-    /// Return whether height zero selects the leaf representation.
     #[inline]
     const fn is_leaf(&self) -> bool {
-        self.height == 0
+        matches!(self.data, NodeData::Leaf(_))
     }
 
-    /// Return whether positive height selects the internal-boundary representation.
     #[inline]
     const fn is_internal(&self) -> bool {
-        self.height != 0
+        matches!(self.data, NodeData::Internal(_))
     }
 
     /// Return this subtree's canonical byte length from its local summary.
@@ -3374,86 +3343,42 @@ impl<S: TextSegment> Node<S> {
         self.local_summary.size()
     }
 
-    /// Read the leaf arm selected by the node tag.
     #[inline]
-    unsafe fn leaf_unchecked(&self) -> &S {
-        debug_assert!(self.is_leaf(), "expected a BST leaf");
-        unsafe { &*self.data.leaf }
-    }
-
-    #[inline]
-    fn set_internal_height(&mut self, height: u8) {
-        debug_assert!(
-            self.is_internal() && height != 0,
-            "expected an internal BST node"
-        );
-        self.height = height;
-    }
-
-    #[inline]
-    unsafe fn replace_boundary_unchecked(&mut self, boundary: BoundaryHandle) {
-        debug_assert!(self.is_internal(), "expected an internal BST node");
-        self.data.internal = boundary;
-    }
-
-    /// Take leaf content and replace the union arm with an internal boundary.
-    ///
-    /// # Safety
-    /// The node must currently be a leaf. new_height must be positive, and the caller
-    /// must establish both children before traversing the new internal node.
-    #[inline]
-    unsafe fn take_segment_unchecked(&mut self, boundary: BoundaryHandle, new_height: u8) -> S {
-        debug_assert!(self.is_leaf() && new_height != 0, "expected a BST leaf");
-        self.height = new_height;
-        unsafe {
-            let segment = ptr::read(&*self.data.leaf);
-            self.data.internal = boundary;
-            segment
+    fn leaf(&self) -> &S {
+        match &self.data {
+            NodeData::Leaf(segment) => segment,
+            NodeData::Internal(_) => panic!("expected a BST leaf"),
         }
     }
 
-    /// Read the internal union arm without checking height.
-    ///
-    /// # Safety
-    /// This node must be internal, so its boundary arm is initialized.
-    unsafe fn get_boundary_unchecked(&self) -> BoundaryHandle {
-        debug_assert!(self.is_internal(), "expected an internal BST node");
-        unsafe { self.data.internal }
+    #[inline]
+    fn replace_boundary(&mut self, boundary: BoundaryHandle) {
+        match &mut self.data {
+            NodeData::Internal(current) => *current = boundary,
+            NodeData::Leaf(_) => panic!("expected an internal BST node"),
+        }
     }
 
-    /// Return the stored boundary for an internal node, or None for a leaf.
+    /// Move out the leaf content while retaining the subtree summary.
+    /// The caller installs both children before traversing the new internal node.
+    #[inline]
+    fn take_segment(&mut self, boundary: BoundaryHandle) -> S {
+        match std::mem::replace(&mut self.data, NodeData::Internal(boundary)) {
+            NodeData::Leaf(segment) => segment,
+            NodeData::Internal(_) => panic!("expected a BST leaf"),
+        }
+    }
+
+    #[inline]
+    fn boundary(&self) -> BoundaryHandle {
+        self.get_boundary().expect("expected an internal BST node")
+    }
+
     #[inline]
     fn get_boundary(&self) -> Option<BoundaryHandle> {
-        if self.is_internal() {
-            Some(unsafe { self.get_boundary_unchecked() })
-        } else {
-            None
-        }
-    }
-}
-
-/// Storage shared by the leaf segment and internal boundary representations.
-///
-/// Node height is the tag. Leaf destruction is explicit through ManuallyDrop.
-union NodeData<S: TextSegment> {
-    /// Boundary arm, valid only when the owning node has positive height.
-    internal: BoundaryHandle,
-    /// Owned leaf arm; the node destructor explicitly drops it when height is zero.
-    leaf: ManuallyDrop<S>,
-}
-
-impl<S: TextSegment> NodeData<S> {
-    /// Initialize the internal union arm with a boundary identity; the owning node supplies the height tag.
-    #[inline]
-    fn new_internal(boundary: BoundaryHandle) -> Self {
-        Self { internal: boundary }
-    }
-
-    /// Initialize the leaf union arm with manually dropped owned segment storage.
-    #[inline]
-    fn new_leaf(segment: S) -> Self {
-        Self {
-            leaf: ManuallyDrop::new(segment),
+        match self.data {
+            NodeData::Internal(boundary) => Some(boundary),
+            NodeData::Leaf(_) => None,
         }
     }
 }
@@ -3800,7 +3725,7 @@ mod tests {
         assert!(tree.nodes.len() <= 16 * (2 * tree.boundaries.len() + 1));
     }
 
-    /// Check topology, all stored summaries, heights, handle locations, and references.
+    /// Check topology, all stored summaries, handle locations, and references.
     fn assert_tree(
         tree: &Bst<StructuralSegment1D>,
         expected: &HashMap<BoundaryHandle, (u32, usize)>,
@@ -3814,7 +3739,6 @@ mod tests {
             expected: &HashMap<BoundaryHandle, (u32, usize)>,
         ) -> (
             <StructuralSegment1D as crate::sumtree::Segment>::Summary,
-            u8,
             usize,
         ) {
             assert!(seen.insert(index), "node visited twice: {index:?}");
@@ -3825,29 +3749,27 @@ mod tests {
                 "wrong prefix at {index:?}"
             );
             if node.is_leaf() {
-                let summary = unsafe { node.leaf_unchecked() }.summary();
+                let summary = node.leaf().summary();
                 assert_eq!(node.local_summary, summary);
-                assert_eq!(node.height, 0);
-                return (summary, 0, 0);
+                return (summary, 0);
             }
             let boundary = node.get_boundary().unwrap();
             let entry = tree.get_boundary(boundary);
             assert_eq!(entry.node, index);
             let (position, count) = expected.get(&boundary).expect("unexpected boundary");
             assert_eq!(usize::from(entry.ref_count), *count);
-            let (left, lh, lc) = walk(tree, index.left(), prefix.clone(), seen, expected);
+            let (left, lc) = walk(tree, index.left(), prefix.clone(), seen, expected);
             assert_eq!(*position, prefix.size() + left.size());
-            let (right, rh, rc) = walk(tree, index.right(), prefix.combine(&left), seen, expected);
+            let (right, rc) = walk(tree, index.right(), prefix.combine(&left), seen, expected);
             let summary = left.combine(&right);
             assert_eq!(
                 node.local_summary, summary,
                 "wrong local summary at {index:?}"
             );
-            assert_eq!(node.height, 1 + lh.max(rh), "wrong height at {index:?}");
-            (summary, node.height, lc + rc + 1)
+            (summary, lc + rc + 1)
         }
         let mut seen = HashSet::new();
-        let (_, _, count) = walk(
+        let (_, count) = walk(
             tree,
             NodeIndex::ROOT,
             AdditiveIdentity::ZERO,

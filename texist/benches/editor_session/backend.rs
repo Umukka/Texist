@@ -4,10 +4,10 @@ use texist::model::anchor::AnchorDeleteBehaviour;
 use editor_core::{AnchorBias, LineIndex, TextAnchor};
 use texist::{
     backends::{
-        AdaptiveSumTreeAnchor1D, AnchorBst, AnchorFenwick1D, AnchorFenwickAnchor,
-        AnchoredAdaptiveSumTreeRope2D, AnchoredFixedSumTreeRope2D, AnchoredRopeFenwick2D,
-        BstAnchor as Anchor, FixedSumTreeAnchor, FixedSumTreeAnchor1D, RopeBst2D,
-        StructuralAnchorBst1D, SumTreeAnchor,
+        AdaptiveSumTreeAnchor1D, AnchorBst, AnchorFenwick1D, AnchorFenwickAnchor, AnchorPool1D,
+        AnchorPoolAnchor, AnchoredAdaptiveSumTreeRope2D, AnchoredFixedSumTreeRope2D,
+        AnchoredRopeFenwick2D, BstAnchor as Anchor, FixedSumTreeAnchor, FixedSumTreeAnchor1D,
+        RopeBst2D, StructuralAnchorBst1D, SumTreeAnchor,
     },
     model::{
         AbsolutePosition, BoundsSpan, EditText, Point, PositionSliceBatch, ReadTextSpan, Row,
@@ -25,9 +25,9 @@ use texist::{
 use super::trace::{Edit, Trace};
 
 type Position = AbsolutePosition<CharUnit>;
-type Span = BoundsSpan<Position>;
+type ByteSpan = BoundsSpan<Position>;
 
-fn span(start: usize, end: usize) -> Span {
+fn span(start: usize, end: usize) -> ByteSpan {
     BoundsSpan::new(Position::new(start as u32), Position::new(end as u32))
 }
 
@@ -357,6 +357,13 @@ structural_backend!(
     FixedSumTreeAnchor,
     "texist_fixed_sumtree_anchor",
     |size| FixedSumTreeAnchor1D::with_size(size, TextSize::new(1024))
+);
+structural_backend!(
+    TexistAnchorPool1D,
+    AnchorPool1D,
+    AnchorPoolAnchor,
+    "texist_anchor_pool",
+    AnchorPool1D::with_size
 );
 
 pub struct Texist {

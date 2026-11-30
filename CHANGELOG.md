@@ -4,6 +4,21 @@ Version history for Texist.
 
 ## 0.12.0
 
+- Added `AnchorPool1D` and `AnchorPool2D`, slab-backed anchor-only models
+  with absolute byte positions. The 2D variant indexes LF byte offsets.
+- Added `MoveAnchor` for Fenwick, Fixed SumTree, and Adaptive SumTree
+  anchor models and ropes with anchors.
+- Removed `OffsetSpan` and `OffsetSpanBatch`.
+  Use `Extent` for a span from a base, or `BoundsSpan` over two extents for two
+  displaced endpoints. Use `SpanSliceBatch` to pass a collection of spans.
+- Removed backend-owned anchor pairs and pair queries. Track ranges with
+  two independent anchors in a `BoundsSpan`.
+- Added exact text search and transactional replace-all across rope leaf
+  boundaries. Rope snapshots support search as well.
+- Added whole-word search and opt-in case folding and regex search through
+  the `case-fold` and `regex` Cargo features.
+- Added opt-in, copy-on-write text snapshot wrappers for standalone and
+  anchored ropes. Anchor operations stay on the live rope.
 - Added owned text transactions with independent replacements, builder-time
   overlap validation, and pre-commit document validation through `EditText`.
 - Added read and mutation cursors to Fenwick and Fixed SumTree ropes,
@@ -11,7 +26,7 @@ Version history for Texist.
   SumTree ropes also have a mutation cursor that reuses the current leaf.
 - Standardized rope cursor creation, navigation, reading, and editing through
   shared traits in `texist::model`.
-- Anchor and pair creation, including batch creation, takes an immutable
+- Anchor creation, including batch creation, takes an immutable
   `AnchorDeleteBehaviour`. Pass `Destroy` for the existing behaviour.
   `Collapse` keeps covered anchors at the deletion seam and uses their
   affinity to choose a side of replacement text.

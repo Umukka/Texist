@@ -10,9 +10,16 @@ keywords = ["text", "rope", "anchors", "editor"]
 categories = ["text-processing", "data-structures"]
 repository = "https://codeberg.org/umukka/Texist.git"
 
+[features]
+case-fold = ["dep:caseless"]
+regex = ["dep:regex"]
+
 [dependencies]
+caseless = { version = "0.2.2", optional = true }
 memchr = "2"
+regex = { version = "1", optional = true }
 str_indices = "0.4"
+unicode-segmentation = "1"
 unyk = { version = "0.3.3", features = ["slab-array", "slab-pool", "small-vec", "rationals", "mem"]}
 
 [dev-dependencies]
@@ -43,8 +50,8 @@ name = "persistent_anchors"
 path = "examples/persistent_anchors.rs"
 
 [[example]]
-name = "anchor_pairs"
-path = "examples/anchor_pairs.rs"
+name = "anchor_ranges"
+path = "examples/anchor_ranges.rs"
 
 [[example]]
 name = "unicode_coordinates"

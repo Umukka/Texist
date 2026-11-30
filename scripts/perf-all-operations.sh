@@ -61,6 +61,12 @@ if [[ $selection == all || $selection == editor-session-rope-only ]]; then
       done
     done
   done
+  query_backends=(texist_rope_bst texist_adaptive_sumtree_rope texist_fixed_sumtree_rope texist_rope_fenwick)
+  for operation in text_queries snapshots; do
+    for backend in "${query_backends[@]}"; do
+      run_case editor-session-rope-only "$backend" "editor-session-rope-only/$operation/$backend"
+    done
+  done
 fi
 
 session_cases=(
@@ -102,5 +108,5 @@ fi
 
 if [[ $selection == all || $selection == editor-session-anchor-only ]]; then
   run_session_suite editor-session-anchor-only texist_anchor_bst texist_anchor_fenwick \
-    texist_adaptive_sumtree_anchor texist_fixed_sumtree_anchor editor_core
+    texist_adaptive_sumtree_anchor texist_fixed_sumtree_anchor texist_anchor_pool editor_core
 fi

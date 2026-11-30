@@ -16,10 +16,15 @@ use criterion::{
 use editor_core::LineIndex;
 use ropey::Rope;
 use texist::{
-    backends::{AdaptiveSumTreeRope2D, FixedSumTreeRope2D, RopeBst2D, RopeFenwick2D},
+    backends::{
+        AdaptiveSumTreeRope2D, FixedSumTreeRope2D, RopeBst2D, RopeFenwick2D,
+        SnapshotAdaptiveSumTreeRope2D, SnapshotFixedSumTreeRope2D, SnapshotRopeBst2D,
+        SnapshotRopeFenwick2D, TextSnapshot,
+    },
     model::{
         AbsolutePosition, BoundsSpan, CursorMutAt, EditText, EditTextCursor, LoadFromReader,
-        PositionSliceBatch, ReadTextSpan, TextCursor, TextEdit, TextEditBatch,
+        MatchSpan, Pattern, PositionSliceBatch, ReadTextSpan, TextCursor, TextEdit, TextEditBatch,
+        TextQuery,
         unit::{ByteUnit, CharUnit},
     },
 };
@@ -569,6 +574,159 @@ fn profile_document<B: Backend>(source: &str, case: &str, queries: &Queries) {
     );
 }
 
+const QUERY_REPETITIONS: usize = 4096;
+
+fn query_source() -> String {
+    "alpha needle🙂 omega\n".repeat(QUERY_REPETITIONS)
+}
+
+fn full_byte_span(text: &str) -> MatchSpan {
+    BoundsSpan::new(
+        ByteUnit::position(0),
+        ByteUnit::position(u32::try_from(text.len()).expect("fixture fits in u32")),
+    )
+}
+
+fn bench_text_queries<B: Backend + TextQuery>(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    source: &str,
+) {
+    let rope = B::new(source);
+    let span = full_byte_span(source);
+    let pattern = Pattern::exact("needle🙂");
+    assert_eq!(rope.count_matches(span.clone(), pattern), QUERY_REPETITIONS);
+    group.throughput(Throughput::Elements(QUERY_REPETITIONS as u64));
+    group.bench_function(BenchmarkId::from_parameter(B::NAME), |b| {
+        b.iter(|| black_box(rope.find_all(span.clone(), pattern)));
+    });
+}
+
+fn profile_text_queries<B: Backend + TextQuery>(source: &str) {
+    let span = full_byte_span(source);
+    let pattern = Pattern::exact("needle🙂");
+    memory::profile(
+        "editor-session-rope-only/text_queries",
+        B::NAME,
+        || B::new(source),
+        |rope| {
+            black_box(rope.find_all(span, pattern));
+        },
+    );
+}
+
+trait SnapshotBackend: Sized {
+    const NAME: &'static str;
+    fn new(text: &str) -> Self;
+    fn snapshot(&self) -> TextSnapshot;
+    fn replace_alpha(&mut self, at: u32);
+}
+
+macro_rules! snapshot_backend {
+    ($wrapper:ty, $name:literal) => {
+        impl SnapshotBackend for $wrapper {
+            const NAME: &'static str = $name;
+
+            fn new(text: &str) -> Self {
+                <$wrapper>::from_text(text)
+            }
+
+            fn snapshot(&self) -> TextSnapshot {
+                self.snapshot()
+            }
+
+            fn replace_alpha(&mut self, at: u32) {
+                EditText::<ByteUnit>::try_replace(
+                    self,
+                    ByteUnit::position(at),
+                    ByteUnit::offset(5),
+                    "bravo",
+                )
+                .expect("same-length snapshot benchmark edit");
+            }
+        }
+    };
+}
+
+snapshot_backend!(SnapshotRopeBst2D, "texist_rope_bst");
+snapshot_backend!(
+    SnapshotAdaptiveSumTreeRope2D,
+    "texist_adaptive_sumtree_rope"
+);
+snapshot_backend!(SnapshotFixedSumTreeRope2D, "texist_fixed_sumtree_rope");
+snapshot_backend!(SnapshotRopeFenwick2D, "texist_rope_fenwick");
+
+fn snapshot_read_ranges(source: &str) -> [Range<u32>; 3] {
+    let span_bytes = ("alpha needle🙂 omega\n".len() * 5) as u32;
+    let middle = (source.len() / 2 / span_bytes as usize * span_bytes as usize) as u32;
+    let end = source.len() as u32;
+    [
+        0..span_bytes,
+        middle..middle + span_bytes,
+        end - span_bytes..end,
+    ]
+}
+
+fn snapshot_operation<B: SnapshotBackend>(
+    model: &mut B,
+    out: &mut String,
+    at: u32,
+    reads: &[Range<u32>],
+) {
+    let snapshot = model.snapshot();
+    model.replace_alpha(at);
+    for range in reads {
+        out.clear();
+        snapshot.read_span_into(
+            BoundsSpan::new(
+                ByteUnit::position(range.start),
+                ByteUnit::position(range.end),
+            ),
+            out,
+        );
+        black_box(&*out);
+    }
+}
+
+fn bench_snapshots<B: SnapshotBackend>(group: &mut BenchmarkGroup<'_, WallTime>, source: &str) {
+    let reads = snapshot_read_ranges(source);
+    let line_bytes = "alpha needle🙂 omega\n".len() as u32;
+    let at = (source.len() / 2 / line_bytes as usize * line_bytes as usize) as u32;
+    let mut check = B::new(source);
+    let mut out = String::with_capacity(128);
+    snapshot_operation(&mut check, &mut out, at, &reads);
+    assert_eq!(out, source[reads[2].start as usize..reads[2].end as usize]);
+    group.bench_function(BenchmarkId::from_parameter(B::NAME), |b| {
+        b.iter_batched_ref(
+            || (B::new(source), String::with_capacity(128)),
+            |(model, out)| snapshot_operation(model, out, at, &reads),
+            BatchSize::PerIteration,
+        );
+    });
+}
+
+fn profile_snapshots<B: SnapshotBackend>(source: &str) {
+    let reads = snapshot_read_ranges(source);
+    let line_bytes = "alpha needle🙂 omega\n".len() as u32;
+    let at = (source.len() / 2 / line_bytes as usize * line_bytes as usize) as u32;
+    memory::profile(
+        "editor-session-rope-only/snapshots",
+        B::NAME,
+        || (B::new(source), String::with_capacity(128)),
+        |(model, out)| snapshot_operation(model, out, at, &reads),
+    );
+}
+
+macro_rules! run_snapshot_backends {
+    ([$($wrapper:ty),+], $bench:ident, $args:tt) => {
+        $(if backend_selected(<$wrapper as SnapshotBackend>::NAME) {
+            run_snapshot_backends!(@call $wrapper, $bench, $args);
+        })+
+    };
+    (@call $wrapper:ty, $bench:ident, ($($arg:expr),+)) => {
+        $bench::<$wrapper>($($arg),+)
+    };
+}
+
 fn bench_document(c: &mut Criterion, trace: &trace::Trace, case: &str, queries: &Queries) {
     let source = trace.text.as_str();
     let starts: Vec<_> = std::iter::once((0, 0))
@@ -693,6 +851,56 @@ fn main() {
         } else {
             bench_backends!(profile_document(&trace.text, case.name, &queries));
         }
+    }
+    let feature_source = query_source();
+    if let Some(criterion) = &mut criterion {
+        let mut group = criterion.benchmark_group("editor-session-rope-only/text_queries");
+        run_selected!(
+            [
+                RopeBst2D,
+                AdaptiveSumTreeRope2D,
+                FixedSumTreeRope2D,
+                RopeFenwick2D
+            ],
+            bench_text_queries,
+            (&mut group, &feature_source)
+        );
+        group.finish();
+
+        let mut group = criterion.benchmark_group("editor-session-rope-only/snapshots");
+        group.throughput(Throughput::Elements(3));
+        run_snapshot_backends!(
+            [
+                SnapshotRopeBst2D,
+                SnapshotAdaptiveSumTreeRope2D,
+                SnapshotFixedSumTreeRope2D,
+                SnapshotRopeFenwick2D
+            ],
+            bench_snapshots,
+            (&mut group, &feature_source)
+        );
+        group.finish();
+    } else {
+        run_selected!(
+            [
+                RopeBst2D,
+                AdaptiveSumTreeRope2D,
+                FixedSumTreeRope2D,
+                RopeFenwick2D
+            ],
+            profile_text_queries,
+            (&feature_source)
+        );
+        run_snapshot_backends!(
+            [
+                SnapshotRopeBst2D,
+                SnapshotAdaptiveSumTreeRope2D,
+                SnapshotFixedSumTreeRope2D,
+                SnapshotRopeFenwick2D
+            ],
+            profile_snapshots,
+            (&feature_source)
+        );
     }
     if let Some(mut criterion) = criterion {
         let paste = "let note = \"café🙂\";\n".repeat(16_384);

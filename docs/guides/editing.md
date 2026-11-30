@@ -59,6 +59,36 @@ Unicode scalar boundaries, and size before applying any edits. Removed
 strings follow input order, including the positions within each added batch.
 A backend storage limit can interrupt a commit.
 
+## Find and replace text
+
+Import `TextQuery` and use `Pattern::exact` to search a rope or text
+snapshot. Supply the search bounds as absolute UTF-8 byte positions. Matches
+can cross leaf boundaries. `matches` iterates lazily, `find_all` collects
+the non-overlapping matches, and `count_matches` counts them.
+`find_last` finds the rightmost match, which may overlap an earlier match.
+
+Enable `case-fold` and set `case_sensitive` to `false` for full Unicode
+case folding in literal search. For example, `STRASSE` matches `Straße`
+and returns its original byte span. Matches consume whole source scalars.
+Case folding preserves distinctions between normalization forms.
+
+Enable the Cargo feature `regex` and set `regex` to `true` for regular
+expressions. Case-insensitive regex uses the regex engine's case rules.
+Regex searches
+copy spans that cross chunks into a contiguous string. Anchors such as `^` and
+`$` see the selected span as the input, and match coordinates still refer
+to the document. A malformed regular expression panics. Zero-width matches
+are supported and can be used as insertion points in `replace_all`.
+
+Set `whole_word` to require Unicode word boundaries at both ends of a match.
+Boundaries are measured in the original document, including text outside
+the search span. Whole-word queries segment a contiguous view of the
+document and copy the text when it spans multiple chunks.
+
+On an editable rope, `replace_all` finds non-overlapping matches in the
+original document and applies them as one transaction with literal replacement
+text. The normal anchor rules apply.
+
 ## Coordinate with an external text buffer
 
 Use `AnchorFenwick` or `StructuralAnchorBst1D` to track byte positions without

@@ -21,7 +21,7 @@ mod transaction;
 pub mod unit;
 
 pub use batch::{
-    ExtentBatch, OffsetSpanBatch, PositionSliceBatch, SortedAbsolutePositionBatch, SpanSliceBatch,
+    ExtentBatch, PositionSliceBatch, SortedAbsolutePositionBatch, SpanSliceBatch,
     TextPositionBatch, TextSpanBatch,
 };
 pub use coordinates::{AbsolutePosition, TextOffset, TextPosition, TextSize};
@@ -40,10 +40,10 @@ pub use error::{
 pub use io::{LoadFromReader, WriteText};
 pub(crate) use lines::append_line_ranges;
 pub use lines::{LineEnd, LineStart, Point, Row, TextLineCount, TextLineIndex, VisitTextLines};
-pub use query::TextQuery;
+pub use query::{MatchSpan, Pattern, TextQuery};
 pub use read::{ReadTextPosition, ReadTextSpan, TextLength};
 pub use resolve::{PositionResolution, SpanResolution};
-pub use span::{BoundsSpan, Extent, OffsetSpan, TextSpan};
+pub use span::{BoundsSpan, Extent, TextSpan};
 pub(crate) use transaction::apply_text_transaction;
 pub use transaction::{TextTransaction, TextTransactionBuildError, TextTransactionBuilder};
 

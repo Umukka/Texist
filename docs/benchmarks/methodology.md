@@ -11,8 +11,10 @@ On Unix, the executable selects `/bin/sh` and can be launched from Bash,
 Zsh, Fish, Nushell, and other shells. You can also run
 `sh scripts/benchmark-ultimate.sh` directly.
 
-The runner stores timing and memory reports under the repository-level
-`benchmarks/`. It changes into the crate directory before invoking Cargo.
+The runner first builds the benchmarks with diagnostics on the terminal, then
+streams Criterion output to the terminal and saves it in timing and memory logs
+under the repository-level `benchmarks/`. It changes into the crate directory
+before invoking Cargo.
 Criterion writes samples, SVG plots, and HTML reports to its default
 `texist/target/criterion/` unless the target directory is configured.
 
@@ -43,6 +45,15 @@ with Crop or Xi Rope therefore include a difference in coordinate work.
 Edit measurements exclude rope construction, and each workload checks its
 results against a UTF-8 string.
 
+The rope-only suite also has a `text_queries` case over 4,096 repeated UTF-8
+lines. Each Texist rope counts and collects exact matches for `needle🙂` across
+the full document; match counts are checked before timing. A `snapshots` case
+measures capturing a text snapshot, replacing `alpha` with same-length `bravo`
+in the live rope, then reading three retained spans into a reused buffer.
+Snapshot setup is outside the timed region. These cases cover the BST,
+Adaptive SumTree, Fixed SumTree, and Fenwick Texist ropes, which expose the
+query and snapshot APIs.
+
 ```bash
 mkdir -p benchmarks && cargo bench --locked --manifest-path texist/Cargo.toml --bench editor-session-rope-only -- --noplot --color never > benchmarks/editor-session-rope-only-results.txt
 ```
@@ -65,9 +76,10 @@ The `editor-session-anchor-only` target uses the same case matrix, actions and
 scalar coordinates. All Texist lanes use 1D models. The BST uses sorted
 anchor creation and its structural batch edit API. The adaptive SumTree
 starts with leaves of up to 2,048 scalar positions. The fixed SumTree and
-Fenwick initialize slots of 1,024 scalar positions. Editor-core keeps sorted
-`TextAnchor` values and updates affected slices. All lanes receive edit
-lengths and precomputed viewport row starts.
+Fenwick initialize slots of 1,024 scalar positions. `AnchorPool1D` stores
+absolute positions in a slab and scans its live anchors on structural edits.
+Editor-core keeps sorted `TextAnchor` values and updates affected slices. All
+lanes receive edit lengths and precomputed viewport row starts.
 The replay keeps a line count from the trace and its edit deltas. The replay
 maintains anchors, tracks selection and fold state, resolves feature endpoints,
 and assembles viewport snapshots.
@@ -166,6 +178,7 @@ Use these backend IDs with `TEXIST_PERF_BACKEND` and the perf scripts.
 | Anchor-only | `texist_anchor_fenwick` | `AnchorFenwick1D` |
 | Anchor-only | `texist_adaptive_sumtree_anchor` | `AdaptiveSumTreeAnchor1D` |
 | Anchor-only | `texist_fixed_sumtree_anchor` | `FixedSumTreeAnchor1D` |
+| Anchor-only | `texist_anchor_pool` | `AnchorPool1D` |
 | Anchor-only | `editor_core` | editor-core anchors |
 | Rope-only | `texist_rope_bst` | `RopeBst2D` |
 | Rope-only | `texist_rope_fenwick` | `RopeFenwick2D` |

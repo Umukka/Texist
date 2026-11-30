@@ -1,4 +1,5 @@
 use texist::model::anchor::AnchorDeleteBehaviour;
+use texist::model::anchor::CreateAnchor;
 use texist::{
     backends::{
         AnchoredFixedSumTreeRope1D, FixedSumTreeAnchor1D, FixedSumTreeAnchor2D, FixedSumTreeRope2D,
@@ -6,9 +7,7 @@ use texist::{
     model::{
         BoundsSpan, EditText, LineStart, PositionSliceBatch, ReadTextSpan, Row, StructuralEdit,
         StructuralEditBatch, TextEdit, TextEditBatch, TextLineCount,
-        anchor::{
-            AnchorAffinity, PairAffinity, PositionResolution, SpanResolution, StructuralEditModel,
-        },
+        anchor::{AnchorAffinity, PositionResolution, SpanResolution, StructuralEditModel},
         unit::{ByteUnit, CharUnit, Utf16Unit},
     },
 };
@@ -112,7 +111,7 @@ fn fixed_structural_indexes_keep_affinity_and_apply_line_metadata() {
 }
 
 #[test]
-fn fixed_anchored_rope_handles_survive_splits_and_pairs_follow_deletions() {
+fn fixed_anchored_rope_handles_survive_splits_and_follow_deletions() {
     let mut rope = AnchoredFixedSumTreeRope1D::with_chunk_size("abcdwxyz", ByteUnit::size(4));
     let slots = rope.chunk_count();
     let seam = ByteUnit::position(4);
@@ -122,13 +121,18 @@ fn fixed_anchored_rope_handles_survive_splits_and_pairs_follow_deletions() {
     let right = rope
         .try_create_anchor(seam, AnchorAffinity::After, AnchorDeleteBehaviour::Destroy)
         .unwrap();
-    let pair = rope
-        .try_create_pair(
-            BoundsSpan::new(ByteUnit::position(3), ByteUnit::position(7)),
-            PairAffinity::Outer,
+    let endpoints = BoundsSpan::new(
+        rope.create_anchor(
+            ByteUnit::position(3),
+            AnchorAffinity::Before,
             AnchorDeleteBehaviour::Destroy,
-        )
-        .unwrap();
+        ),
+        rope.create_anchor(
+            ByteUnit::position(7),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        ),
+    );
 
     let inserted = "🙂".repeat(1400);
     rope.apply_edit(TextEdit::<_, ByteUnit>::insert(seam, &inserted));
@@ -147,7 +151,7 @@ fn fixed_anchored_rope_handles_survive_splits_and_pairs_follow_deletions() {
         "X",
     ));
     assert_eq!(removed, ["cd".into(), "ab".into()]);
-    assert!(rope.try_resolve_span(pair).is_err());
+    assert!(rope.try_resolve_span(endpoints).is_err());
     assert_eq!(
         rope.try_resolve_anchor(left),
         Err(texist::backends::AnchorFenwickEditError::InvalidHandle)

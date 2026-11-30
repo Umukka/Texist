@@ -1,8 +1,7 @@
 use super::{
     AbsolutePosition, AnchorCreationError, BatchAnchorCreationError, BoundsSpan, Extent,
-    ExtentBatch, InvalidHandle, OffsetSpan, OffsetSpanBatch, Point, PositionError,
-    PositionSliceBatch, Row, SortedAbsolutePositionBatch, SortedBatchError, TextEditBatch,
-    TextOffset, TextSize,
+    ExtentBatch, Point, PositionError, PositionSliceBatch, Row, SortedAbsolutePositionBatch,
+    SortedBatchError, TextEditBatch, TextOffset, TextSize,
 };
 use crate::model::anchor::AnchorDeleteBehaviour;
 use crate::{
@@ -10,9 +9,8 @@ use crate::{
     model::{
         EditText, ReadTextPosition, ReadTextSpan, VisitTextLines,
         anchor::{
-            AnchorAffinity, AnchorHandle, BatchCreateAnchors, BatchCreatePairs,
-            CoincidentAnchorAccess, CreateAnchor, CreatePair, DestroyAnchor, DestroyPair,
-            PairAffinity, PositionQuery, PositionResolution, SpanResolution, StructuralEditModel,
+            AnchorAffinity, AnchorHandle, BatchCreateAnchors, CoincidentAnchorAccess, CreateAnchor,
+            DestroyAnchor, PositionQuery, PositionResolution, StructuralEditModel,
         },
         unit::{ByteUnit, CharUnit, Utf16Unit},
     },
@@ -95,7 +93,6 @@ fn checked_anchor_batches_validate_buffers_and_report_completed_entries() {
     );
     let released = out[0];
     model.destroy_anchor(released);
-    assert_eq!(model.try_anchor_pair(released), Err(InvalidHandle));
     assert!(matches!(
         model.try_query_position_at(at(5)),
         Err(PositionError::OutOfBounds)
@@ -145,12 +142,8 @@ fn span_utilities_preserve_direction_until_normalized() {
     let offset = TextOffset::<CharUnit>::new;
     let extent = Extent::new(at(9), offset(i32::MIN));
     assert_eq!(extent.size(), TextSize::new(i32::MIN.unsigned_abs()));
-    assert_eq!(
-        OffsetSpan::from(extent),
-        OffsetSpan::new(at(9), offset(0), offset(i32::MIN))
-    );
-    let span = OffsetSpan::new(at(9), offset(i32::MIN), offset(i32::MAX));
-    assert_eq!(span.size(), TextSize::new(u32::MAX));
+    assert_eq!(extent.start(), at(9));
+    assert_eq!(extent.end(), extent);
 }
 
 #[test]
@@ -289,7 +282,7 @@ fn sorted_batches_convert_unicode_coordinates() {
     exercise!(Utf16Unit, [0, 1, 2, 2, 4, 5, 6]);
 }
 
-/// Shared-offset batches work both as positions and as owned pair spans.
+/// Batch positions can share an extent offset.
 #[test]
 fn extent_and_offset_batches_create_independent_owned_results() {
     let mut model = StructuralAnchorBst1D::with_size(TextSize::new(20));
@@ -320,27 +313,4 @@ fn extent_and_offset_batches_create_independent_owned_results() {
         let actual: AbsolutePosition<ByteUnit> = model.resolve_position(anchor);
         assert_eq!(actual.raw, expected);
     }
-    let first = model.create_pair(
-        BoundsSpan::new(bases[0], bases[0]),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
-    );
-    let offsets: OffsetSpanBatch<_, ByteUnit> = OffsetSpanBatch {
-        bases: PositionSliceBatch::new(&bases),
-        start: TextOffset::<ByteUnit>::new(-1),
-        end: TextOffset::new(3),
-    };
-    let mut pairs = [first; 2];
-    model.batch_create_pairs(
-        &offsets,
-        &mut pairs,
-        PairAffinity::Inner,
-        AnchorDeleteBehaviour::Destroy,
-    );
-    for (pair, (start, end)) in pairs.into_iter().zip([(3, 7), (11, 15)]) {
-        let actual: BoundsSpan<AbsolutePosition<ByteUnit>> = model.resolve_span(pair);
-        assert_eq!((actual.start.raw, actual.end.raw), (start, end));
-        model.destroy_pair(pair);
-    }
-    model.destroy_pair(first);
 }

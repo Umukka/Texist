@@ -1,40 +1,49 @@
 //! Concrete rope and anchor implementations of the shared model capabilities.
 
+mod anchor_pool;
 mod error;
 mod fenwick;
+mod query;
 mod relocate;
+mod snapshot;
 mod sumtree;
 mod text;
 
+pub use anchor_pool::{AnchorPool1D, AnchorPool2D, AnchorPoolAnchor, AnchorPoolCoincidentAnchors};
 pub use error::BackendEditError;
 pub use fenwick::anchor::{
     Anchor as AnchorFenwickAnchor, AnchorFenwick, AnchorFenwick1D, AnchorFenwick2D,
     AnchorFenwickChunk, AnchorFenwickChunk1D, AnchorFenwickChunk2D, AnchoredFixedSumTree,
     CoincidentAnchors as AnchorFenwickCoincidentAnchors, EditError as AnchorFenwickEditError,
-    FixedSumTreeAnchor1D, FixedSumTreeAnchor2D, Pair as AnchorFenwickAnchorPair,
+    FixedSumTreeAnchor1D, FixedSumTreeAnchor2D,
 };
 pub use fenwick::anchor::{
     Anchor as FixedSumTreeAnchor, CoincidentAnchors as FixedSumTreeCoincidentAnchors,
-    Pair as FixedSumTreeAnchorPair,
 };
 pub use fenwick::payloads::FenwickPayload;
 pub use fenwick::rope::{
     AnchoredFixedSumTreeRope, AnchoredFixedSumTreeRope1D, AnchoredFixedSumTreeRope2D,
     AnchoredRopeFenwick, AnchoredRopeFenwick1D, AnchoredRopeFenwick2D, FixedSumTreeRope,
-    FixedSumTreeRope1D, FixedSumTreeRope2D, RopeFenwick, RopeFenwick1D, RopeFenwick2D,
-    RopeFenwickChunk, SlotRopeCursor,
+    FixedSumTreeRope1D, FixedSumTreeRope2D, FixedSumTreeSnapshot2D, RopeFenwick, RopeFenwick1D,
+    RopeFenwick2D, RopeFenwickChunk, SlotRopeCursor, SnapshotFixedSumTreeRope2D,
 };
 pub use fenwick::slots::SlotSummary as FixedSumTreeChunkSummary;
+pub use snapshot::{
+    SnapshotAdaptiveSumTreeRope1D, SnapshotAdaptiveSumTreeRope2D,
+    SnapshotAnchoredAdaptiveSumTreeRope1D, SnapshotAnchoredAdaptiveSumTreeRope2D,
+    SnapshotAnchoredFixedSumTreeRope1D, SnapshotAnchoredFixedSumTreeRope2D,
+    SnapshotAnchoredRopeFenwick1D, SnapshotAnchoredRopeFenwick2D, SnapshotFixedSumTreeRope1D,
+    SnapshotRopeBst1D, SnapshotRopeBst2D, SnapshotRopeFenwick1D, SnapshotRopeFenwick2D,
+    TextSnapshot,
+};
 pub use sumtree::anchor::{
     AdaptiveSumTreeAnchor1D, Anchor as SumTreeAnchor, AnchoredAdaptiveSumTree,
     AnchoredAdaptiveSumTreeRope, AnchoredAdaptiveSumTreeRope1D, AnchoredAdaptiveSumTreeRope2D,
     CoincidentAnchors as SumTreeCoincidentAnchors,
-    MAX_LEAF_BYTES as ANCHORED_SUMTREE_MAX_LEAF_BYTES, Pair as SumTreeAnchorPair,
-    SumTreeAnchorSegment,
+    MAX_LEAF_BYTES as ANCHORED_SUMTREE_MAX_LEAF_BYTES, SumTreeAnchorSegment,
 };
 pub use sumtree::bst::anchor::{
     Anchor as BstAnchor, AnchorBst, CoincidentAnchors as BstCoincidentAnchors,
-    Pair as BstAnchorPair,
     structural::{
         StructuralAnchorBst1D, StructuralAnchorBst2D, StructuralSegment1D, StructuralSegment2D,
         StructuralSegmentSummary1D, StructuralSegmentSummary2D,

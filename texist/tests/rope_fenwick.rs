@@ -1,4 +1,5 @@
 use texist::model::anchor::AnchorDeleteBehaviour;
+use texist::model::anchor::CreateAnchor;
 use texist::{
     backends::{
         AnchorFenwickEditError, AnchoredRopeFenwick1D, AnchoredRopeFenwick2D, RopeFenwickChunk,
@@ -7,10 +8,7 @@ use texist::{
         AbsolutePosition, BatchTextEditError, BoundsSpan, EditText, LoadFromReader, Point,
         PositionSliceBatch, ReadTextPosition, ReadTextSpan, ReplaceTextError, Row, TextEdit,
         TextEditBatch, TextLineCount, TextLineIndex, VisitTextLines, WriteText,
-        anchor::{
-            AnchorAffinity, CoincidentAnchorAccess, PairAffinity, PositionResolution,
-            SpanResolution,
-        },
+        anchor::{AnchorAffinity, CoincidentAnchorAccess, PositionResolution, SpanResolution},
         unit::{ByteUnit, CharUnit, Utf16Unit},
     },
 };
@@ -52,10 +50,10 @@ fn text_chunks_keep_anchors_at_unicode_seams() {
         .unwrap();
     let group = rope.coincident_anchors_of(origin);
     assert!(
-        rope.try_create_pair(
-            BoundsSpan::new(ByteUnit::position(0), ByteUnit::position(2)),
-            PairAffinity::Outer,
-            AnchorDeleteBehaviour::Destroy,
+        rope.try_create_anchor(
+            ByteUnit::position(2),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy
         )
         .is_err()
     );
@@ -117,17 +115,22 @@ fn snapshot_batches_return_removed_text_in_input_order() {
 }
 
 #[test]
-fn cross_chunk_replacement_updates_lines_and_pairs() {
+fn cross_chunk_replacement_updates_lines_and_anchors() {
     let mut rope = AnchoredRopeFenwick2D::from_chunks(
         ["a\n", "🙂\n", "b\n"].map(|text| RopeFenwickChunk::from(text.to_owned())),
     );
-    let pair = rope
-        .try_create_pair(
-            BoundsSpan::new(ByteUnit::position(2), ByteUnit::position(8)),
-            PairAffinity::Outer,
+    let endpoints = BoundsSpan::new(
+        rope.create_anchor(
+            ByteUnit::position(2),
+            AnchorAffinity::Before,
             AnchorDeleteBehaviour::Destroy,
-        )
-        .unwrap();
+        ),
+        rope.create_anchor(
+            ByteUnit::position(8),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        ),
+    );
     let removed = rope
         .try_apply_edit(TextEdit::replace(
             CharUnit::position(5),
@@ -136,7 +139,7 @@ fn cross_chunk_replacement_updates_lines_and_pairs() {
         ))
         .unwrap();
     assert_eq!(&*removed, "\n🙂\nb");
-    assert!(rope.try_resolve_span(pair).is_err());
+    assert!(rope.try_resolve_span(endpoints).is_err());
     assert_eq!(rope.line_count(), 3);
     let mut viewport = String::from("prefix");
     let mut ranges = Vec::new();

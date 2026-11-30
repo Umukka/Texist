@@ -217,6 +217,18 @@ impl<T: Segment> AdaptiveSumTree<T> {
         }
     }
 
+    /// Borrow leaves starting at the leaf selected by an in-bounds coordinate.
+    pub(crate) fn leaves_from(
+        &self,
+        position: u32,
+        measure: impl Fn(&T::Summary) -> u32,
+    ) -> (u32, impl Iterator<Item = &T>) {
+        let (leaf, base) = self.locate_in_bounds(position, true, measure);
+        let leaves = std::iter::successors(Some(leaf), |&leaf| self.next_leaf(leaf))
+            .map(|leaf| self.get(leaf));
+        (base, leaves)
+    }
+
     fn next_leaf(&self, leaf: LeafIndex) -> Option<LeafIndex> {
         let mut node = leaf.0;
         while !node.is_left() {

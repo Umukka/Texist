@@ -13,8 +13,8 @@ use crate::{
     },
     model::{
         AbsolutePosition, LoadFromReader, Point, PositionError, ReadTextPosition, ReadTextSpan,
-        Row, TextLineCount, TextLineIndex, TextSpan, VisitTextLines, WriteText,
-        anchor::PositionResolution, unit::TextUnit,
+        Row, TextLineCount, TextLineIndex, VisitTextLines, WriteText, anchor::PositionResolution,
+        unit::TextUnit,
     },
     sumtree::{AdaptiveSumTree, SizeIn},
 };
@@ -154,7 +154,7 @@ where
     }
 }
 
-impl<R: RopeRows, S: TextSpan> ReadTextSpan<S> for AnchoredAdaptiveSumTreeRope<R>
+impl<R: RopeRows, S> ReadTextSpan<S> for AnchoredAdaptiveSumTreeRope<R>
 where
     AdaptiveSumTree<Leaf<SumTreeSegment<R>>>: ReadTextSpan<S>,
 {
@@ -168,5 +168,18 @@ where
 
     fn read_span_into(&self, span: S, out: &mut String) {
         self.tree.read_span_into(span, out);
+    }
+}
+
+impl<R: RopeRows> crate::backends::query::QueryChunks for AnchoredAdaptiveSumTreeRope<R> {
+    fn query_chunks(&self, start: u32) -> impl Iterator<Item = &str> {
+        use crate::model::unit::ByteUnit;
+
+        assert!(
+            start <= self.size_in::<ByteUnit>().raw,
+            "search bound is out of bounds"
+        );
+        let (base, leaves) = self.tree.leaves_from(start, crate::sumtree::Summary::size);
+        crate::backends::query::clip_first(leaves.map(AsRef::as_ref), start - base)
     }
 }

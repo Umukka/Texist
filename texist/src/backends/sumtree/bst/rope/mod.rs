@@ -6,14 +6,12 @@
 //! Splits use byte boundaries; typed positions select their resolution units.
 
 use crate::{
-    backends::{
-        AnchorBst, BackendEditError as EditError, BstAnchor as Anchor, BstAnchorPair as Pair,
-    },
+    backends::{AnchorBst, BackendEditError as EditError, BstAnchor as Anchor},
     model::{
         AbsolutePosition, BatchTextEditError, BoundsSpan, Extent, LineEnd, LineStart,
-        LoadFromReader, OffsetSpan, Point, PositionError, ReadTextPosition, ReadTextSpan,
-        ReplaceTextError, Row, TextEdit, TextEditBatch, TextLineCount, TextLineIndex, TextOffset,
-        TextPosition, TextPositionBatch, VisitTextLines, WriteText,
+        LoadFromReader, Point, PositionError, ReadTextPosition, ReadTextSpan, ReplaceTextError,
+        Row, TextEdit, TextEditBatch, TextLineCount, TextLineIndex, TextOffset, TextPosition,
+        TextPositionBatch, VisitTextLines, WriteText,
         anchor::{PositionResolution, SpanResolution},
         unit::{ByteUnit, TextUnit},
     },
@@ -29,7 +27,7 @@ pub(in crate::backends) mod segment;
 mod test;
 
 #[cfg(test)]
-use crate::model::{TextSpan, TextSpanBatch};
+use crate::model::TextSpanBatch;
 use segment::{RopeSegment1D, RopeSegment2D};
 
 /// An anchor-aware BST rope with byte, scalar, and UTF-16 summaries and 1,024-byte leaves.
@@ -42,6 +40,15 @@ pub type RopeBst2D = AnchorBst<RopeSegment2D, 1024>;
 /// Generate text-edit adapters for the 1D and 2D rope aliases.
 macro_rules! rope_edits {
     ($segment:ty) => {
+        impl<const MAX_WEIGHT: u32> crate::backends::query::QueryChunks
+            for AnchorBst<$segment, MAX_WEIGHT>
+        {
+            fn query_chunks(&self, start: u32) -> impl Iterator<Item = &str> {
+                let (base, leaves) = self.bst().segments_from_byte(start);
+                crate::backends::query::clip_first(leaves.map(<$segment>::as_str), start - base)
+            }
+        }
+
         impl<U: TextUnit, const MAX_WEIGHT: u32> crate::model::EditText<U>
             for AnchorBst<$segment, MAX_WEIGHT>
         where
@@ -290,10 +297,9 @@ macro_rules! rope_edits {
             }
 
             /// Delete normalized bounds, destroying included anchors and their
-            /// owning pairs according to the shared deletion semantics.
             #[cfg(test)]
             #[allow(dead_code)]
-            pub(crate) fn delete_or_panic<U: TextUnit, T: TextSpan>(&mut self, span: T)
+            pub(crate) fn delete_or_panic<U: TextUnit, T>(&mut self, span: T)
             where
                 Self: SpanResolution<T, U>,
                 <$segment as Segment>::Summary: SizeIn<U>,
@@ -304,7 +310,7 @@ macro_rules! rope_edits {
             /// Resolve both endpoints before mutation and replace normalized bounds using the shared edit implementation.
             #[cfg(test)]
             #[allow(dead_code)]
-            pub(crate) fn replace_or_panic<U: TextUnit, T: TextSpan>(
+            pub(crate) fn replace_or_panic<U: TextUnit, T>(
                 &mut self,
                 span: T,
                 text: impl Into<String>,
@@ -711,9 +717,7 @@ macro_rules! rope_reads {
         rope_span_read!($segment, [P: TextPosition + Into<Anchor>] BoundsSpan<P>, ByteUnit);
         rope_span_read!($segment, [U: TextUnit] BoundsSpan<AbsolutePosition<U>>, U);
         rope_span_read!($segment, [P: TextPosition, U: TextUnit] BoundsSpan<Extent<P, U>>, U);
-        rope_span_read!($segment, [P: TextPosition, U: TextUnit] OffsetSpan<P, U>, U);
         rope_span_read!($segment, [P: TextPosition, U: TextUnit] Extent<P, U>, U);
-        rope_span_read!($segment, [] Pair, ByteUnit);
 
         impl<const MAX_WEIGHT: u32> AnchorBst<$segment, MAX_WEIGHT> {
             fn append_resolved_span<U: TextUnit>(

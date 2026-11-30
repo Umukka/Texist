@@ -449,19 +449,8 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
     }
 
     fn release_removed(&mut self, removed: Vec<Anchor>) {
-        // Remove all selected entries first. A pair's other endpoint may
-        // already have been removed by this edit or moved to a new leaf.
-        let mut removed_pairs = Vec::new();
         for anchor in removed {
-            if let Some(pair) = self.anchors.take_strict(anchor.0.get()).pair {
-                removed_pairs.push(pair);
-            }
-        }
-        for pair in removed_pairs {
-            if let Some(span) = self.pairs.take(pair.0.get()) {
-                self.remove_anchor(span.start);
-                self.remove_anchor(span.end);
-            }
+            self.anchors.release_strict(anchor.0.get());
         }
     }
 }

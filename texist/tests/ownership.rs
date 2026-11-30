@@ -4,12 +4,8 @@ use std::{cell::Cell, rc::Rc};
 use texist::model::anchor::AnchorDeleteBehaviour;
 use texist::{
     backends::{AnchorBst, BstAnchor as Anchor},
-    model::{
-        BoundsSpan,
-        anchor::{
-            AnchorAffinity, AnchorHandle, CoincidentAnchorAccess, CreateAnchor, CreatePair,
-            DestroyAnchor, DestroyPair, PairAffinity, PairAnchors,
-        },
+    model::anchor::{
+        AnchorAffinity, AnchorHandle, CoincidentAnchorAccess, CreateAnchor, DestroyAnchor,
     },
     sumtree::{Segment, Summary, bst::TextSegment},
 };
@@ -88,9 +84,9 @@ fn copy_anchor<S: TextSegment>(model: &mut AnchorBst<S>, source: Anchor) -> Anch
     )
 }
 
-/// Sentinel creation, anchor copying, and pair ownership work with canonical-only segments.
+/// Sentinel creation and anchor copying work with canonical-only segments.
 #[test]
-fn anchor_and_pair_creation_need_no_unit_capabilities() {
+fn anchor_creation_need_no_unit_capabilities() {
     let drops: Vec<_> = (0..12).map(|_| Rc::new(Cell::new(0))).collect();
     {
         let segment = UnitlessSegment(drops.iter().map(|count| Token(Rc::clone(count))).collect());
@@ -110,20 +106,9 @@ fn anchor_and_pair_creation_need_no_unit_capabilities() {
             model.coincident_anchors_of(start),
             model.coincident_anchors_of(copied)
         );
-        let pair = model.create_pair(
-            BoundsSpan::new(start, end),
-            PairAffinity::Inner,
-            AnchorDeleteBehaviour::Destroy,
-        );
-        let endpoints = model.pair_anchors(pair);
-        assert_eq!(model.anchor_pair(endpoints.start), Some(pair));
-        let pair_copy =
-            model.create_pair(pair, PairAffinity::Outer, AnchorDeleteBehaviour::Destroy);
         model.destroy_anchor(start);
         model.destroy_anchor(copied);
         model.destroy_anchor(end);
-        model.destroy_pair(pair);
-        model.destroy_pair(pair_copy);
         assert!(
             drops.iter().all(|count| count.get() == 0),
             "cut removal must preserve leaf content"

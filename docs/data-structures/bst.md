@@ -78,14 +78,11 @@ well-defined.
    summary is the ordered composition of its children's summaries.
 4. **Derived prefix.** The prefix describes all content before a subtree.
    It is derived from local summaries. The root has the empty prefix.
-5. **Height.** A leaf has height zero. An internal node's height is one plus
-   the larger child height. Texist also uses this distinction to select the
-   active arm of the node's storage union.
-6. **Identity.** Every internal node corresponds to one allocated boundary
+5. **Identity.** Every internal node corresponds to one allocated boundary
    entry, and that entry points back to the node. Counts from 1 through 65,534
    identify live boundaries. `u16::MAX` identifies a storage cut, which anchor
    queries skip. Zero identifies a released cut pending deletion repair.
-7. **Leaf weight.** Each leaf has at most `MAX_WEIGHT` canonical bytes. The
+6. **Leaf weight.** Each leaf has at most `MAX_WEIGHT` canonical bytes. The
    structural anchor BSTs use `u32::MAX`; both rope aliases use 1,024 bytes.
    Construction and edits plan valid split offsets for oversized leaves and
    build a complete subtree from the resulting pieces. Final release keeps a
@@ -162,8 +159,8 @@ floor(i / 2). Removing the leading 1 from the binary index gives the path
 from the root, with 0 for left and 1 for right. An index alone does not prove
 that its slot is occupied.
 
-A node stores the local summary, height, and either an owned segment or a
-boundary handle. The separate slab pool maps each boundary handle to its
+A node stores the local summary and a tagged enum containing either an owned
+segment for a leaf or a boundary handle for an internal node. The separate slab pool maps each boundary handle to its
 current index and reference count. To resolve a cut, derive the prefix before
 the boundary node's right child. For index i, the contributor is
 `(i >> i.trailing_zeros()) - 1`. A zero result denotes an empty prefix.
@@ -222,12 +219,7 @@ Range traversal prunes subtrees outside the span. A fully included leaf can
 be visited using its byte length. Only partial leaf endpoints need conversion
 from the input coordinate unit.
 
-For a narrow contained-pair query, a pair must have an endpoint in the
-half-open window. The anchor layer walks the cuts in that window, checks
-the opposite endpoint, and emits each qualifying pair once. Small registries
-and whole-document containment use the pair pool's built-in iterator.
-Enclosing queries can find pairs whose endpoints both lie outside the
-window, so those queries still scan the live pair entries.
+
 
 ### 5.1 Relative navigation and boundary cursors
 
@@ -283,8 +275,7 @@ at a segment endpoint can produce an empty child.
 If the leaf prefix was P and the split yields a and b, the child prefixes
 are P and P ⊕ summary(a). The former leaf's local summary is also the new
 internal summary. Ancestor content and prefixes stay valid because the
-sequence and the subtree's extent did not change. Ancestor heights are
-refreshed until there is no further change.
+sequence and the subtree's extent did not change.
 
 ### 6.2 Sorted batch
 
@@ -323,7 +314,7 @@ Dropping just a leaf would leave a one-child node.
 Let A be the cut being removed. Let E be the rightmost leaf of A's left
 subtree and F be the leftmost leaf of its right subtree. These are the only
 two leaves adjacent to A. Merge E and F in that order and store the result
-at F's slot. Refresh local summaries and heights from F up to, but excluding,
+at F's slot. Refresh local summaries from F up to, but excluding,
 A. The earlier prefix follows from the resulting tree shape.
 
 - If E was A's immediate left child, there are no cuts remaining on that
@@ -426,9 +417,7 @@ It identifies any existing cuts and validates leaf-local byte boundaries
 before the anchor model removes any owners.
 
 AnchorBst first selects interior anchors, `After` anchors at a, and `Before`
-anchors at b. Selecting either endpoint of a pair destroys the pair and both
-of its anchors, so an unrelated cut outside the deletion can also lose its
-final reference. The model defers structural repair when it releases these
+anchors at b. The model defers structural repair when it releases their
 references. Surviving edge anchors share one cut at the post-deletion seam;
 their individual affinities remain intact.
 
@@ -457,8 +446,7 @@ tree's prefixes follow from its repaired local summaries.
 For example, suppose bytes [3, 7) are deleted. An `After` anchor at 3, any
 anchor at 5, and a `Before` anchor at 7 are selected. A surviving `Before`
 anchor at 3 and `After` anchor at 7 share the seam at 3 after the edit. A
-surviving anchor at 9 resolves to 5. A selected pair can invalidate an
-otherwise outside endpoint through the ownership rule above.
+surviving anchor at 9 resolves to 5.
 
 ### 8.3 Replacement and snapshot batches
 
@@ -481,10 +469,9 @@ summaries along edited paths, and shares the refresh of common ancestors.
 Unedited subtrees keep their local summaries.
 
 Mixed batches still proceed from right to left. Edits that can move or remove
-cuts apply affinity and pair ownership rules individually. Between those
+cuts apply anchor affinity and deletion rules individually. Between those
 edits, leaf-local runs share planning and ancestor refreshes. Each run is
-discovered against the current topology because removing a pair can also
-remove a distant cut.
+discovered against the current topology after any cuts have moved.
 
 ### 8.4 Anchor affinity and typed positions
 
@@ -498,13 +485,11 @@ tree insertion only needs the selected branch.
 The model's position and span types describe how to derive coordinates.
 An absolute position is already resolved. An anchor resolves through its
 current cut. An extent used as a position adds one displacement to a base.
-Used as a span it denotes the base and displaced endpoint. An offset span
-resolves its base once and adds both offsets. A bounds span resolves its two
-endpoints. Span resolution preserves endpoint direction. Span size can
-come directly from the displacement for an extent or from the difference
-between offsets for an offset span. Neither calculation needs the base
-coordinate. Anchor-relative creation can use the focus directly instead of
-starting another absolute descent.
+Used as a span it denotes the base and displaced endpoint. Its size follows
+from the displacement alone. A bounds span resolves its two endpoints,
+which can each be an extent. Span resolution preserves endpoint direction.
+Anchor-relative creation can use the focus directly to avoid another
+absolute descent.
 
 ## 9. Cost model and implementation limits
 
@@ -521,7 +506,7 @@ summary clone and composition, and callbacks when they are material.
 | Absolute descent or line-break selection | O(h + 1) node visits, plus leaf-specific work where applicable. |
 | Neighbor query | A search plus neighbor walks. The walks may cross coincident cuts and storage cuts. |
 | Relative search | One focus lookup and O(V) for the search. Numeric distance alone does not bound the number of visited nodes. |
-| Single subdivision | A search, at most one split, up to O(h + 1) height work, and any storage growth G. |
+| Single subdivision | A search, at most one split, and any storage growth G. |
 | Sorted subdivision | Shared traversal through existing cuts, one new internal node per distinct new cut, one output per request, and growth G. |
 | Final release | Fringe walks and, if the leaves fit together, a segment merge, ancestor repair, and relocation. |
 | Insertion and range deletion | O(V + A + R) for node visits, summary writes, and relocation, counting repeat work and cleanup visits. Model ownership work is additional. A leaf-local insertion refreshes at most O(h + 1) nodes. |
@@ -538,8 +523,7 @@ Practical memory limits can be reached much earlier. A new split must be
 able to represent and allocate both child indices.
 
 Coordinates and summary sizes have finite integer representations.
-A boundary can hold at most 65,534 simultaneous references, counting both
-standalone anchors and pair endpoints. Single and batch acquisitions check
+A boundary can hold at most 65,534 simultaneous anchor references. Single and batch acquisitions check
 that limit. Checked operations on the concrete BST, anchor, and rope types
 return `EditError` for invalid positions, full reference counts, and other
 input errors. The model traits retain their existing signatures. Checked
@@ -550,13 +534,14 @@ a structural limit, edits to its right may already have been applied.
 Custom segment and summary implementations can still panic. If a caller
 catches a panic from a mutation in an unwind build, it should discard the
 affected tree and its handles. Unwind builds check node and pool accesses
-and node variants wherever an interrupted mutation could have invalidated
-them. Builds with `panic = "abort"` can use the internal unchecked paths.
+wherever an interrupted mutation could have invalidated them. Builds with
+`panic = "abort"` can use internal unchecked slab accesses. The node enum
+controls segment ownership in both builds.
 
 ## 10. Validation and empirical scope
 
 The BST tests in [`src/sumtree/bst.rs`](../../texist/src/sumtree/bst.rs) include a recursive
-invariant checker for heights, subtree summaries, prefix sizes, boundary
+invariant checker for subtree summaries, prefix sizes, boundary
 locations, and in-order cut coordinates. The integration tests under
 [`tests/`](../../texist/tests/) exercise the model and rope behavior, including
 ownership and segment lifetime. These checks exercise implementation

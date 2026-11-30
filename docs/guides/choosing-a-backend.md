@@ -9,7 +9,7 @@ also needs handles for carets, diagnostics, folds, or ranges.
 | --- | --- |
 | Text only | `AdaptiveSumTreeRope1D/2D`, `FixedSumTreeRope1D/2D`, `RopeFenwick1D/2D` |
 | Text and persistent anchors | `RopeBst1D/2D`, `AnchoredAdaptiveSumTreeRope1D/2D`, `AnchoredFixedSumTreeRope1D/2D`, `AnchoredRopeFenwick1D/2D` |
-| Byte anchors over external text | `StructuralAnchorBst1D/2D`, `AdaptiveSumTreeAnchor1D`, `FixedSumTreeAnchor1D/2D`, `AnchorFenwick1D/2D` |
+| Byte anchors over external text | `AnchorPool1D/2D`, `StructuralAnchorBst1D/2D`, `AdaptiveSumTreeAnchor1D`, `FixedSumTreeAnchor1D/2D`, `AnchorFenwick1D/2D` |
 
 Use a 2D alias for row or line queries. Text ropes support byte, Unicode scalar,
 and UTF-16 offsets in both dimensions. External-text anchor models use byte

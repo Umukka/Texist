@@ -2,8 +2,11 @@
 
 use super::{AbsolutePosition, TextOffset, TextPosition, TextSize, unit::TextUnit};
 
-/// A span representation.
+/// A representation of a text range.
 pub trait TextSpan: Clone + Eq {}
+
+impl<P: TextPosition> TextSpan for BoundsSpan<P> {}
+impl<P: TextPosition, U: TextUnit> TextSpan for Extent<P, U> {}
 
 /// Two positions of the same representation.
 ///
@@ -54,56 +57,6 @@ impl<P: TextPosition> BoundsSpan<P> {
     }
 }
 
-impl<P: TextPosition> TextSpan for BoundsSpan<P> {}
-
-/// Two signed offsets from one common base position.
-///
-/// Resolution evaluates the base once, then adds start and end independently.
-/// Its length depends only on the offsets, not on the base's document location.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OffsetSpan<P: TextPosition, U: TextUnit> {
-    /// The one position resolved before either displacement is added.
-    pub base: P,
-    /// Signed displacement from base to the first endpoint.
-    pub start: TextOffset<U>,
-    /// Signed displacement from base to the second endpoint.
-    pub end: TextOffset<U>,
-}
-
-impl<P: TextPosition, U: TextUnit> OffsetSpan<P, U> {
-    /// Store one base and two independent signed offsets without resolving the base.
-    #[inline]
-    pub const fn new(base: P, start: TextOffset<U>, end: TextOffset<U>) -> Self {
-        Self { base, start, end }
-    }
-
-    /// Return the unsigned endpoint distance in U without resolving any base position.
-    #[inline]
-    pub const fn size(&self) -> TextSize<U> {
-        TextSize::new(self.start.raw.abs_diff(self.end.raw))
-    }
-
-    /// Return the start as an extent from a cloned base.
-    #[inline]
-    pub fn start(&self) -> Extent<P, U> {
-        Extent {
-            base: self.base.clone(),
-            offset: self.start,
-        }
-    }
-
-    /// Return the end as an extent from a cloned base.
-    #[inline]
-    pub fn end(&self) -> Extent<P, U> {
-        Extent {
-            base: self.base.clone(),
-            offset: self.end,
-        }
-    }
-}
-
-impl<P: TextPosition, U: TextUnit> TextSpan for OffsetSpan<P, U> {}
-
 /// A signed offset from a base, usable as both a position and a span.
 ///
 /// As a span its endpoints are the base and the displaced position. Resolution
@@ -117,8 +70,6 @@ pub struct Extent<P: TextPosition, U: TextUnit> {
 }
 
 impl<P: TextPosition, U: TextUnit> TextPosition for Extent<P, U> {}
-
-impl<P: TextPosition, U: TextUnit> TextSpan for Extent<P, U> {}
 
 impl<P: TextPosition, U: TextUnit> Extent<P, U> {
     /// Construct a displacement from a base position without resolving it.
@@ -143,13 +94,5 @@ impl<P: TextPosition, U: TextUnit> Extent<P, U> {
     #[inline]
     pub fn end(&self) -> Self {
         self.clone()
-    }
-}
-
-impl<P: TextPosition, U: TextUnit> From<Extent<P, U>> for OffsetSpan<P, U> {
-    /// Keep the base and express the extent as a span from zero to its displacement.
-    #[inline]
-    fn from(extent: Extent<P, U>) -> Self {
-        Self::new(extent.base, TextOffset::new(0), extent.offset)
     }
 }

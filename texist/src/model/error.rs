@@ -57,12 +57,10 @@ error_enum! {
     DestroyAnchorError {
         /// The supplied anchor has no live entry.
         InvalidHandle => "invalid anchor handle",
-        /// The anchor must be destroyed through its owning pair.
-        PairOwnedAnchor => "destroy the pair to release its endpoint",
     }
 }
 
-/// Creating an anchor or owned pair failed.
+/// Creating an anchor failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnchorCreationError {
     /// The input position, span, or handle could not be resolved.
@@ -100,7 +98,7 @@ impl fmt::Display for AnchorCreationError {
 
 impl std::error::Error for AnchorCreationError {}
 
-/// Creating anchors or pairs in a caller-supplied buffer failed.
+/// Creating anchors in a caller-supplied buffer failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchAnchorCreationError {
     /// The output buffer cannot hold all batch members.

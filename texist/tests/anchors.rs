@@ -1,4 +1,4 @@
-//! Anchor identity, independent affinity, pair ownership, and query contracts.
+//! Anchor identity, independent affinity, and query contracts.
 
 use std::{
     collections::HashSet,
@@ -7,16 +7,14 @@ use std::{
 use texist::model::anchor::AnchorDeleteBehaviour;
 use texist::{
     backends::{
-        BstAnchor as Anchor, BstAnchorPair as Pair, StructuralAnchorBst1D, StructuralAnchorBst2D,
-        StructuralSegment2D,
+        BstAnchor as Anchor, StructuralAnchorBst1D, StructuralAnchorBst2D, StructuralSegment2D,
     },
     model::{
-        AbsolutePosition, BatchStructuralOffsetEditError, BoundsSpan, Extent, OffsetSpan, Point,
+        AbsolutePosition, BatchStructuralOffsetEditError, BoundsSpan, Extent, Point,
         PositionSliceBatch, Row, SpanSliceBatch, TextEdit, TextEditBatch, TextOffset, TextSize,
         anchor::{
-            AnchorAffinity, AnchorHandle, CoincidentAnchorAccess, CreateAnchor, CreatePair,
-            DestroyAnchor, DestroyPair, PairAffinity, PairAnchors, PositionOperations,
-            PositionQuery, PositionQueryResult, PositionResolution, SpanOperations, SpanQuery,
+            AnchorAffinity, AnchorHandle, CoincidentAnchorAccess, CreateAnchor, DestroyAnchor,
+            PositionOperations, PositionQuery, PositionResolution, SpanOperations, SpanQuery,
             SpanResolution, StructuralEditModel,
         },
         unit::ByteUnit,
@@ -39,19 +37,8 @@ fn resolve(model: &StructuralAnchorBst1D, anchor: Anchor) -> u32 {
         .raw
 }
 
-/// Independent pair state preserves endpoint roles even if insertion reverses an empty pair.
-struct ExpectedPair {
-    handle: Pair,
-    start: Anchor,
-    end: Anchor,
-    first: u32,
-    last: u32,
-    affinities: (AnchorAffinity, AnchorAffinity),
-}
-
-/// Replay pair ownership and edge affinity through insertion, deletion, replacement, and explicit destruction.
 #[test]
-fn deterministic_pair_lifecycle_matches_numeric_reference() {
+fn deterministic_anchor_lifecycle_matches_numeric_reference() {
     for seed in [5_u64, 31, 0x1234_abcd] {
         let mut state = seed;
         let mut next = |limit: u32| {
@@ -59,106 +46,62 @@ fn deterministic_pair_lifecycle_matches_numeric_reference() {
             ((state >> 32) % u64::from(limit)) as u32
         };
         let mut model = StructuralAnchorBst1D::with_size(TextSize::new(24));
-        let mut pairs: Vec<ExpectedPair> = Vec::new();
+        let mut anchors = Vec::new();
         let mut size = 24;
         for step in 0..300 {
             let a = next(size + 1);
             let b = next(size + 1);
             let (start, end) = (a.min(b), a.max(b));
             match next(5) {
-                0 if pairs.len() < 10 => {
+                0 if anchors.len() < 20 => {
                     let affinity = if next(2) == 0 {
-                        PairAffinity::Inner
+                        AnchorAffinity::Before
                     } else {
-                        PairAffinity::Outer
+                        AnchorAffinity::After
                     };
-                    let handle = model.create_pair(
-                        span(start, end),
-                        affinity,
-                        AnchorDeleteBehaviour::Destroy,
-                    );
-                    let anchors = model.pair_anchors(handle);
-                    pairs.push(ExpectedPair {
-                        handle,
-                        start: anchors.start,
-                        end: anchors.end,
-                        first: start,
-                        last: end,
-                        affinities: affinity.anchors(),
-                    });
+                    let anchor =
+                        model.create_anchor(pos(a), affinity, AnchorDeleteBehaviour::Destroy);
+                    anchors.push((anchor, a, affinity));
                 }
-                1 if !pairs.is_empty() => {
-                    let pair = pairs.swap_remove(next(pairs.len() as u32) as usize);
-                    model.destroy_pair(pair.handle);
+                1 if !anchors.is_empty() => {
+                    let (anchor, _, _) = anchors.swap_remove(next(anchors.len() as u32) as usize);
+                    model.destroy_anchor(anchor);
                 }
                 mode => {
-                    let inserted = if mode == 2 { next(4) } else { 0 };
-                    let (start, end) = if mode == 2 { (a, a) } else { (start, end) };
+                    let (start, end, inserted) = if mode == 2 {
+                        (a, a, next(4))
+                    } else {
+                        (start, end, 0)
+                    };
                     model.replace_span(span(start, end), TextSize::new(inserted));
                     if start != end {
-                        let selected = |position, affinity| {
-                            (start < position && position < end)
+                        anchors.retain(|&(_, position, affinity)| {
+                            !((start < position && position < end)
                                 || (position == start && affinity == AnchorAffinity::After)
-                                || (position == end && affinity == AnchorAffinity::Before)
-                        };
-                        pairs.retain(|pair| {
-                            !selected(pair.first, pair.affinities.0)
-                                && !selected(pair.last, pair.affinities.1)
+                                || (position == end && affinity == AnchorAffinity::Before))
                         });
-                        for pair in &mut pairs {
-                            if pair.first >= end {
-                                pair.first -= end - start;
-                            }
-                            if pair.last >= end {
-                                pair.last -= end - start;
-                            }
-                        }
                     }
-                    for pair in &mut pairs {
-                        if pair.first > start
-                            || (pair.first == start && pair.affinities.0 == AnchorAffinity::After)
-                        {
-                            pair.first += inserted;
+                    for (_, position, affinity) in &mut anchors {
+                        if *position >= end {
+                            *position -= end - start;
                         }
-                        if pair.last > start
-                            || (pair.last == start && pair.affinities.1 == AnchorAffinity::After)
+                        if *position > start
+                            || (*position == start && *affinity == AnchorAffinity::After)
                         {
-                            pair.last += inserted;
+                            *position += inserted;
                         }
                     }
                     size = size - (end - start) + inserted;
                 }
             }
-            assert_eq!(model.size(), TextSize::new(size));
-            let expected = pairs
-                .iter()
-                .flat_map(|pair| [pair.start, pair.end])
-                .collect::<HashSet<_>>();
+            assert_eq!(model.size().raw, size);
             assert_eq!(
                 live_anchors(&mut model),
-                expected,
+                anchors.iter().map(|&(anchor, _, _)| anchor).collect(),
                 "seed {seed}, step {step}"
             );
-            for pair in &pairs {
-                assert_eq!(resolve(&model, pair.start), pair.first);
-                assert_eq!(resolve(&model, pair.end), pair.last);
-                assert_eq!(model.anchor_pair(pair.start), Some(pair.handle));
-                assert_eq!(model.anchor_pair(pair.end), Some(pair.handle));
-            }
-            for position in 0..=size {
-                let result: PositionQueryResult<_, ByteUnit> = model.query_position(pos(position));
-                let expected = pairs
-                    .iter()
-                    .filter(|pair| {
-                        pair.first.min(pair.last) <= position
-                            && position < pair.first.max(pair.last)
-                    })
-                    .map(|pair| pair.handle)
-                    .collect::<HashSet<_>>();
-                assert_eq!(
-                    result.between.pairs.into_iter().collect::<HashSet<_>>(),
-                    expected
-                );
+            for &(anchor, position, _) in &anchors {
+                assert_eq!(resolve(&model, anchor), position);
             }
         }
     }
@@ -230,9 +173,9 @@ fn coincident_anchors_split_by_affinity_on_insertion() {
     assert_eq!(model.size(), TextSize::new(13));
 }
 
-/// Deletion destroys selected anchors and complete owning pairs, including remote endpoints.
+/// Deletion destroys covered anchors according to affinity.
 #[test]
-fn deletion_affinity_edges_and_pair_ownership() {
+fn deletion_respects_independent_anchor_affinities() {
     let mut model = StructuralAnchorBst1D::with_size(TextSize::new(10));
     let mut expected = HashSet::new();
     for position in 0..=10 {
@@ -247,45 +190,9 @@ fn deletion_affinity_edges_and_pair_ownership() {
             }
         }
     }
-    let remote = model.create_pair(
-        span(0, 5),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
-    );
-    let remote_endpoints = model.pair_anchors(remote);
-    let outer = model.create_pair(
-        span(3, 7),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
-    );
-    let outer_endpoints = model.pair_anchors(outer);
-    let inner = model.create_pair(
-        span(3, 7),
-        PairAffinity::Inner,
-        AnchorDeleteBehaviour::Destroy,
-    );
-    let inner_endpoints = model.pair_anchors(inner);
-    expected.extend([outer_endpoints.start, outer_endpoints.end]);
     model.delete_span(span(7, 3));
     assert_eq!(model.size(), TextSize::new(6));
     assert_eq!(live_anchors(&mut model), expected);
-    for destroyed in [
-        remote_endpoints.start,
-        remote_endpoints.end,
-        inner_endpoints.start,
-        inner_endpoints.end,
-    ] {
-        assert!(!expected.contains(&destroyed));
-    }
-    assert_eq!(resolve(&model, outer_endpoints.start), 3);
-    assert_eq!(resolve(&model, outer_endpoints.end), 3);
-    assert_eq!(
-        model.coincident_anchors_of(outer_endpoints.start),
-        model.coincident_anchors_of(outer_endpoints.end)
-    );
-    assert_eq!(model.anchor_pair(outer_endpoints.start), Some(outer));
-    model.destroy_pair(outer);
-    assert!(!live_anchors(&mut model).contains(&outer_endpoints.start));
 }
 
 /// Empty selections preserve identities; full deletion preserves only outward edge affinities.
@@ -325,48 +232,6 @@ fn empty_and_full_document_deletion() {
     assert!(live_anchors(&mut model).is_empty());
 }
 
-/// Pair containment is half-open and independent of exact coincident groups.
-#[test]
-fn position_and_span_queries_obey_containment_contracts() {
-    let mut model = StructuralAnchorBst1D::with_size(TextSize::new(12));
-    let enclosing = model.create_pair(
-        span(2, 10),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
-    );
-    let contained = model.create_pair(
-        span(4, 7),
-        PairAffinity::Inner,
-        AnchorDeleteBehaviour::Destroy,
-    );
-    let empty = model.create_pair(
-        span(5, 5),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
-    );
-    let at_five: PositionQueryResult<_, ByteUnit> = model.query_position(pos(5));
-    assert_eq!(
-        at_five.between.pairs.into_iter().collect::<HashSet<_>>(),
-        HashSet::from([enclosing, contained])
-    );
-    assert!(at_five.at.is_some());
-    let at_ten: PositionQueryResult<_, ByteUnit> = model.query_position(pos(10));
-    assert!(at_ten.between.pairs.is_empty());
-    let result = model.query_span(span(8, 3));
-    assert_eq!(
-        result.contains.pairs.0.into_iter().collect::<HashSet<_>>(),
-        HashSet::from([contained, empty])
-    );
-    assert_eq!(result.between.pairs.as_ref(), &[enclosing]);
-    let result = model.query_span(span(5, 5));
-    assert!(result.contains.anchors.0.is_empty());
-    assert!(result.contains.pairs.0.is_empty());
-    assert_eq!(
-        result.between.pairs.into_iter().collect::<HashSet<_>>(),
-        HashSet::from([enclosing, contained])
-    );
-}
-
 /// Relative spans share one base and preserve signed endpoint direction.
 #[test]
 fn offsets_extents_ordering_and_interval_operations() {
@@ -382,7 +247,10 @@ fn offsets_extents_ordering_and_interval_operations() {
         AnchorDeleteBehaviour::Destroy,
     );
     assert!(model.is_lt_pos(early, late));
-    let offsets = OffsetSpan::new(late, TextOffset::<ByteUnit>::new(-10), TextOffset::new(-3));
+    let offsets = BoundsSpan::new(
+        Extent::new(late, TextOffset::<ByteUnit>::new(-10)),
+        Extent::new(late, TextOffset::new(-3)),
+    );
     let resolved = model.resolve_span(offsets.clone());
     assert_eq!((resolved.start.raw, resolved.end.raw), (5, 12));
     let extent = Extent {
@@ -392,11 +260,23 @@ fn offsets_extents_ordering_and_interval_operations() {
     let resolved = model.resolve_span(extent.clone());
     assert_eq!((resolved.start.raw, resolved.end.raw), (15, 10));
     assert_eq!(model.resolve_span_size(extent).raw, 5);
-    let pair = model.create_pair(offsets, PairAffinity::Inner, AnchorDeleteBehaviour::Destroy);
-    let resolved: BoundsSpan<AbsolutePosition<ByteUnit>> = model.resolve_span(pair);
+    let resolved = model.resolve_span(offsets);
+    let pair = BoundsSpan::new(
+        model.create_anchor(
+            resolved.start,
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        ),
+        model.create_anchor(
+            resolved.end,
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        ),
+    );
+    let resolved: BoundsSpan<AbsolutePosition<ByteUnit>> = model.resolve_span(pair.clone());
     assert_eq!((resolved.start.raw, resolved.end.raw), (5, 12));
     let common: Option<BoundsSpan<AbsolutePosition<ByteUnit>>> =
-        model.resolve_intersection(BoundsSpan::new(early, late), model.pair_anchors(pair));
+        model.resolve_intersection(BoundsSpan::new(early, late), pair);
     let common = common.unwrap();
     assert_eq!((common.start.raw, common.end.raw), (5, 12));
     assert!(model.resolve_intersection(span(2, 4), span(4, 7)).is_none());
@@ -406,8 +286,8 @@ fn offsets_extents_ordering_and_interval_operations() {
     assert_eq!(
         model
             .intersection_size(
-                OffsetSpan::new(late, TextOffset::<ByteUnit>::new(-3), TextOffset::new(-8)),
-                OffsetSpan::new(late, TextOffset::new(-6), TextOffset::new(-1))
+                Extent::new(late, TextOffset::<ByteUnit>::new(-3)),
+                Extent::new(late, TextOffset::new(-6))
             )
             .raw,
         3
@@ -496,12 +376,20 @@ fn structural_2d_edits_and_position_forms() {
         AnchorAffinity::After,
         AnchorDeleteBehaviour::Destroy,
     );
-    let pair = model.create_pair(
-        Row::new(1),
-        PairAffinity::Inner,
-        AnchorDeleteBehaviour::Destroy,
+    let row: BoundsSpan<AbsolutePosition<ByteUnit>> = model.resolve_span(Row::new(1));
+    let pair = BoundsSpan::new(
+        model.create_anchor(
+            row.start,
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        ),
+        model.create_anchor(
+            row.end,
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        ),
     );
-    let bounds: BoundsSpan<AbsolutePosition<ByteUnit>> = model.resolve_span(pair);
+    let bounds: BoundsSpan<AbsolutePosition<ByteUnit>> = model.resolve_span(pair.clone());
     assert_eq!((bounds.start.raw, bounds.end.raw), (3, 5));
     model.apply_structural_edit(TextEdit::<_, ByteUnit>::insert(point, "\nx").structural_edit());
     let resolved: AbsolutePosition<ByteUnit> = model.resolve_position(point);
@@ -538,52 +426,7 @@ fn overlapping_batch_is_rejected_before_mutation() {
 }
 
 #[test]
-fn windowed_pair_queries_match_the_full_query_after_edits() {
-    let mut model = StructuralAnchorBst1D::with_size(TextSize::new(200));
-    let mut coordinates: Vec<_> = (0..25).map(|i| (i * 8, i * 8 + 4)).collect();
-    coordinates.push((52, 46)); // Reversed endpoints.
-    coordinates.push((49, 49)); // Empty pair inside the window.
-    coordinates.push((64, 64)); // Empty pair on its exclusive end.
-    coordinates.push((36, 80)); // Encloses the window but is not contained.
-    let mut positions: Vec<_> = coordinates
-        .iter()
-        .flat_map(|&(a, b)| [pos(a), pos(b)])
-        .collect();
-    positions.sort_unstable_by_key(|p| p.raw);
-    let indices = texist::model::SortedAbsolutePositionBatch::from_sorted(&positions);
-    let mut anchors = vec![Anchor::START_SENTINEL; positions.len()];
-    texist::model::anchor::BatchCreateAnchors::batch_create_anchors(
-        &mut model,
-        &indices,
-        &mut anchors,
-        AnchorAffinity::Before,
-        AnchorDeleteBehaviour::Destroy,
-    );
-    for (start, end) in coordinates {
-        let at = |value| positions.partition_point(|p| p.raw < value);
-        model.create_pair(
-            BoundsSpan::new(anchors[at(start)], anchors[at(end)]),
-            PairAffinity::Outer,
-            AnchorDeleteBehaviour::Destroy,
-        );
-    }
-    for anchor in anchors {
-        model.destroy_anchor(anchor);
-    }
-    for window in [span(46, 64), span(48, 52), span(49, 49)] {
-        let expected = model.query_span(window.clone()).contains.pairs.0;
-        assert_eq!(model.query_span_contains_pairs(window.clone()).0, expected);
-        assert_eq!(model.query_span_contains(window).pairs.0, expected);
-    }
-    model.delete_span(span(47, 53));
-    model.insert(pos(22), TextSize::new(3));
-    let window = span(48, 68);
-    let expected = model.query_span(window.clone()).contains.pairs.0;
-    assert_eq!(model.query_span_contains_pairs(window).0, expected);
-}
-
-#[test]
-fn vacant_anchor_and_pair_handles_fail_before_pool_access() {
+fn vacant_anchor_handles_fail_before_pool_access() {
     let mut model = StructuralAnchorBst1D::with_size(TextSize::new(20));
     let live = model.create_anchor(
         pos(12),
@@ -598,19 +441,5 @@ fn vacant_anchor_and_pair_handles_fail_before_pool_access() {
     model.destroy_anchor(removed);
     assert!(catch_unwind(|| resolve(&model, removed)).is_err());
     assert!(catch_unwind(AssertUnwindSafe(|| model.destroy_anchor(removed))).is_err());
-    assert_eq!(resolve(&model, live), 12);
-
-    let pair = model.create_pair(
-        span(3, 9),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
-    );
-    let endpoints = model.pair_anchors(pair);
-    assert!(catch_unwind(AssertUnwindSafe(|| model.destroy_anchor(endpoints.start))).is_err());
-    assert_eq!(model.pair_anchors(pair), endpoints);
-
-    model.destroy_pair(pair);
-    assert!(catch_unwind(|| model.pair_anchors(pair)).is_err());
-    assert!(catch_unwind(AssertUnwindSafe(|| model.destroy_pair(pair))).is_err());
     assert_eq!(resolve(&model, live), 12);
 }

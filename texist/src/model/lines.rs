@@ -2,7 +2,7 @@
 
 use super::{
     AbsolutePosition, Extent, PositionError, ReadTextSpan, TextOffset, TextPosition, TextSize,
-    TextSpan, unit::TextUnit,
+    unit::TextUnit,
 };
 use std::ops::Range;
 
@@ -13,8 +13,6 @@ use std::ops::Range;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct Row(u32);
-
-impl TextSpan for Row {}
 
 impl Row {
     /// Construct a zero-based logical row number without validating document bounds.
@@ -85,8 +83,6 @@ pub struct Point<U: TextUnit> {
 }
 
 impl<U: TextUnit> TextPosition for Point<U> {}
-
-impl<U: TextUnit> TextSpan for Point<U> {}
 
 impl<U: TextUnit> Point<U> {
     /// Store a zero-based row and a column in U without validating the row or line width.
@@ -243,3 +239,6 @@ pub(crate) fn append_line_ranges(
     }
     Ok(())
 }
+
+impl super::TextSpan for Row {}
+impl<U: TextUnit> super::TextSpan for Point<U> {}

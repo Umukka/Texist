@@ -1,4 +1,5 @@
 use texist::model::anchor::AnchorDeleteBehaviour;
+use texist::model::anchor::{AnchorAffinity, CreateAnchor};
 use texist::{
     backends::{
         AnchorFenwick, AnchorFenwick1D, AnchorFenwick2D, StructuralAnchorBst1D,
@@ -8,7 +9,7 @@ use texist::{
         AbsolutePosition, BatchStructuralOffsetEditError, BoundsSpan, Point, PositionError,
         PositionSliceBatch, Row, StructuralEdit, StructuralOffsetEditError, TextEdit,
         TextEditBatch, TextEditContentError, TextLineCount, TextLineIndex,
-        anchor::{PairAffinity, PositionResolution, SpanResolution, StructuralEditModel},
+        anchor::{PositionResolution, SpanResolution, StructuralEditModel},
         unit::ByteUnit,
     },
 };
@@ -126,18 +127,23 @@ fn line_batches_use_snapshot_coordinates_and_preserve_state_on_rejection() {
 }
 
 #[test]
-fn line_edits_keep_pair_cleanup_across_chunks() {
+fn line_edits_keep_anchor_cleanup_across_chunks() {
     let mut index = AnchorFenwick2D::from_text("ab\ncd\nef\n", ByteUnit::size(3));
-    let pair = index
-        .try_create_pair(
-            bytes(1, 8),
-            PairAffinity::Outer,
+    let endpoints = BoundsSpan::new(
+        index.create_anchor(
+            ByteUnit::position(1),
+            AnchorAffinity::Before,
             AnchorDeleteBehaviour::Destroy,
-        )
-        .unwrap();
+        ),
+        index.create_anchor(
+            ByteUnit::position(8),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        ),
+    );
     index.delete(ByteUnit::position(0), ByteUnit::offset(3));
     assert_eq!(
-        index.try_resolve_span(pair),
+        index.try_resolve_span(endpoints),
         Err(PositionError::InvalidHandle)
     );
     check_lines(&index, "cd\nef\n");

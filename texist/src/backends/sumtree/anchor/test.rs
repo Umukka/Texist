@@ -5,10 +5,7 @@ type BytePosition = AbsolutePosition<ByteUnit>;
 
 use super::*;
 use crate::model::SpanSliceBatch;
-use crate::model::{
-    BoundsSpan, ReadTextSpan,
-    anchor::{CreateAnchor, CreatePair, PairAffinity, PairAnchors},
-};
+use crate::model::{BoundsSpan, ReadTextSpan, anchor::CreateAnchor};
 
 #[test]
 fn split_and_merge_preserve_dense_locations_in_the_reused_leaf() {
@@ -64,19 +61,25 @@ fn span(start: usize, end: usize) -> BoundsSpan<AbsolutePosition<ByteUnit>> {
 }
 
 #[test]
-fn direct_locations_survive_swap_removal_and_cross_leaf_pair_deletion() {
+fn direct_locations_survive_swap_removal_and_cross_leaf_deletion() {
     let mut rope = AnchoredAdaptiveSumTreeRope2D::from_text("a".repeat(6144));
     let first = rope.create_anchor(
         pos(1),
         AnchorAffinity::After,
         AnchorDeleteBehaviour::Destroy,
     );
-    let pair = rope.create_pair(
-        span(10, 5200),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
+    let endpoints = BoundsSpan::new(
+        rope.create_anchor(
+            pos(10),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        ),
+        rope.create_anchor(
+            pos(5200),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        ),
     );
-    let endpoints = rope.pair_anchors(pair);
     let left = rope.create_anchor(
         pos(30),
         AnchorAffinity::After,
@@ -93,10 +96,11 @@ fn direct_locations_survive_swap_removal_and_cross_leaf_pair_deletion() {
     assert_eq!(rope.resolve_position(left), pos(30));
 
     rope.try_replace(span(8, 12), "").unwrap();
-    for anchor in [endpoints.start, endpoints.end] {
-        assert!(rope.try_resolve_anchor::<ByteUnit>(anchor).is_err());
-    }
-    assert!(rope.try_destroy_pair(pair).is_err());
+    assert!(
+        rope.try_resolve_anchor::<ByteUnit>(endpoints.start)
+            .is_err()
+    );
+    assert_eq!(rope.resolve_position(endpoints.end), pos(5196));
     assert_eq!(rope.resolve_position(left), pos(26));
     assert_eq!(rope.resolve_position(right), pos(5396));
 }
@@ -119,18 +123,30 @@ fn local_apl_handles_follow_splits_merges_and_snapshot_batches() {
             ));
         }
     }
-    let pair = rope.create_pair(
-        span(5000, 8100),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
+    let endpoints = BoundsSpan::new(
+        rope.create_anchor(
+            pos(5000),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        ),
+        rope.create_anchor(
+            pos(8100),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        ),
     );
-    let endpoints = rope.pair_anchors(pair);
-    let reference_pair = reference.create_pair(
-        span(5000, 8100),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
+    let reference_endpoints = BoundsSpan::new(
+        reference.create_anchor(
+            pos(5000),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        ),
+        reference.create_anchor(
+            pos(8100),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        ),
     );
-    let reference_endpoints = reference.pair_anchors(reference_pair);
     anchors.extend([
         (endpoints.start, reference_endpoints.start),
         (endpoints.end, reference_endpoints.end),
@@ -170,7 +186,6 @@ fn local_apl_handles_follow_splits_merges_and_snapshot_batches() {
         text.replace_range(range, "é");
     }
     check(&rope, &reference, &text);
-    assert_eq!(rope.pair_anchors(pair), endpoints);
 
     let end = text.len() - 16;
     rope.try_replace(span(16, end), "").unwrap();
@@ -180,8 +195,4 @@ fn local_apl_handles_follow_splits_merges_and_snapshot_batches() {
     text.replace_range(16..end, "");
     check(&rope, &reference, &text);
     assert_eq!(rope.chunk_count(), 1);
-    assert!(rope.try_destroy_pair(pair).is_err());
-
-    // The reference pair was invalidated by the same deletion.
-    assert!(reference.try_destroy_pair(reference_pair).is_err());
 }

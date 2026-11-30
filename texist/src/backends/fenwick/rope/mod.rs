@@ -2,9 +2,11 @@
 
 mod cursor;
 mod lines;
+mod snapshot;
 
 pub use cursor::SlotRopeCursor;
 use cursor::{CursorLocation, CursorRope};
+pub use snapshot::{FixedSumTreeSnapshot2D, SnapshotFixedSumTreeRope2D};
 
 use super::{
     anchor::AnchoredFixedSumTree,
@@ -504,6 +506,19 @@ macro_rules! impl_rope {
                     |at, strict| self.locate_by(at, strict, Summary::size),
                     |slot| self.slot_size(slot),
                 )
+            }
+        }
+
+        impl<R: RopeRows> crate::backends::query::QueryChunks for $rope<R> {
+            fn query_chunks(&self, start: u32) -> impl Iterator<Item = &str> {
+                let at = self
+                    .cursor_locate(ByteUnit::position(start))
+                    .expect("invalid search bound");
+                let offset = start - at.prefix.size();
+                let first = self.chunk(at.slot).unwrap()[at.piece..].iter();
+                let rest =
+                    (at.slot + 1..=self.chunk_count()).flat_map(|slot| self.chunk(slot).unwrap());
+                crate::backends::query::clip_first(first.chain(rest).map(AsRef::as_ref), offset)
             }
         }
 

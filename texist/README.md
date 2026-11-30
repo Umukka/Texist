@@ -75,8 +75,8 @@ Anchor handles belong to the model that created them. A deletion covers
 anchors inside the range and edge anchors whose affinity points into it.
 Choose `Destroy` to retire a covered anchor or `Collapse` to retain its handle
 at the seam. A replacement keeps collapsed `Before` anchors before the new
-text and collapsed `After` anchors after it. A pair uses the selected
-behaviour for both endpoints.
+text and collapsed `After` anchors after it. Track a range with two
+independent anchors in a `BoundsSpan`.
 
 ## Backend selection
 
@@ -94,6 +94,7 @@ traits are available under `texist::model`.
 | `backends::{RopeFenwick1D, RopeFenwick2D}` | Store text in fixed-identity chunks indexed by a Fenwick tree. |
 | `backends::{AnchoredRopeFenwick1D, AnchoredRopeFenwick2D}` | Store text and anchors in fixed-identity chunks indexed by a Fenwick tree. |
 | `backends::{StructuralAnchorBst1D, StructuralAnchorBst2D}` | Maintain tree-backed anchors for external text. Supply line metadata to the 2D variant. |
+| `backends::{AnchorPool1D, AnchorPool2D}` | Store absolute byte anchors for external text. The 2D variant also indexes caller-supplied LF metadata. |
 | `backends::{AnchorFenwick1D, AnchorFenwick2D}` | Maintain byte anchors for external text in fixed chunks. The 2D variant also indexes caller-supplied LF metadata. |
 
 The `1D` rope aliases index offsets. The `2D` rope aliases also maintain LF
@@ -117,6 +118,6 @@ the returned record's edits through the document's `EditText` API.
 - [Rust API reference](https://docs.rs/texist)
 - [Project documentation](https://codeberg.org/umukka/Texist/src/branch/main/docs)
 - [Executable examples](https://codeberg.org/umukka/Texist/src/branch/main/texist/examples)
-- [0.11.0 benchmark results](https://codeberg.org/umukka/Texist/src/branch/main/docs/benchmarks/results/v0.11.0/results.md)
+- [0.12.0 benchmark results](https://codeberg.org/umukka/Texist/src/branch/main/docs/benchmarks/results/v0.12.0/results.md)
 - [Changelog](https://codeberg.org/umukka/Texist/src/branch/main/CHANGELOG.md)
 - [Apache-2.0 license](LICENSE)

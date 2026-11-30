@@ -221,8 +221,8 @@ impl std::error::Error for BatchStructuralEditError {
 /// Checked length-only edits on absolute coordinates.
 ///
 /// A deletion destroys anchors in the interior, After anchors at its start,
-/// and Before anchors at its end. Destroying either endpoint destroys the
-/// owning pair. On insertion, Before anchors stay before the inserted
+/// and Before anchors at its end, subject to each anchor’s deletion behavior.
+/// On insertion, Before anchors stay before the inserted
 /// length and After anchors move after it.
 ///
 /// These operations accept absolute coordinates. Errors describe invalid

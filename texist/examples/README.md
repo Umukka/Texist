@@ -11,7 +11,7 @@ cargo run --locked --manifest-path texist/Cargo.toml --example basic_rope
 | --- | --- |
 | [`basic_rope`](basic_rope.rs) | Replace part of a rope and read back the result. |
 | [`persistent_anchors`](persistent_anchors.rs) | Observe both affinities at the same insertion point. |
-| [`anchor_pairs`](anchor_pairs.rs) | Track an owned range and observe pair invalidation during deletion. |
+| [`anchor_ranges`](anchor_ranges.rs) | Track a range with independent anchors and clean up a surviving endpoint. |
 | [`unicode_coordinates`](unicode_coordinates.rs) | Convert coordinates and reject an edit inside a surrogate pair. |
 | [`batch_editing`](batch_editing.rs) | Edit two snapshot positions and read removed text in input order. |
 | [`viewport_rendering`](viewport_rendering.rs) | Fill reusable line buffers and show a window of the document. |

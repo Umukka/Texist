@@ -5,6 +5,7 @@ Each report names the code and fixture it measures. Use the
 
 | Version | Report |
 | --- | --- |
+| [0.12.0](v0.12.0/results.md) | 333 timing measurements, 522 heap phase measurements, and 349 hardware counter cases. |
 | [0.11.0](v0.11.0/results.md) | Timing results, heap profiles, and a 290-case hardware-counter matrix across all three suites. |
 | [0.10.0](v0.10.0/results.md) | Full timing matrix, heap profiles, and hardware counters across all three suites. |
 | [0.9.1](v0.9.1/results.md) | Full timing matrix, selected heap measurements, and hardware counter summary. |

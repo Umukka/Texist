@@ -1,4 +1,4 @@
-//! Capabilities and query relations for models with anchors and owned pairs.
+//! Capabilities and query relations for models with anchors.
 //!
 //! Anchor identity is separate from position. Affinity controls insertion stickiness
 //! and deletion-edge inclusion independently for each anchor. Coincident group
@@ -12,16 +12,15 @@ pub use super::{PositionResolution, SpanResolution};
 pub use operations::{PositionOperations, SpanOperations};
 pub use query::{
     AnchorContainsRelation, AnchorDistance, AtRelation, BetweenRelation, ContainsRelation,
-    PairContainsRelation, PositionQuery, PositionQueryResult, SpanQuery, SpanQueryResult,
-    SurroundingAnchors,
+    PositionQuery, PositionQueryResult, SpanQuery, SpanQueryResult, SurroundingAnchors,
 };
 pub use structural::{
     BatchStructuralEditError, StructuralEditError, StructuralEditModel, StructuralSpanEdit,
 };
 
 use super::{
-    AnchorCreationError, BatchAnchorCreationError, BoundsSpan, DestroyAnchorError, InvalidHandle,
-    TextPosition, TextPositionBatch, TextSpan, TextSpanBatch,
+    AbsolutePosition, AnchorCreationError, BatchAnchorCreationError, DestroyAnchorError,
+    InvalidHandle, TextOffset, TextPosition, TextPositionBatch, unit::TextUnit,
 };
 use std::hash::Hash;
 
@@ -29,8 +28,6 @@ use std::hash::Hash;
 pub trait AnchorModel: Sized {
     /// The model's anchor identity type, including document-edge sentinels.
     type Anchor: AnchorHandle;
-    /// The model's identity for a pair owning two endpoint anchors.
-    type Pair: PairHandle;
     /// The models for anchors sharing a boundary.
     type CoincidentAnchors: CoincidentAnchorsHandle;
 }
@@ -41,7 +38,7 @@ pub trait AnchorModel: Sized {
 /// are controlled by the model.
 pub trait CoincidentAnchorsHandle: Copy + Eq + Hash {}
 
-/// Inspect coincident-group membership and pair ownership without copying anchors.
+/// Inspect coincident-group membership without copying anchors.
 pub trait CoincidentAnchorAccess: AnchorModel {
     /// Return the current reverse-group identity for a live stored anchor.
     fn try_coincident_anchors_of(
@@ -69,20 +66,12 @@ pub trait CoincidentAnchorAccess: AnchorModel {
         self.try_coincident_anchors(group)
             .expect("invalid coincident group")
     }
-
-    /// Return the pair owning this endpoint, or None for an independently owned anchor.
-    fn try_anchor_pair(&self, anchor: Self::Anchor) -> Result<Option<Self::Pair>, InvalidHandle>;
-
-    #[inline(always)]
-    fn anchor_pair(&self, anchor: Self::Anchor) -> Option<Self::Pair> {
-        self.try_anchor_pair(anchor).expect("anchor pair failed")
-    }
 }
 
 /// What happens to an anchor when a deletion covers it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AnchorDeleteBehaviour {
-    /// Destroy the handle and its owning pair, if any.
+    /// Destroy the covered anchor.
     #[default]
     Destroy,
     /// Keep the handle at the deletion seam. Affinity determines which
@@ -162,7 +151,7 @@ pub trait BatchCreateAnchors<B: TextPositionBatch>: CreateAnchor<B::Member> {
 
 /// Destroy an independently owned anchor and release its structural reference.
 pub trait DestroyAnchor: AnchorModel {
-    /// Release an independently owned anchor; pair endpoints must instead be destroyed through their pair.
+    /// Release a live anchor.
     fn try_destroy_anchor(&mut self, anchor: Self::Anchor) -> Result<(), DestroyAnchorError>;
 
     #[inline(always)]
@@ -172,90 +161,17 @@ pub trait DestroyAnchor: AnchorModel {
     }
 }
 
-/// Create a span identity owning two anchors with endpoint affinities.
-pub trait CreatePair<S: TextSpan>: AnchorModel {
-    /// Create two owned endpoint anchors with the selected pair-affinity policy.
-    fn try_create_pair(
-        &mut self,
-        span: S,
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Result<Self::Pair, AnchorCreationError>;
+/// Reposition an existing anchor without changing its identity or creation policies.
+pub trait MoveAnchor<U: TextUnit>: AnchorModel {
+    /// Move a live stored anchor to an absolute scalar boundary.
+    ///
+    /// Panics for sentinel or invalid handles, out-of-bounds targets, or invalid splits.
+    fn move_anchor_to(&mut self, handle: Self::Anchor, target: AbsolutePosition<U>);
 
-    #[inline(always)]
-    fn create_pair(
-        &mut self,
-        span: S,
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Self::Pair {
-        self.try_create_pair(span, affinity, delete_behaviour)
-            .expect("create pair failed")
-    }
-}
-
-/// Create one owned pair per batch span, preserving input order.
-pub trait BatchCreatePairs<B: TextSpanBatch>: CreatePair<B::Member> {
-    /// A short output buffer is rejected before writing. If creation fails during the
-    /// default per-member loop, earlier members remain owned by the caller in the output.
-    #[inline]
-    fn try_batch_create_pairs(
-        &mut self,
-        batch: &B,
-        out: &mut [Self::Pair],
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Result<(), BatchAnchorCreationError> {
-        let count = batch.len() as usize;
-        let out = out
-            .get_mut(..count)
-            .ok_or(BatchAnchorCreationError::OutputTooShort)?;
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = self
-                .try_create_pair(batch.get(i as u32), affinity, delete_behaviour)
-                .map_err(|error| BatchAnchorCreationError::Create {
-                    completed: i as u32,
-                    error,
-                })?;
-        }
-        Ok(())
-    }
-
-    /// Create a batch, panicking on failure.
-    #[inline(always)]
-    fn batch_create_pairs(
-        &mut self,
-        batch: &B,
-        out: &mut [Self::Pair],
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) {
-        self.try_batch_create_pairs(batch, out, affinity, delete_behaviour)
-            .expect("batch creation failed");
-    }
-}
-
-/// Destroy a pair together with both owned endpoint anchors.
-pub trait DestroyPair: AnchorModel {
-    /// Remove a live pair and release both owned endpoint anchors.
-    fn try_destroy_pair(&mut self, pair: Self::Pair) -> Result<(), InvalidHandle>;
-
-    #[inline(always)]
-    fn destroy_pair(&mut self, pair: Self::Pair) -> () {
-        self.try_destroy_pair(pair).expect("destroy pair failed")
-    }
-}
-
-/// Borrow the endpoint identities owned by a pair.
-pub trait PairAnchors: AnchorModel {
-    /// Return the endpoint identities owned by a live pair without transferring ownership.
-    fn try_pair_anchors(&self, pair: Self::Pair)
-    -> Result<BoundsSpan<Self::Anchor>, InvalidHandle>;
-
-    #[inline(always)]
-    fn pair_anchors(&self, pair: Self::Pair) -> BoundsSpan<Self::Anchor> {
-        self.try_pair_anchors(pair).expect("pair anchors failed")
-    }
+    /// Move a live stored anchor by a signed displacement in the requested unit.
+    ///
+    /// Panics for sentinel or invalid handles, out-of-bounds targets, or invalid splits.
+    fn move_anchor_by(&mut self, handle: Self::Anchor, offset: TextOffset<U>);
 }
 
 /// An anchor identity supporting reserved document-start and document-end sentinels.
@@ -265,9 +181,6 @@ pub trait AnchorHandle: TextPosition + Hash {
     /// Reserved identity resolving to document end without a stored anchor entry.
     const END_SENTINEL: Self;
 }
-
-/// An opaque identity for an owned pair of endpoint anchors.
-pub trait PairHandle: TextSpan + Hash {}
 
 /// Independent stickiness and deletion-edge inclusion for one anchor.
 ///
@@ -279,24 +192,4 @@ pub enum AnchorAffinity {
     Before,
     /// Move after inserted text. Deletions cover this anchor at their start.
     After,
-}
-
-/// A convenience policy selecting affinities for the two owned endpoints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PairAffinity {
-    /// Use After at the start and Before at the end; each endpoint retains independent stickiness.
-    Inner,
-    /// Use Before at the start and After at the end; each endpoint retains independent stickiness.
-    Outer,
-}
-
-impl PairAffinity {
-    /// Return the endpoint affinities: Inner is (After, Before), Outer is (Before, After).
-    #[inline]
-    pub const fn anchors(self) -> (AnchorAffinity, AnchorAffinity) {
-        match self {
-            PairAffinity::Inner => (AnchorAffinity::After, AnchorAffinity::Before),
-            PairAffinity::Outer => (AnchorAffinity::Before, AnchorAffinity::After),
-        }
-    }
 }

@@ -1,4 +1,4 @@
-# Anchors and pairs
+# Anchors and tracked ranges
 
 Use an anchor for a position you will need after edits, such as a caret or a
 diagnostic endpoint. Create it with `CreateAnchor` and resolve it when you
@@ -22,25 +22,33 @@ For replacements, a covered anchor that collapses follows its affinity
 around the replacement text. Track which application objects an edit can invalidate. A checked lookup
 can report a vacant slot, and a later allocation can reuse that slot.
 Keep handles with their originating model and retire them when they die.
-[Complete lifetime rules](../semantics.md#anchors-and-pairs)
+[Complete lifetime rules](../semantics.md#anchors)
+
+## Move an anchor
+
+Import `MoveAnchor` to reposition an anchor in anchor pools, Fenwick, Fixed
+SumTree, or Adaptive SumTree models. Use `move_anchor_to` with an absolute position
+or `move_anchor_by` with a signed offset. Both preserve the handle, affinity,
+and deletion behavior. Rope models support byte, scalar, and UTF-16
+coordinates. Anchor-only models use bytes. Invalid positions and sentinel
+handles cause a panic.
 
 ## Track a range
 
-Create a pair from bounds using `CreatePair`. Think of its affinity in
-terms of a nonempty range with ordered start and end positions.
+Create two independent anchors and store their handles in
+`BoundsSpan<Anchor>`. Choose the start and end affinities according to how
+insertions at the edges should affect the range.
 
-| Pair affinity | Start and end affinities | Insertion at either edge |
-| --- | --- | --- |
-| `Inner` | `After`, then `Before` | Inserted text stays outside the range. |
-| `Outer` | `Before`, then `After` | Inserted text enters the range. |
+| Range behavior | Start and end affinities |
+| --- | --- |
+| Include insertions at the edges | `Before`, then `After` |
+| Exclude insertions at the edges | `After`, then `Before` |
 
-`PairAnchors` retrieves endpoint handles and `SpanResolution` resolves the
-pair into numeric bounds on supported backends. The original endpoint order
-matters, and each endpoint follows its own affinity. Resolve and normalize
-the bounds when the operation expects an ordered interval. Call
-`DestroyPair` to remove a live pair. Pass `Destroy` to have coverage of
-one endpoint invalidate the pair. Pass `Collapse` to preserve both
-endpoint handles and move each covered endpoint to the seam. [Anchor pairs example](../../texist/examples/anchor_pairs.rs)
+Resolve the bounds with `SpanResolution` and normalize them when you need
+an ordered range. Each endpoint has its own deletion behavior. If one
+endpoint is destroyed, the application can retire the range and release the
+surviving anchor. If creating the second anchor fails, release the first.
+[Anchor ranges example](../../texist/examples/anchor_ranges.rs)
 
 ## Compare or inspect positions
 

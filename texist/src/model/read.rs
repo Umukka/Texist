@@ -1,9 +1,9 @@
 //! Text reading and length capabilities.
 
-use super::{PositionError, TextPosition, TextSize, TextSpan, unit::TextUnit};
+use super::{PositionError, TextPosition, TextSize, unit::TextUnit};
 
 /// Extract UTF-8 text for a model-resolvable span.
-pub trait ReadTextSpan<S: TextSpan> {
+pub trait ReadTextSpan<S> {
     /// Read normalized bounds, requiring valid UTF-8 split points for nonempty spans.
     #[inline]
     fn try_read_span(&self, span: S) -> Result<String, PositionError> {

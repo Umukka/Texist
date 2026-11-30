@@ -13,10 +13,8 @@ pub enum BackendEditError {
     OutOfBounds,
     /// A coordinate does not identify a valid split in the text storage.
     InvalidSplit,
-    /// A boundary, anchor, or pair slot is not occupied.
+    /// A boundary or anchor slot is not occupied.
     InvalidHandle,
-    /// A pair owns the anchor and must be destroyed as a unit.
-    PairOwnedAnchor,
     /// Snapshot edit ranges overlap.
     OverlappingEdits,
     /// A batch of positions was not sorted.
@@ -39,7 +37,6 @@ impl std::fmt::Display for BackendEditError {
             Self::OutOfBounds => "position is out of bounds",
             Self::InvalidSplit => "invalid text split position",
             Self::InvalidHandle => "invalid handle",
-            Self::PairOwnedAnchor => "owned anchors must be destroyed through their pair",
             Self::OverlappingEdits => "batch selections overlap",
             Self::UnsortedPositions => "positions must be nondecreasing",
             Self::OutputTooShort => "output buffer is too short",
@@ -117,7 +114,6 @@ impl From<BackendEditError> for DestroyAnchorError {
     fn from(error: BackendEditError) -> Self {
         match error {
             BackendEditError::InvalidHandle => Self::InvalidHandle,
-            BackendEditError::PairOwnedAnchor => Self::PairOwnedAnchor,
             error => unreachable!("unexpected anchor destruction error: {error}"),
         }
     }

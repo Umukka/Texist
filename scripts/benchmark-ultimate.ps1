@@ -13,11 +13,15 @@ $benchTargets = @(
 Push-Location $crateDir
 try {
     Write-Host 'Running timing benchmarks...'
-    & cargo bench --locked --manifest-path Cargo.toml @benchTargets -- --color never *> (Join-Path $outputDir 'timing-results.txt')
+    & cargo bench --locked --manifest-path Cargo.toml --no-run @benchTargets
+    if ($LASTEXITCODE -ne 0) { throw "Benchmark compilation failed with exit code $LASTEXITCODE" }
+    & cargo bench --quiet --locked --manifest-path Cargo.toml @benchTargets -- --color never 2>&1 |
+        Tee-Object -FilePath (Join-Path $outputDir 'timing-results.txt')
     if ($LASTEXITCODE -ne 0) { throw "Timing benchmarks failed with exit code $LASTEXITCODE" }
 
     Write-Host 'Running memory profiles...'
-    & cargo bench --locked --manifest-path Cargo.toml @benchTargets -- --profile-memory *> (Join-Path $outputDir 'memory-results.txt')
+    & cargo bench --quiet --locked --manifest-path Cargo.toml @benchTargets -- --profile-memory 2>&1 |
+        Tee-Object -FilePath (Join-Path $outputDir 'memory-results.txt')
     if ($LASTEXITCODE -ne 0) { throw "Memory profiles failed with exit code $LASTEXITCODE" }
 }
 finally {

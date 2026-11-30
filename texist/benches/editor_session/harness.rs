@@ -19,8 +19,8 @@ use std::{
 
 use backend::{
     Backend, Core, CursorQueries, Texist, TexistAdaptiveSumTreeAnchor1D, TexistAnchorBst1D,
-    TexistAnchorFenwick1D, TexistAnchoredAdaptiveSumTreeRope2D, TexistAnchoredFixedSumTreeRope2D,
-    TexistAnchoredRopeFenwick2D, TexistFixedSumTreeAnchor1D,
+    TexistAnchorFenwick1D, TexistAnchorPool1D, TexistAnchoredAdaptiveSumTreeRope2D,
+    TexistAnchoredFixedSumTreeRope2D, TexistAnchoredRopeFenwick2D, TexistFixedSumTreeAnchor1D,
 };
 use criterion::{BatchSize, BenchmarkId, Criterion, PlottingBackend, Throughput};
 use replay::Replay;
@@ -246,6 +246,7 @@ pub fn run<const ANCHOR_ONLY: bool>() {
                 SessionBackend::new::<TexistAnchorFenwick1D, false>(),
                 SessionBackend::new::<TexistAdaptiveSumTreeAnchor1D, false>(),
                 SessionBackend::new::<TexistFixedSumTreeAnchor1D, false>(),
+                SessionBackend::new::<TexistAnchorPool1D, false>(),
                 SessionBackend::new::<Core<false>, false>(),
             ],
         );

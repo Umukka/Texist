@@ -30,7 +30,6 @@ pub struct PackedAnchors {
 pub(super) struct Entry {
     pub(super) position: u32,
     pub(super) anchor: LocalAnchor,
-    pub(super) pair: Option<NonZeroU32>,
     pub(super) affinity: AnchorAffinity,
     pub(super) delete_behaviour: AnchorDeleteBehaviour,
 }
@@ -42,11 +41,6 @@ impl PackedAnchors {
             slots: SlabPool::new(),
             len: 0,
         }
-    }
-
-    pub(super) fn set_pair(&mut self, anchor: LocalAnchor, pair: NonZeroU32) {
-        let index = self.slots[anchor.slot()];
-        self.pages[index / ANCHORS_PER_PAGE][index % ANCHORS_PER_PAGE].pair = Some(pair);
     }
 
     pub(super) fn entries(&self) -> impl Iterator<Item = &Entry> {
@@ -99,17 +93,6 @@ impl PackedAnchors {
         self.entry_at(index).ok_or(EditError::InvalidHandle)
     }
 
-    pub(super) fn entry_mut(&mut self, anchor: LocalAnchor) -> Result<&mut Entry, EditError> {
-        let &index = self
-            .slots
-            .get(anchor.slot())
-            .ok_or(EditError::InvalidHandle)?;
-        self.pages
-            .get_mut(index / ANCHORS_PER_PAGE)
-            .and_then(|page| page.get_mut(index % ANCHORS_PER_PAGE))
-            .ok_or(EditError::InvalidHandle)
-    }
-
     pub(super) fn release_reserved(&mut self, anchor: LocalAnchor) {
         debug_assert_eq!(self.slots[anchor.slot()], usize::MAX);
         self.slots.release_strict(anchor.slot());
@@ -142,7 +125,6 @@ impl PackedAnchors {
         page.push(Entry {
             position,
             anchor,
-            pair: None,
             affinity,
             delete_behaviour,
         });
@@ -152,6 +134,15 @@ impl PackedAnchors {
 
     pub(super) fn remove(&mut self, anchor: LocalAnchor) -> Entry {
         self.remove_entry(anchor, false)
+    }
+
+    pub(super) fn remove_and_reserve(&mut self, anchor: LocalAnchor) -> Entry {
+        self.remove_entry(anchor, true)
+    }
+
+    pub(super) fn set_position(&mut self, anchor: LocalAnchor, position: u32) {
+        let index = self.slots[anchor.slot()];
+        self.pages[index / ANCHORS_PER_PAGE][index % ANCHORS_PER_PAGE].position = position;
     }
 
     // Keep a moved anchor's original ID reserved until its public handle is destroyed.

@@ -7,6 +7,7 @@ byte edits or `TextLineCount` for displaying line numbers.
 | Task | Traits |
 | --- | --- |
 | Measure or read text | `TextLength<U>`, `ReadTextPosition<P, U>`, `ReadTextSpan<S>` |
+| Search text and replace matches | `TextQuery`, `Pattern` |
 | Load or write text | `LoadFromReader`, `WriteText` |
 | Count, locate, or read lines | `TextLineCount`, `TextLineIndex<U>`, `VisitTextLines` |
 | Apply text changes | `EditText<U>` |
@@ -14,7 +15,7 @@ byte edits or `TextLineCount` for displaying line numbers.
 | Open text cursors | `CursorAt<U>`, `CursorMutAt<U>` |
 | Navigate, read, or edit through a cursor | `TextCursor`, `SeekTextCursor<U>`, `ReadTextCursor<U>`, `EditTextCursor` |
 | Apply changes to an index over external text | `StructuralEditModel<P, U>`, `StructuralSpanEdit<U>` |
-| Create, resolve, or destroy persistent handles | `AnchorModel`, `CreateAnchor<P>`, `CreatePair<S>`, `PositionResolution<P, U>`, `SpanResolution<S, U>`, `DestroyAnchor`, `DestroyPair` |
+| Create, resolve, or destroy persistent handles | `AnchorModel`, `CreateAnchor<P>`, `PositionResolution<P, U>`, `SpanResolution<S, U>`, `DestroyAnchor` |
 
 Text traits and position and span resolution are available in
 `texist::model`. Anchor and structural edit traits are available in

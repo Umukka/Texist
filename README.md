@@ -30,6 +30,7 @@ use in an application. [Crate guide](texist/README.md)
 
 | What your editor needs | Backend |
 | --- | --- |
+| Byte anchors over application-owned text | `AnchorPool1D` or `AnchorPool2D` |
 | Text storage in adaptive chunks | `AdaptiveSumTreeRope1D` or `AdaptiveSumTreeRope2D` |
 | Text with anchors attached to stable tree boundaries | `RopeBst1D` or `RopeBst2D` |
 | Text with anchors packed into adaptive leaves | `AnchoredAdaptiveSumTreeRope1D` or `AnchoredAdaptiveSumTreeRope2D` |
@@ -48,17 +49,17 @@ differ. [Architecture](docs/architecture.md)
 ## Benchmarks
 
 Texist benchmarks standalone text operations, anchor-only editor sessions, and
-sessions that combine text and anchors. The 0.11.0 run included these results.
+sessions that combine text and anchors.
 
-| Workload | 0.11.0 timing observations |
+| Workload | 0.12.0 observations |
 | --- | --- |
-| Combined editor sessions | Lowest replay estimates across 15 cases: Rope BST (8), Anchored adaptive SumTree (5), Anchored fixed SumTree (2). |
-| Anchor-only editor sessions | Lowest replay estimates across 15 cases: Anchor Fenwick (10), editor-core (2), Anchor BST (2), Fixed SumTree (1). |
-| Standalone rope | Lowest edit replay estimates across four cases: Fixed SumTree (2), Adaptive SumTree (1), Rope Fenwick (1). |
+| Combined editor sessions | Rope BST had the lowest replay estimate in 10 of 15 cases. |
+| Anchor-only editor sessions | Anchor Fenwick had the lowest replay estimate in 8 of 15 cases. Anchor Pool used the least peak heap among Texist anchor backends on structural medium, with slower edit replay. |
+| Standalone ropes | Adaptive SumTree had the lowest replay estimate in two of five cases. The suite also measures exact search and text snapshots. |
 
-The release report includes 274 timing measurements, 420 heap
-phase measurements, and 290 hardware-counter cases.
-[0.11.0 results](docs/benchmarks/results/v0.11.0/results.md) ·
+The release report includes 333 timing measurements, 522 heap phase
+measurements, and 349 hardware counter cases.
+[0.12.0 results](docs/benchmarks/results/v0.12.0/results.md) ·
 [All benchmark results](docs/benchmarks/results/README.md) ·
 [Methodology and reproduction](docs/benchmarks/methodology.md)
 

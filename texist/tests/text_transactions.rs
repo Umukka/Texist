@@ -6,18 +6,15 @@ use texist::{
     model::{
         AbsolutePosition, BoundsSpan, EditText, PositionResolution, PositionSliceBatch,
         ReadTextSpan, ReplaceTextError, TextEdit, TextEditBatch, TextTransactionBuilder,
-        anchor::{
-            AnchorAffinity, AnchorDeleteBehaviour, CreateAnchor, CreatePair, PairAffinity,
-            PairAnchors,
-        },
+        anchor::{AnchorAffinity, AnchorDeleteBehaviour, CreateAnchor},
         unit::{ByteUnit, Utf16Unit},
     },
 };
 
 type Position = AbsolutePosition<ByteUnit>;
-type Span = BoundsSpan<Position>;
+type ByteSpan = BoundsSpan<Position>;
 
-fn apply_mixed_transaction(mut rope: impl EditText<Utf16Unit> + ReadTextSpan<Span>) {
+fn apply_mixed_transaction(mut rope: impl EditText<Utf16Unit> + ReadTextSpan<ByteSpan>) {
     let p = Utf16Unit::position;
     let o = Utf16Unit::offset;
     let mut builder = TextTransactionBuilder::new();
@@ -38,7 +35,7 @@ fn apply_mixed_transaction(mut rope: impl EditText<Utf16Unit> + ReadTextSpan<Spa
         ["f", "🙂", "", "", "", ""],
     );
     assert_eq!(
-        rope.read_span(Span::new(ByteUnit::position(0), ByteUnit::position(11))),
+        rope.read_span(ByteSpan::new(ByteUnit::position(0), ByteUnit::position(11))),
         "aLRλbc!de!"
     );
 }
@@ -59,21 +56,17 @@ fn mixed_transactions_apply_in_snapshot_coordinates() {
 fn reject_then_commit<M>(mut rope: M)
 where
     M: EditText<ByteUnit>
-        + ReadTextSpan<Span>
+        + ReadTextSpan<ByteSpan>
         + CreateAnchor<Position>
-        + CreatePair<Span>
-        + PairAnchors
         + PositionResolution<M::Anchor, ByteUnit>,
 {
     let p = ByteUnit::position;
     let o = ByteUnit::offset;
     let anchor = rope.create_anchor(p(6), AnchorAffinity::After, AnchorDeleteBehaviour::Collapse);
-    let pair = rope.create_pair(
-        Span::new(p(5), p(7)),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
+    let endpoints = BoundsSpan::new(
+        rope.create_anchor(p(5), AnchorAffinity::Before, AnchorDeleteBehaviour::Destroy),
+        rope.create_anchor(p(7), AnchorAffinity::After, AnchorDeleteBehaviour::Destroy),
     );
-    let endpoints = rope.pair_anchors(pair.clone());
 
     let mut builder = TextTransactionBuilder::new();
     builder.push(TextEdit::replace(p(5), o(3), "ok"));
@@ -82,9 +75,8 @@ where
         rope.try_apply_transaction(&builder.build().unwrap()),
         Err(ReplaceTextError::InvalidSplit),
     );
-    assert_eq!(rope.read_span(Span::new(p(0), p(8))), "a🙂bcd");
+    assert_eq!(rope.read_span(ByteSpan::new(p(0), p(8))), "a🙂bcd");
     assert_eq!(rope.resolve_position(anchor.clone()), p(6));
-    assert!(rope.pair_anchors(pair) == endpoints);
     assert_eq!(rope.resolve_position(endpoints.start.clone()), p(5));
     assert_eq!(rope.resolve_position(endpoints.end.clone()), p(7));
 
@@ -92,9 +84,9 @@ where
     builder.push(TextEdit::replace(p(5), o(3), "ok"));
     builder.push(TextEdit::insert(p(0), ">"));
     rope.apply_transaction(&builder.build().unwrap());
-    assert_eq!(rope.read_span(Span::new(p(0), p(8))), ">a🙂ok");
+    assert_eq!(rope.read_span(ByteSpan::new(p(0), p(8))), ">a🙂ok");
     assert_eq!(rope.resolve_position(anchor), p(8));
-    assert!(rope.try_resolve_position(endpoints.start).is_err());
+    assert_eq!(rope.resolve_position(endpoints.start), p(6));
     assert!(rope.try_resolve_position(endpoints.end).is_err());
 }
 

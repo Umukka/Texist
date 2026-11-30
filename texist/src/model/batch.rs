@@ -1,8 +1,7 @@
 //! Borrowed and derived collections of positions and spans.
 
 use super::{
-    AbsolutePosition, Extent, OffsetSpan, SortedBatchError, TextOffset, TextPosition, TextSpan,
-    unit::TextUnit,
+    AbsolutePosition, Extent, SortedBatchError, TextOffset, TextPosition, TextSpan, unit::TextUnit,
 };
 use std::slice;
 
@@ -91,36 +90,6 @@ impl<U: TextUnit> TextPositionBatch for SortedAbsolutePositionBatch<'_, U> {
     }
 }
 
-/// Position bases sharing the same start and end displacements.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OffsetSpanBatch<B: TextPositionBatch, U: TextUnit> {
-    /// Indexed position bases; each member reuses the same two offsets.
-    pub bases: B,
-    /// Start displacement shared by every member.
-    pub start: TextOffset<U>,
-    /// End displacement shared by every member.
-    pub end: TextOffset<U>,
-}
-
-impl<B: TextPositionBatch, U: TextUnit> TextSpanBatch for OffsetSpanBatch<B, U> {
-    /// The representation returned for each indexed batch member.
-    type Member = OffsetSpan<B::Member, U>;
-
-    /// Return the batch member at idx; panic if the index is out of bounds.
-    fn get(&self, idx: u32) -> Self::Member {
-        OffsetSpan {
-            base: self.bases.get(idx),
-            start: self.start,
-            end: self.end,
-        }
-    }
-
-    /// Return the batch member count as a u32 coordinate-sized value.
-    fn len(&self) -> u32 {
-        self.bases.len()
-    }
-}
-
 /// Position bases sharing one signed displacement, usable as positions or spans.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtentBatch<B: TextPositionBatch, U: TextUnit> {
@@ -200,9 +169,9 @@ impl<P: TextPosition> TextPositionBatch for PositionSliceBatch<'_, P> {
 
 /// A borrowed batch of spans in caller-supplied order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpanSliceBatch<'a, S: TextSpan>(&'a [S]);
+pub struct SpanSliceBatch<'a, S>(&'a [S]);
 
-impl<'a, S: TextSpan> SpanSliceBatch<'a, S> {
+impl<'a, S> SpanSliceBatch<'a, S> {
     /// Borrow spans without allocating a batch buffer.
     ///
     /// Panics if the slice length exceeds `u32::MAX`.

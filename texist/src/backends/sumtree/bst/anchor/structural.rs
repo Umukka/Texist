@@ -13,7 +13,7 @@ use crate::{
     backends::BackendEditError as EditError,
     model::{
         BatchStructuralOffsetEditError, PositionError, StructuralOffsetEditError, TextOffset,
-        TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
+        TextPosition, TextPositionBatch, TextSize, TextSpanBatch,
         anchor::{PositionResolution, SpanResolution, StructuralEditModel},
         unit::ByteUnit,
     },
@@ -520,8 +520,7 @@ impl StructuralAnchorBst1D {
     }
 
     /// Inserts structural length, independently keeping Before anchors before
-    /// the insertion and After anchors after it. Anchor handles and pair
-    /// ownership are preserved; coincident group membership can change.
+    /// the insertion and After anchors after it. Anchor handles are preserved; coincident group membership can change.
     pub fn insert<P: TextPosition>(&mut self, pos: P, new_size: TextSize<ByteUnit>)
     where
         Self: PositionResolution<P, ByteUnit>,
@@ -532,7 +531,7 @@ impl StructuralAnchorBst1D {
 
     /// Replaces normalized bounds using deletion followed by insertion. Both
     /// endpoints are resolved before deletion can destroy their anchor handles.
-    pub fn replace_span<T: TextSpan>(&mut self, span: T, new_size: TextSize<ByteUnit>)
+    pub fn replace_span<T>(&mut self, span: T, new_size: TextSize<ByteUnit>)
     where
         Self: SpanResolution<T, ByteUnit>,
     {
@@ -559,10 +558,9 @@ impl StructuralAnchorBst1D {
     }
 
     /// Deletes normalized bounds. Interior anchors are destroyed, as are After
-    /// anchors at the start and Before anchors at the end. A pair is destroyed
-    /// if either endpoint is selected, including its other endpoint. Surviving
-    /// edge anchors share one boundary after deletion. Empty deletion is a no-op.
-    pub fn delete_span<T: TextSpan>(&mut self, span: T)
+    /// anchors at the start and Before anchors at the end, subject to each anchor’s
+    /// deletion behavior. Surviving edge anchors share a boundary after deletion.
+    pub fn delete_span<T>(&mut self, span: T)
     where
         Self: SpanResolution<T, ByteUnit>,
     {

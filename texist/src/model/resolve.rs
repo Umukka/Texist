@@ -1,8 +1,8 @@
 //! Resolve positions and spans to absolute coordinates.
 
 use super::{
-    AbsolutePosition, BoundsSpan, PositionError, TextPosition, TextSize, TextSpan,
-    anchor::AnchorModel, unit::TextUnit,
+    AbsolutePosition, BoundsSpan, PositionError, TextPosition, TextSize, anchor::AnchorModel,
+    unit::TextUnit,
 };
 
 /// Resolve a position representation to an absolute coordinate in U.
@@ -40,10 +40,10 @@ pub trait PositionResolution<P: TextPosition, U: TextUnit> {
 }
 
 /// Resolve span endpoints and lengths in a chosen coordinate unit.
-pub trait SpanResolution<S: TextSpan, U: TextUnit>: AnchorModel {
+pub trait SpanResolution<S, U: TextUnit>: AnchorModel {
     /// Resolve both endpoints in U, preserving their representation's direction.
     ///
-    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
+    /// Extent evaluates its base once. Bounds resolve their endpoints.
     /// Rows exclude LF, and Point spans cover the row prefix through the column.
     fn try_resolve_span(&self, span: S) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError>;
 

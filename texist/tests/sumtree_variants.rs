@@ -1,4 +1,5 @@
 use texist::model::anchor::AnchorDeleteBehaviour;
+use texist::model::anchor::CreateAnchor;
 use texist::{
     backends::{
         AdaptiveSumTreeAnchor1D, AnchoredAdaptiveSumTree, BackendEditError as EditError,
@@ -8,8 +9,8 @@ use texist::{
         BatchStructuralOffsetEditError, BoundsSpan, PositionSliceBatch, StructuralEdit,
         StructuralEditBatch,
         anchor::{
-            AnchorAffinity, CoincidentAnchorAccess, PairAffinity, PositionResolution,
-            SpanResolution, StructuralEditModel,
+            AnchorAffinity, CoincidentAnchorAccess, PositionResolution, SpanResolution,
+            StructuralEditModel,
         },
         unit::ByteUnit,
     },
@@ -162,7 +163,7 @@ fn custom_segments_can_split_with_live_anchor_handles() {
 }
 
 #[test]
-fn length_only_edits_update_pairs_and_reject_overlapping_batches() {
+fn length_only_edits_update_anchors_and_reject_overlapping_batches() {
     let mut tree = AdaptiveSumTreeAnchor1D::with_size(ByteUnit::size(6000));
     let at = ByteUnit::position(2048);
     let before = tree
@@ -182,13 +183,18 @@ fn length_only_edits_update_pairs_and_reject_overlapping_batches() {
     .unwrap();
     assert_eq!(tree.resolve_position(before).raw, 2048);
     assert_eq!(tree.resolve_position(after).raw, 5048);
-    let pair = tree
-        .try_create_pair(
-            BoundsSpan::new(ByteUnit::position(5000), ByteUnit::position(7500)),
-            PairAffinity::Outer,
+    let endpoints = BoundsSpan::new(
+        tree.create_anchor(
+            ByteUnit::position(5000),
+            AnchorAffinity::Before,
             AnchorDeleteBehaviour::Destroy,
-        )
-        .unwrap();
+        ),
+        tree.create_anchor(
+            ByteUnit::position(7500),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        ),
+    );
 
     let starts = [ByteUnit::position(4), ByteUnit::position(2)];
     let starts = PositionSliceBatch::new(&starts);
@@ -202,7 +208,7 @@ fn length_only_edits_update_pairs_and_reject_overlapping_batches() {
         Err(BatchStructuralOffsetEditError::OverlappingEdits)
     );
     assert_eq!(tree.size().raw, 9000);
-    assert!(tree.try_resolve_span(pair).is_ok());
+    assert!(tree.try_resolve_span(endpoints.clone()).is_ok());
 
     tree.try_apply_structural_edit(StructuralEdit::delete(
         ByteUnit::position(6500),
@@ -210,7 +216,7 @@ fn length_only_edits_update_pairs_and_reject_overlapping_batches() {
     ))
     .unwrap();
     assert_eq!(tree.size().raw, 5000);
-    assert!(tree.try_resolve_span(pair).is_err());
+    assert!(tree.try_resolve_span(endpoints.clone()).is_err());
     assert!(tree.try_resolve_anchor::<ByteUnit>(after).is_err());
     assert_eq!(tree.resolve_position(before).raw, 2048);
 

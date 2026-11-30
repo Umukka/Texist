@@ -7,8 +7,7 @@ use texist::{
         AbsolutePosition, BoundsSpan, SpanSliceBatch, TextSize,
         anchor::{
             AnchorAffinity::{After, Before},
-            AnchorHandle, CoincidentAnchorAccess, CreateAnchor, CreatePair, PairAffinity,
-            PairAnchors, SpanResolution,
+            AnchorHandle, CoincidentAnchorAccess, CreateAnchor, SpanResolution,
         },
         unit::ByteUnit,
     },
@@ -64,42 +63,24 @@ fn edits_preserve_both_affinities_across_empty_chunks() {
 }
 
 #[test]
-fn pair_ownership_crosses_chunks_and_removes_the_other_endpoint() {
+fn range_endpoints_are_independent_across_chunks() {
     let mut model = Model::with_size(TextSize::new(40), TextSize::new(10));
     let standalone = model.create_anchor(Position::new(2), Before, AnchorDeleteBehaviour::Destroy);
-    let pair = model.create_pair(
-        span(10, 34),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
-    );
-    let bounds = model.pair_anchors(pair);
+    let start = model.create_anchor(Position::new(10), Before, AnchorDeleteBehaviour::Destroy);
+    let end = model.create_anchor(Position::new(34), After, AnchorDeleteBehaviour::Destroy);
     model.try_destroy_anchor(standalone).unwrap();
-    assert_eq!(model.anchor_pair(bounds.start), Some(pair));
-    assert_eq!(model.anchor_pair(bounds.end), Some(pair));
-    assert_eq!(
-        model.try_destroy_anchor(bounds.start),
-        Err(EditError::PairOwnedAnchor)
-    );
     model.insert(Position::new(20), TextSize::new(3));
-    assert_eq!(model.resolve_span(pair), span(10, 37));
+    assert_eq!(
+        model.resolve_span(BoundsSpan::new(start, end)),
+        span(10, 37)
+    );
     model.delete_span(span(9, 11));
     assert_eq!(
-        model.try_resolve_anchor(bounds.start),
+        model.try_resolve_anchor(start),
         Err(EditError::InvalidHandle)
     );
-    assert_eq!(
-        model.try_resolve_anchor(bounds.end),
-        Err(EditError::InvalidHandle)
-    );
-    assert_eq!(model.try_destroy_pair(pair), Err(EditError::InvalidHandle));
-
-    let pair = model.create_pair(
-        span(15, 25),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
-    );
-    model.delete_span(span(10, 30));
-    assert_eq!(model.try_destroy_pair(pair), Err(EditError::InvalidHandle));
+    assert_eq!(model.try_resolve_anchor(end), Ok(Position::new(35)));
+    model.try_destroy_anchor(end).unwrap();
 }
 
 #[test]

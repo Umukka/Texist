@@ -112,15 +112,25 @@ impl<U: TextUnit> TextTransactionBuilder<U> {
     where
         B: TextPositionBatch<Member = AbsolutePosition<U>>,
     {
-        let count = batch.positions.len();
-        if count == 0 {
+        let edits =
+            (0..batch.positions.len()).map(|index| (batch.positions.get(index), batch.offset));
+        self.push_shared(edits, batch.content);
+    }
+
+    pub(super) fn push_shared(
+        &mut self,
+        edits: impl IntoIterator<Item = (AbsolutePosition<U>, TextOffset<U>)>,
+        content: &str,
+    ) {
+        let mut edits = edits.into_iter();
+        let Some((base, offset)) = edits.next() else {
             return;
-        }
-        let content = self.store_content(batch.content);
-        self.edits.reserve(count as usize);
-        for index in 0..count {
-            let base = batch.positions.get(index);
-            self.push_edit(base, batch.offset, content.clone());
+        };
+        let content = self.store_content(content);
+        self.edits.reserve(edits.size_hint().0.saturating_add(1));
+        self.push_edit(base, offset, content.clone());
+        for (base, offset) in edits {
+            self.push_edit(base, offset, content.clone());
         }
     }
 

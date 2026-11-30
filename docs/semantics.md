@@ -47,7 +47,7 @@ edits right to left or group eligible edits that affect the same storage
 region. Text batch results contain one removed string per input, in input
 order. [Editing guide](guides/editing.md)
 
-## Anchors and pairs
+## Anchors
 
 | Anchor before an edit | Result |
 | --- | --- |
@@ -57,17 +57,15 @@ order. [Editing guide](guides/editing.md)
 | `Before` at deletion start, or `After` at deletion end | Survives. |
 | `After` at deletion start, or `Before` at deletion end | Covered by the deletion. |
 
-Choose an immutable `AnchorDeleteBehaviour` when creating anchors or pairs.
+Choose an immutable `AnchorDeleteBehaviour` when creating anchors.
 `Destroy` invalidates a covered handle. `Collapse` preserves the handle at
 the deletion seam. If the edit inserts replacement text, a covered
 `Before` anchor collapses to its start and a covered `After` anchor to
 its end. The surviving outer edge anchors still bracket the replacement.
 
-Both endpoints of a pair use its selected behaviour. Destroying a covered
-endpoint invalidates the pair and both endpoints. Collapsing a covered
-endpoint keeps the pair and both endpoint identities. Endpoint order remains
-the caller's original order, so resolve and normalize the bounds as needed.
-Explicit destruction of pair-owned endpoints goes through the pair.
+Applications can represent a tracked range as `BoundsSpan` of two
+independent anchors. The application owns each endpoint separately and
+decides what to do when an endpoint is destroyed.
 
 Handles are valid only while live and only with the originating model. Pool
 slots can be reused after destruction. Use the model's comparison and

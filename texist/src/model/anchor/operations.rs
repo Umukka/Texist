@@ -2,7 +2,7 @@
 
 use super::{AnchorModel, SpanResolution};
 use crate::model::{
-    AbsolutePosition, BoundsSpan, PositionError, TextPosition, TextSize, TextSpan, unit::TextUnit,
+    AbsolutePosition, BoundsSpan, PositionError, TextPosition, TextSize, unit::TextUnit,
 };
 use std::cmp;
 
@@ -87,7 +87,7 @@ pub trait PositionOperations<P: TextPosition>: AnchorModel {
 /// An empty intersection is None. Touching nonempty spans can form a union;
 /// disjoint nonempty spans cannot. Empty spans are ignored in unions; two empty
 /// spans select the earlier position.
-pub trait SpanOperations<S: TextSpan, U: TextUnit>: AnchorModel {
+pub trait SpanOperations<S, U: TextUnit>: AnchorModel {
     /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
     fn resolve_intersection(&mut self, s1: S, s2: S) -> Option<BoundsSpan<AbsolutePosition<U>>>;
 

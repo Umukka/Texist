@@ -6,12 +6,12 @@ use crate::model::anchor::AnchorDeleteBehaviour;
 use crate::{
     backends::{AnchorBst, BstAnchor as Anchor, StructuralSegment2D, TextMetadata},
     model::{
-        AbsolutePosition, BoundsSpan, Extent, OffsetSpan, Point, PositionSliceBatch,
-        ReadTextPosition, ReadTextSpan, Row, SpanSliceBatch, TextOffset, TextSize,
+        AbsolutePosition, BoundsSpan, Extent, Point, PositionSliceBatch, ReadTextPosition,
+        ReadTextSpan, Row, SpanSliceBatch, TextOffset, TextSize,
         anchor::{
-            AnchorAffinity, AnchorHandle, CoincidentAnchorAccess, CreateAnchor, CreatePair,
-            DestroyAnchor, PairAffinity, PositionQuery, PositionResolution, SpanOperations,
-            SpanQuery, SpanResolution, StructuralEditModel,
+            AnchorAffinity, AnchorHandle, CoincidentAnchorAccess, CreateAnchor, DestroyAnchor,
+            PositionQuery, PositionResolution, SpanOperations, SpanQuery, SpanResolution,
+            StructuralEditModel,
         },
         unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
     },
@@ -248,14 +248,9 @@ fn reads_cross_leaf_boundaries_and_handle_all_native_units() {
     rope.read_span_into(span(1, original.len()), &mut buffer);
     assert_eq!(buffer, format!("prefix:{}", &original[1..]));
     let base = anchors[3];
-    let relative = OffsetSpan::new(base, TextOffset::<ByteUnit>::new(-6), TextOffset::new(0));
+    let relative = Extent::new(base, TextOffset::<ByteUnit>::new(-6));
     assert_eq!(rope.read_span(relative), "é🙂");
-    let pair = rope.create_pair(
-        Row::new(1),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
-    );
-    assert_eq!(rope.read_span(pair), "界x");
+    assert_eq!(rope.read_span(Row::new(1)), "界x");
     for anchor in anchors {
         rope.destroy_anchor(anchor);
     }
@@ -350,10 +345,17 @@ fn batch_edits_inside_leaves_match_snapshot_string_replacements() {
             )
         })
         .collect();
-    let pair = rope.create_pair(
-        BoundsSpan::new(marks[0], marks[2]),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
+    let pair = BoundsSpan::new(
+        rope.create_anchor(
+            marks[0],
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        ),
+        rope.create_anchor(
+            marks[2],
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        ),
     );
     let edits = [(13, 15), (8, 9), (2, 4), (8, 8), (9, 11), (8, 8), (20, 20)];
     let replacement = "🧪\n";
@@ -384,7 +386,7 @@ fn batch_edits_inside_leaves_match_snapshot_string_replacements() {
         let actual: AbsolutePosition<ByteUnit> = rope.resolve_position(anchor);
         assert_eq!(actual.raw, shifted(original));
     }
-    let actual: BoundsSpan<AbsolutePosition<ByteUnit>> = rope.resolve_span(pair);
+    let actual: BoundsSpan<AbsolutePosition<ByteUnit>> = rope.resolve_span(pair.clone());
     assert_eq!(
         (actual.start.raw, actual.end.raw),
         (shifted(7), shifted(17))
@@ -627,16 +629,23 @@ fn line_point_and_nested_extent_coverage() {
         rope.read_span(BoundsSpan::new(row.start(), Row::new(2).start())),
         "界🙂x\n"
     );
-    let pair = rope.create_pair(
-        OffsetSpan::new(
-            row.start(),
-            TextOffset::<CharUnit>::new(1),
-            TextOffset::new(3),
+    let bounds = rope.resolve_span(BoundsSpan::new(
+        Extent::new(row.start(), TextOffset::<CharUnit>::new(1)),
+        Extent::new(row.start(), TextOffset::new(3)),
+    ));
+    let anchored = BoundsSpan::new(
+        rope.create_anchor(
+            bounds.start,
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
         ),
-        PairAffinity::Inner,
-        AnchorDeleteBehaviour::Destroy,
+        rope.create_anchor(
+            bounds.end,
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        ),
     );
-    assert_eq!(rope.read_span(pair), "🙂x");
+    assert_eq!(rope.read_span(anchored), "🙂x");
     let common: Option<BoundsSpan<AbsolutePosition<CharUnit>>> = rope.resolve_intersection(
         Point::new(row, TextSize::new(2)),
         Point::new(row, TextSize::new(3)),
@@ -758,14 +767,21 @@ fn extent_bounds_share_a_base_without_changing_span_algebra() {
 }
 
 #[test]
-fn mixed_batch_handles_pair_destruction_between_leaf_runs() {
+fn mixed_batch_handles_anchor_destruction_between_leaf_runs() {
     let original = "0123456789012345678901234567890123456789";
     let setup = || {
         let mut rope = RopeBst2D::from_text(original);
-        rope.create_pair(
-            span(10, 27),
-            PairAffinity::Outer,
-            AnchorDeleteBehaviour::Destroy,
+        let removed = BoundsSpan::new(
+            rope.create_anchor(
+                pos(10),
+                AnchorAffinity::Before,
+                AnchorDeleteBehaviour::Destroy,
+            ),
+            rope.create_anchor(
+                pos(27),
+                AnchorAffinity::After,
+                AnchorDeleteBehaviour::Destroy,
+            ),
         );
         let before = rope.create_anchor(
             pos(18),
@@ -777,7 +793,7 @@ fn mixed_batch_handles_pair_destruction_between_leaf_runs() {
             AnchorAffinity::After,
             AnchorDeleteBehaviour::Destroy,
         );
-        (rope, [before, after])
+        (rope, [before, after], removed)
     };
     let edits = [
         (2, 3),
@@ -790,7 +806,7 @@ fn mixed_batch_handles_pair_destruction_between_leaf_runs() {
         (36, 37),
     ];
     let replacement = "🧪\n";
-    let (mut singles, single_marks) = setup();
+    let (mut singles, single_marks, _) = setup();
     for (start, end) in edits.into_iter().rev() {
         singles.replace_or_panic(span(start, end), replacement);
     }
@@ -798,7 +814,7 @@ fn mixed_batch_handles_pair_destruction_between_leaf_runs() {
     let spans = edits.map(|(a, b)| span(a, b));
     let spans = SpanSliceBatch::new(&spans);
     for checked in [false, true] {
-        let (mut batch, batch_marks) = setup();
+        let (mut batch, batch_marks, removed) = setup();
         if checked {
             batch.try_batch_replace(&spans, replacement).unwrap();
         } else {
@@ -809,8 +825,12 @@ fn mixed_batch_handles_pair_destruction_between_leaf_runs() {
             let actual: AbsolutePosition<ByteUnit> = batch.resolve_position(a);
             assert_eq!(actual, singles.resolve_position(b));
         }
-        let remaining = batch.query_span_contains_pairs(span(0, expected.len()));
-        assert!(remaining.0.is_empty());
+        assert!(
+            PositionResolution::<_, ByteUnit>::try_resolve_position(&batch, removed.start).is_err()
+        );
+        assert!(
+            PositionResolution::<_, ByteUnit>::try_resolve_position(&batch, removed.end).is_err()
+        );
     }
 }
 
@@ -845,7 +865,7 @@ fn viewport_rows_and_manual_anchor_snapshot_preserve_caller_order() {
 }
 
 #[test]
-fn leaf_replacements_keep_before_cut_pairs_and_refresh_changed_metadata() {
+fn leaf_replacements_keep_before_cut_anchors_and_refresh_changed_metadata() {
     let original = "abcdefgh\nijklm\nno";
     let mut rope = RopeBst2D::from_text(original);
     let caret = rope.create_anchor(
@@ -858,32 +878,35 @@ fn leaf_replacements_keep_before_cut_pairs_and_refresh_changed_metadata() {
         AnchorAffinity::After,
         AnchorDeleteBehaviour::Destroy,
     );
-    let pair = rope.create_pair(
-        BoundsSpan::new(caret, later),
-        PairAffinity::Outer,
-        AnchorDeleteBehaviour::Destroy,
+    let pair = BoundsSpan::new(
+        rope.create_anchor(
+            caret,
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Destroy,
+        ),
+        rope.create_anchor(later, AnchorAffinity::After, AnchorDeleteBehaviour::Destroy),
     );
     let edits = [span(2, 4), span(6, 8), span(10, 12)];
     let edits = SpanSliceBatch::new(&edits);
 
     rope.batch_replace_or_panic(&edits, "XY");
     assert_text(&rope, "abXYefXY\niXYlm\nno");
-    assert_eq!(rope.resolve_span(pair), span(2, 14));
+    assert_eq!(rope.resolve_span(pair.clone()), span(2, 14));
 
     // Equal byte lengths can still change line metadata and Unicode counts.
     rope.replace_or_panic(span(2, 4), "\nQ");
     assert_text(&rope, "ab\nQefXY\niXYlm\nno");
-    assert_eq!(rope.resolve_span(pair), span(2, 14));
+    assert_eq!(rope.resolve_span(pair.clone()), span(2, 14));
     rope.replace_or_panic(span(2, 4), "é");
     assert_text(&rope, "abéefXY\niXYlm\nno");
-    assert_eq!(rope.resolve_span(pair), span(2, 14));
+    assert_eq!(rope.resolve_span(pair.clone()), span(2, 14));
 }
 
 #[test]
 fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
     use crate::{
         backends::BackendEditError as EditError,
-        model::{EditText, ReplaceTextError, TextEdit, TextOffset, anchor::PairAnchors},
+        model::{EditText, ReplaceTextError, TextEdit, TextOffset},
     };
 
     let mut rope = RopeBst2D::from_text("abcdefg");
@@ -922,18 +945,18 @@ fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
             AnchorDeleteBehaviour::Destroy,
         )
         .unwrap();
-    let pair = rope
-        .try_create_pair(
-            span(2, 6),
-            PairAffinity::Outer,
+    let endpoints = BoundsSpan::new(
+        rope.create_anchor(
+            pos(2),
+            AnchorAffinity::Before,
             AnchorDeleteBehaviour::Destroy,
-        )
-        .unwrap();
-    assert_eq!(
-        rope.try_destroy_anchor(rope.pair_anchors(pair).start),
-        Err(EditError::PairOwnedAnchor)
+        ),
+        rope.create_anchor(
+            pos(6),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Destroy,
+        ),
     );
-
     assert_eq!(
         rope.try_delete(span(1, 5)),
         Err(EditError::ReferenceOverflow)
@@ -944,7 +967,7 @@ fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
     );
     assert_eq!(text(&rope), "abcdefg");
     assert_eq!(rope.resolve_position(interior), pos(3));
-    assert_eq!(rope.resolve_span(pair), span(2, 6));
+    assert_eq!(rope.resolve_span(endpoints.clone()), span(2, 6));
     assert!(left.iter().all(|&a| rope.resolve_position(a) == pos(1)));
     assert!(right.iter().all(|&a| rope.resolve_position(a) == pos(5)));
 
@@ -967,7 +990,11 @@ fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
         rope.try_destroy_anchor(interior),
         Err(EditError::InvalidHandle)
     );
-    assert_eq!(rope.try_destroy_pair(pair), Err(EditError::InvalidHandle));
+    assert_eq!(
+        rope.try_destroy_anchor(endpoints.start),
+        Err(EditError::InvalidHandle)
+    );
+    assert_eq!(rope.resolve_position(endpoints.end), pos(2));
 }
 
 #[test]

@@ -11,9 +11,9 @@ with `with_size` and apply structural edits whenever the text changes.
 `with_root(StructuralSegment2D::from(text))`. Pass replacement LF offsets
 through `StructuralEditModel` when applying an edit.
 
-Anchors and pair endpoints can share a position. The backend retains the
+Anchors can share a position. The backend retains the
 boundary while it has live references. Use the model traits to create and
-resolve handles, and to destroy anchors or pairs once the editor releases
+resolve handles, and to destroy anchors once the editor releases
 them. The BST backend also provides boundary navigation for callers that
 need to move among retained positions.
 

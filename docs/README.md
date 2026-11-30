@@ -32,7 +32,7 @@ current checkout.
 - [Choosing a backend](guides/choosing-a-backend.md)
 - [Model interface](guides/model-interface.md)
 
-- [Anchors and pairs](guides/anchors.md)
+- [Anchors and tracked ranges](guides/anchors.md)
 - [Unicode coordinates, rows, and viewports](guides/coordinates.md)
 - [Single edits, batch edits, and external text storage](guides/editing.md)
 - [Linear and branching edit history](guides/edit_history.md)

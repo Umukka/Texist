@@ -28,7 +28,7 @@ the chunks they touch.
 
 Each anchor stores its chunk number and a local handle. Resolving an anchor
 looks up its local entry, then adds the prefix size of all preceding chunks.
-The local entry stores its byte position, affinity, and optional owning pair.
+The local entry stores its byte position, affinity, and deletion behavior.
 The handle keeps its identity through edits. When a collapse moves an
 anchor to a different chunk, the model redirects the original handle.
 Destroying an anchor releases its handle for later reuse.
@@ -50,8 +50,7 @@ to update them and relocate anchors in one operation.
 
 `RopeFenwick1D` and `RopeFenwick2D` store UTF-8 text directly over the
 Fenwick tree. `AnchoredRopeFenwick1D` and `AnchoredRopeFenwick2D` specialize
-`AnchorFenwick` with the same text chunks and add anchor relocation and
-pair ownership. Both families use `EditText` and count bytes, Unicode
+`AnchorFenwick` with the same text chunks and add anchor relocation. Both families use `EditText` and count bytes, Unicode
 scalars, and UTF-16 code units. The 2D variants also count LF bytes and
 support row and viewport reads.
 
@@ -78,7 +77,7 @@ preceding row, and a trailing LF creates an empty final row.
 Both variants accept `StructuralEdit` and `StructuralEditBatch` through
 `StructuralEditModel`. The 2D variant uses `new_lines` for the replacement's
 LF byte offsets. The 1D variant ignores that field. Both use the same
-anchor and pair rules.
+anchor rules.
 
 ## Chunk seams and affinity
 
@@ -122,17 +121,11 @@ checked span edits on the anchor index. The caller owns synchronization
 with the text buffer.
 [External text storage guide](../guides/editing.md#coordinate-with-an-external-text-buffer)
 
-## Anchor and pair ownership
+## Anchor ownership
 
-A standalone anchor owns one local anchor entry and can be destroyed directly.
-A pair owns two endpoint anchors and one pair record. The endpoints may live
-in different chunks. Destroy a pair through its pair handle. Directly
-destroying either pair-owned endpoint returns `PairOwnedAnchor`.
-
-If an edit destroys either endpoint of a pair, AnchorFenwick removes the pair
-and its other endpoint as well. A pair created with `Collapse` keeps both
-endpoint handles. The edit's affinity rules decide whether endpoints
-on the replaced range's edges survive. An empty insertion removes no anchors.
+Each anchor owns one local entry and can be destroyed directly. During
+an edit, covered anchors are destroyed or collapse according to the
+behavior selected at creation. Affinity determines coverage at each edge.
 
 The start and end sentinels represent document offsets zero and the current
 document size. They are not stored in chunk anchor lists and cannot be

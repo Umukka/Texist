@@ -1,3 +1,4 @@
+use texist::model::anchor::{AnchorAffinity, AnchorDeleteBehaviour};
 use texist::{
     backends::{
         AnchoredAdaptiveSumTreeRope2D, AnchoredFixedSumTreeRope2D, AnchoredRopeFenwick2D, RopeBst2D,
@@ -8,8 +9,7 @@ use texist::{
         anchor::{
             AnchorAffinity::{After, Before},
             AnchorDeleteBehaviour::{Collapse, Destroy},
-            CoincidentAnchorAccess, CreateAnchor, CreatePair, DestroyAnchor, PairAffinity,
-            PairAnchors,
+            CoincidentAnchorAccess, CreateAnchor, DestroyAnchor,
         },
         unit::ByteUnit,
     },
@@ -20,8 +20,6 @@ type Position = AbsolutePosition<ByteUnit>;
 fn collapse_across_storage<M>(mut model: M)
 where
     M: CreateAnchor<Position>
-        + CreatePair<BoundsSpan<Position>>
-        + PairAnchors
         + DestroyAnchor
         + CoincidentAnchorAccess
         + PositionResolution<M::Anchor, ByteUnit>
@@ -33,17 +31,22 @@ where
     let before = model.create_anchor(p(5000), Before, Collapse);
     let after = model.create_anchor(p(7000), After, Collapse);
     let removed = model.create_anchor(p(5000), Before, Destroy);
-    let pair = model.create_pair(
-        BoundsSpan::new(p(3000), p(6500)),
-        PairAffinity::Outer,
-        Collapse,
+    let endpoints = BoundsSpan::new(
+        model.create_anchor(
+            p(3000),
+            AnchorAffinity::Before,
+            AnchorDeleteBehaviour::Collapse,
+        ),
+        model.create_anchor(
+            p(6500),
+            AnchorAffinity::After,
+            AnchorDeleteBehaviour::Collapse,
+        ),
     );
-    let endpoints = model.pair_anchors(pair.clone());
     model.apply_edit(TextEdit::new(p(1001), ByteUnit::offset(6500), "😀"));
     assert_eq!(model.resolve_position(before.clone()), p(1001));
     assert_eq!(model.resolve_position(after), p(1005));
     assert!(model.try_resolve_position(removed).is_err());
-    assert!(model.pair_anchors(pair) == endpoints);
     assert_eq!(model.resolve_position(endpoints.start), p(1001));
     assert_eq!(model.resolve_position(endpoints.end), p(1005));
     let group = model.coincident_anchors_of(before.clone());

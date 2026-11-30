@@ -25,7 +25,7 @@ capabilities when writing generic editor code. [Model module](../texist/src/mode
 | Layer | Responsibility |
 | --- | --- |
 | [BST](data-structures/bst.md) | Maintains a binary subdivision, stable boundary identities, and local segment summaries. |
-| [BST anchor models](../texist/src/backends/sumtree/bst/anchor/mod.rs) | Give boundaries affinity, direct anchor or pair ownership, and positional queries. Structural variants hold lengths and optional line metadata. Rope variants own UTF-8 text. |
+| [BST anchor models](../texist/src/backends/sumtree/bst/anchor/mod.rs) | Give boundaries affinity, anchor ownership, and positional queries. Structural variants hold lengths and optional line metadata. Rope variants own UTF-8 text. |
 | [Shared binary topology](../texist/src/sumtree/topology.rs) | Defines implicit node indices and branch directions for BST and AdaptiveSumTree. FixedSumTree shares the complete-tree splitting rule. |
 | [AdaptiveSumTree](data-structures/adaptive_sumtree.md) | Indexes an ordered sequence of leaves with cached summaries and permits seams to move as leaves are replaced. |
 | [FixedSumTree](data-structures/fixed_sumtree.md) | Stores summaries in a fixed-depth tree over stable leaf slots. |
@@ -50,8 +50,8 @@ caller-supplied line metadata. [Coordinate guide](guides/coordinates.md)
 3. The backend commits the edit using its own layout. A BST can mutate and
    subdivide segments. An `AdaptiveSumTree` can update a leaf or replace a span of leaves.
    AnchorFenwick adjusts the weights of its existing chunks.
-4. An anchor-aware backend updates affinities at the affected positions and
-   tears down pairs that lose an endpoint. Tree summaries or chunk-prefix
+4. An anchor-aware backend updates anchors according to their affinity and
+   deletion behavior. Tree summaries or chunk-prefix
    weights reflect the new document after the edit.
 
 [Edit semantics and failure behavior](semantics.md)

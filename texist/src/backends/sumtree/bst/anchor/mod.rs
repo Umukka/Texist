@@ -1,9 +1,7 @@
-//! Anchor and pair ownership on top of an implicit Boundary Subdivision Tree.
+//! Anchor ownership on top of an implicit Boundary Subdivision Tree.
 //!
 //! Each stored anchor owns one boundary reference and one slot in that boundary's
-//! reverse membership list. A pair owns both endpoint anchors. Text deletion
-//! destroys selected anchors; selecting either pair endpoint destroys the whole
-//! pair. Sentinels resolve to document edges without stored anchor entries.
+//! reverse membership list. Sentinels resolve to document edges without stored anchor entries.
 //!
 //! Handles are model-local and cease to be usable after destruction. Their derived
 //! ordering compares allocation IDs; position ordering is provided by the model.
@@ -14,17 +12,16 @@ use crate::{
     backends::BackendEditError as EditError,
     model::{
         AbsolutePosition, AnchorCreationError, BatchAnchorCreationError, BoundsSpan,
-        DestroyAnchorError, Extent, ExtentBatch, InvalidHandle, LineEnd, LineStart, OffsetSpan,
-        Point, PositionError, PositionSliceBatch, Row, SortedAbsolutePositionBatch, TextOffset,
-        TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
+        DestroyAnchorError, Extent, ExtentBatch, InvalidHandle, LineEnd, LineStart, Point,
+        PositionError, PositionSliceBatch, Row, SortedAbsolutePositionBatch, TextOffset,
+        TextPosition, TextPositionBatch, TextSize, TextSpanBatch,
         anchor::{
             AnchorAffinity, AnchorContainsRelation, AnchorDeleteBehaviour, AnchorDistance,
-            AnchorHandle, AnchorModel, AtRelation, BatchCreateAnchors, BatchCreatePairs,
-            BetweenRelation, CoincidentAnchorAccess, CoincidentAnchorsHandle, ContainsRelation,
-            CreateAnchor, CreatePair, DestroyAnchor, DestroyPair, PairAffinity, PairAnchors,
-            PairContainsRelation, PairHandle, PositionOperations, PositionQuery,
-            PositionQueryResult, PositionResolution, SpanOperations, SpanQuery, SpanQueryResult,
-            SpanResolution, SurroundingAnchors,
+            AnchorHandle, AnchorModel, AtRelation, BatchCreateAnchors, BetweenRelation,
+            CoincidentAnchorAccess, CoincidentAnchorsHandle, ContainsRelation, CreateAnchor,
+            DestroyAnchor, PositionOperations, PositionQuery, PositionQueryResult,
+            PositionResolution, SpanOperations, SpanQuery, SpanQueryResult, SpanResolution,
+            SurroundingAnchors,
         },
         unit::{ByteUnit, TextUnit},
     },
@@ -36,24 +33,22 @@ use crate::{
         },
     },
 };
-use std::{cmp, collections::HashSet, mem::MaybeUninit, num::NonZeroU32, ops::Range, slice};
+use std::{cmp, mem::MaybeUninit, num::NonZeroU32, ops::Range, slice};
 use unyk::{
     collections::{SlabArray, SlabPool, SmallVec},
     mem::OutputBuffer,
 };
 
-/// An anchor/pair model whose boundaries are stored in a generic BST.
+/// An anchor model whose boundaries are stored in a generic BST.
 ///
 /// Anchor affinity and ownership live here, independently of segment storage.
 /// Queries can enumerate coincident groups without allocating one result per
-/// anchor. Contained-pair queries can find candidates through those groups.
+/// anchor.
 pub struct AnchorBst<S: TextSegment, const MAX_WEIGHT: u32 = { u32::MAX }> {
     /// Structural storage, kept independent of anchor ownership and stickiness.
     bst: Bst<S, MAX_WEIGHT>,
     /// Pool of live anchor ownership records.
     anchors: SlabPool<AnchorEntry>,
-    /// Pool of records owning both endpoints of each live pair.
-    pairs: SlabPool<PairEntry>,
     // Boundary IDs index this table; group membership is owned by AnchorBst.
     /// Reverse lists indexed by boundary ID, with the first anchor stored inline.
     coincident_anchors: SlabArray<SmallVec<Anchor, 1>>,
@@ -69,8 +64,6 @@ struct AnchorEntry {
     /// Independent insertion stickiness and deletion-edge inclusion.
     affinity: AnchorAffinity,
     delete_behaviour: AnchorDeleteBehaviour,
-    /// Direct ownership or the pair owning this endpoint.
-    user: AnchorUser,
 }
 
 /// An opaque group of anchors sharing a boundary. Membership can change, and
@@ -120,31 +113,6 @@ fn offset_position<U: TextUnit>(base: AbsolutePosition<U>, offset: i32) -> Absol
     )
 }
 
-/// Test complete pair containment, including empty pairs only at positions in the nonempty query interval.
-fn pair_within_span(start: u32, end: u32, pair_start: u32, pair_end: u32) -> bool {
-    // Empty pairs are included only when their position is in [start, end).
-    start < end && start <= pair_start && pair_start < end && pair_end <= end
-}
-
-/// Test pair enclosure; an empty query uses half-open position containment.
-fn pair_encloses_span(start: u32, end: u32, pair_start: u32, pair_end: u32) -> bool {
-    pair_start <= start
-        && if start == end {
-            start < pair_end
-        } else {
-            end <= pair_end
-        }
-}
-
-/// Ownership of an anchor: direct caller ownership or one endpoint of a pair.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnchorUser {
-    /// The caller owns this anchor independently of any pair.
-    Direct,
-    /// This anchor is an endpoint owned by the specified pair.
-    Pair(Pair),
-}
-
 // Only a start cut whose entire group stays before inserted text can
 // participate in a leaf replacement without changing anchor ownership.
 fn preserves_start_cut<'a>(
@@ -157,15 +125,6 @@ fn preserves_start_cut<'a>(
             .iter()
             .all(|anchor| anchors.get_strict(anchor.as_usize()).affinity == AnchorAffinity::Before)
     }
-}
-
-/// The two endpoint anchors owned by a pair.
-#[derive(Debug, Clone)]
-struct PairEntry {
-    /// Start-role anchor owned by this pair.
-    start: Anchor,
-    /// End-role anchor owned by this pair.
-    end: Anchor,
 }
 
 // Keep an anchor-relative origin when the input supplies one, so relative
@@ -241,9 +200,9 @@ impl<const MAX_WEIGHT: u32, S: TextSegment, P: QueryOrigin<S, U, MAX_WEIGHT>, U:
 
 /// Private adapter resolving a span to two absolute query coordinates.
 ///
-/// OffsetSpan and Extent evaluate their common base once. Normalization and final
+/// An extent evaluates its base once. Normalization and final
 /// document-bound checks are performed by the query entry point.
-trait QuerySpanBounds<S: TextSegment, U: TextUnit, const MAX_WEIGHT: u32>: TextSpan {
+trait QuerySpanBounds<S: TextSegment, U: TextUnit, const MAX_WEIGHT: u32> {
     /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
     fn query_bounds(self, model: &AnchorBst<S, MAX_WEIGHT>) -> (u32, u32)
     where
@@ -277,24 +236,6 @@ impl<const MAX_WEIGHT: u32, S: TextSegment, P: QueryOrigin<S, U, MAX_WEIGHT>, U:
 }
 
 impl<const MAX_WEIGHT: u32, S: TextSegment, P: QueryOrigin<S, U, MAX_WEIGHT>, U: TextUnit>
-    QuerySpanBounds<S, U, MAX_WEIGHT> for OffsetSpan<P, U>
-{
-    /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
-    fn query_bounds(self, model: &AnchorBst<S, MAX_WEIGHT>) -> (u32, u32)
-    where
-        S::Summary: SizeIn<U>,
-    {
-        let base = model.query_origin_position::<U>(self.base.query_origin(model));
-        (
-            base.checked_add_signed(self.start.raw)
-                .expect("position is out of bounds"),
-            base.checked_add_signed(self.end.raw)
-                .expect("position is out of bounds"),
-        )
-    }
-}
-
-impl<const MAX_WEIGHT: u32, S: TextSegment, P: QueryOrigin<S, U, MAX_WEIGHT>, U: TextUnit>
     QuerySpanBounds<S, U, MAX_WEIGHT> for Extent<P, U>
 {
     /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
@@ -302,22 +243,11 @@ impl<const MAX_WEIGHT: u32, S: TextSegment, P: QueryOrigin<S, U, MAX_WEIGHT>, U:
     where
         S::Summary: SizeIn<U>,
     {
-        OffsetSpan::from(self).query_bounds(model)
-    }
-}
-
-impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> QuerySpanBounds<S, U, MAX_WEIGHT>
-    for Pair
-{
-    /// Resolve both span coordinates in U while retaining one shared base where the representation supplies it.
-    fn query_bounds(self, model: &AnchorBst<S, MAX_WEIGHT>) -> (u32, u32)
-    where
-        S::Summary: SizeIn<U>,
-    {
-        <BoundsSpan<Anchor> as QuerySpanBounds<S, U, MAX_WEIGHT>>::query_bounds(
-            model.pair_anchors(self),
-            model,
-        )
+        let start = model.query_origin_position::<U>(self.base.query_origin(model));
+        let end = start
+            .checked_add_signed(self.offset.raw)
+            .expect("position is out of bounds");
+        (start, end)
     }
 }
 
@@ -327,11 +257,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorModel for AnchorBst<S, MAX_WEI
     /// Derived Ord compares handle IDs. Use PositionOperations to compare text
     /// positions. Destroyed handles cannot be reused, even if their pool slot is recycled.
     type Anchor = Anchor;
-    /// A model-local span identity owning two endpoint anchors.
-    ///
-    /// Destroy it through DestroyPair; its endpoint handles are borrowed identities,
-    /// not independently destroyable anchors. Derived ordering compares handle IDs.
-    type Pair = Pair;
+
     /// The model's identity for anchors sharing a boundary.
     type CoincidentAnchors = CoincidentAnchors;
 }
@@ -372,22 +298,6 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> CoincidentAnchorAccess for AnchorBst
             "coincident anchor group has been released"
         );
         anchors.iter().copied()
-    }
-
-    /// Return the pair owning this endpoint, or None for an independently owned anchor.
-    fn try_anchor_pair(&self, anchor: Anchor) -> Result<Option<Pair>, InvalidHandle> {
-        let entry = self.anchors.get(anchor.as_usize()).ok_or(InvalidHandle)?;
-        Ok(match entry.user {
-            AnchorUser::Direct => None,
-            AnchorUser::Pair(pair) => Some(pair),
-        })
-    }
-
-    fn anchor_pair(&self, anchor: Anchor) -> Option<Pair> {
-        match self.get_anchor_entry(anchor).user {
-            AnchorUser::Direct => None,
-            AnchorUser::Pair(pair) => Some(pair),
-        }
     }
 }
 
@@ -433,38 +343,6 @@ impl AnchorHandle for Anchor {
 }
 
 impl TextPosition for Anchor {}
-
-/// A model-local span identity owning two endpoint anchors.
-///
-/// Destroy it through DestroyPair; its endpoint handles are borrowed identities,
-/// not independently destroyable anchors. Derived ordering compares handle IDs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct Pair(NonZeroU32);
-
-impl Pair {
-    /// Wrap an allocated nonzero pool ID. The caller must supply a live, nonzero identity.
-    #[inline]
-    fn new(x: u32) -> Self {
-        Self(NonZeroU32::new(x).expect("pool ID is zero"))
-    }
-
-    /// Return the raw stored coordinate or identity.
-    #[inline]
-    fn get(self) -> u32 {
-        self.0.get()
-    }
-
-    /// Convert the raw handle/index to the corresponding slab lookup index.
-    #[inline]
-    fn as_usize(self) -> usize {
-        self.get() as usize
-    }
-}
-
-impl PairHandle for Pair {}
-
-impl TextSpan for Pair {}
 
 impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     /// Resolve an origin/displacement pair to a representable u32 coordinate.
@@ -536,12 +414,6 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         self.anchors.get_mut_strict(anchor.as_usize())
     }
 
-    /// Borrow a pair record, panicking if the handle has no allocated slot.
-    #[inline]
-    fn live_pair_entry(&self, pair: Pair) -> &PairEntry {
-        self.pairs.get_strict(pair.as_usize())
-    }
-
     /// Borrow a boundary's reverse membership list, panicking if its slot is unallocated.
     #[inline]
     fn live_group(&self, boundary: BoundaryHandle) -> &SmallVec<Anchor, 1> {
@@ -581,7 +453,6 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         Self {
             bst,
             anchors: SlabPool::new(),
-            pairs: SlabPool::new(),
             coincident_anchors: SlabArray::new(),
         }
     }
@@ -657,49 +528,13 @@ where
 }
 
 impl<const MAX_WEIGHT: u32, S: TextSegment> DestroyAnchor for AnchorBst<S, MAX_WEIGHT> {
-    /// Release an independently owned anchor; pair endpoints must instead be destroyed through their pair.
+    /// Release a live anchor.
     fn try_destroy_anchor(&mut self, anchor: Self::Anchor) -> Result<(), DestroyAnchorError> {
         AnchorBst::try_destroy_anchor(self, anchor).map_err(Into::into)
     }
 
     fn destroy_anchor(&mut self, anchor: Self::Anchor) -> () {
-        assert_eq!(
-            self.get_anchor_entry(anchor).user,
-            AnchorUser::Direct,
-            "owned anchors must be destroyed through their pair"
-        );
         self.release_anchor(anchor);
-    }
-}
-
-impl<const MAX_WEIGHT: u32, S: TextSegment> DestroyPair for AnchorBst<S, MAX_WEIGHT> {
-    /// Remove a live pair and release both owned endpoint anchors.
-    #[inline]
-    fn try_destroy_pair(&mut self, pair: Self::Pair) -> Result<(), InvalidHandle> {
-        AnchorBst::try_destroy_pair(self, pair).map_err(|_| InvalidHandle)
-    }
-
-    fn destroy_pair(&mut self, pair: Self::Pair) -> () {
-        let entry = self.take_pair_entry(pair);
-        self.release_anchor(entry.start);
-        self.release_anchor(entry.end);
-    }
-}
-
-impl<const MAX_WEIGHT: u32, S: TextSegment> PairAnchors for AnchorBst<S, MAX_WEIGHT> {
-    /// Return the endpoint identities owned by a live pair without transferring ownership.
-    #[inline]
-    fn try_pair_anchors(
-        &self,
-        pair: Self::Pair,
-    ) -> Result<BoundsSpan<Self::Anchor>, InvalidHandle> {
-        let pair = self.pairs.get(pair.as_usize()).ok_or(InvalidHandle)?;
-        Ok(BoundsSpan::new(pair.start, pair.end))
-    }
-
-    fn pair_anchors(&self, pair: Self::Pair) -> BoundsSpan<Self::Anchor> {
-        let pair = self.get_pair_entry(pair);
-        BoundsSpan::new(pair.start, pair.end)
     }
 }
 
@@ -737,90 +572,6 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         }
     }
 
-    /// Collect live pairs containing the position under half-open containment.
-    fn pairs_at_position<U: TextUnit>(&self, position: u32) -> Box<[Pair]>
-    where
-        S::Summary: SizeIn<U>,
-    {
-        self.matching_pairs::<U>(|start, end| start <= position && position < end)
-    }
-
-    /// Resolve every live pair once and visit its normalized endpoints in U.
-    fn visit_pairs<U: TextUnit>(&self, mut visit: impl FnMut(Pair, u32, u32))
-    where
-        S::Summary: SizeIn<U>,
-    {
-        for (index, entry) in &self.pairs {
-            let pair = Pair::new(u32::try_from(index).expect("pair ID overflow"));
-            // SAFETY: Live pair records own both endpoint anchors.
-            let (start, end) = unsafe {
-                (
-                    self.live_anchor_position::<U>(entry.start),
-                    self.live_anchor_position::<U>(entry.end),
-                )
-            };
-            visit(pair, start.min(end), start.max(end));
-        }
-    }
-
-    /// Collect pair identities whose resolved, normalized bounds satisfy the supplied predicate.
-    fn matching_pairs<U: TextUnit>(&self, mut matches: impl FnMut(u32, u32) -> bool) -> Box<[Pair]>
-    where
-        S::Summary: SizeIn<U>,
-    {
-        let mut pairs = Vec::new();
-        self.visit_pairs::<U>(|pair, start, end| {
-            if matches(start, end) {
-                pairs.push(pair);
-            }
-        });
-        pairs.into_boxed_slice()
-    }
-
-    /// A contained pair has an earlier endpoint in the requested window.
-    /// Use the existing cut groups as an index, with no upkeep during edits.
-    fn contained_pairs<U: TextUnit>(&self, start: u32, end: u32) -> Box<[Pair]>
-    where
-        S::Summary: SizeIn<U>,
-    {
-        if self.pairs.is_empty() || start == end {
-            return Box::new([]);
-        }
-        // Small pools and whole-document queries can use native pool iteration.
-        if self.pairs.len() <= 16 || (start == 0 && end == self.size_in::<U>().raw) {
-            return self.matching_pairs::<U>(|a, b| pair_within_span(start, end, a, b));
-        }
-        let mut matches = Vec::new();
-        self.bst
-            .visit_cut_positions::<U>(start, end, |boundary, position| {
-                for &anchor in self.coincident_anchors.get_strict(boundary.as_usize()) {
-                    // SAFETY: Every reverse-group member has a live anchor entry.
-                    let owner = self.live_anchor_entry(anchor).user;
-                    let AnchorUser::Pair(pair) = owner else {
-                        continue;
-                    };
-                    // SAFETY: The active member is owned by an occupied pair entry.
-                    let entry = self.live_pair_entry(pair);
-                    let first_role = entry.start == anchor;
-                    let other = if first_role { entry.end } else { entry.start };
-                    // SAFETY: The live pair owns this endpoint, which retains its boundary.
-                    let other = self.live_anchor_entry(other).boundary;
-                    let other = if other == boundary {
-                        position
-                    } else {
-                        let node = unsafe { self.bst.live_boundary_node(other) };
-                        self.bst.resolve_boundary_node::<U>(node)
-                    };
-                    if other <= end && (position < other || (position == other && first_role)) {
-                        matches.push(pair);
-                    }
-                }
-            });
-        // Match the ascending handle order of pool iteration.
-        matches.sort_unstable_by_key(|pair| pair.as_usize());
-        matches.into_boxed_slice()
-    }
-
     /// Collect anchors on cuts in [start, end) using subtree pruning and the reverse group index.
     fn anchors_in_span<U: TextUnit>(&self, start: u32, end: u32) -> Box<[Anchor]>
     where
@@ -838,25 +589,10 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
 
     /// Destroy an independently owned anchor, or report why the handle cannot be released.
     pub fn try_destroy_anchor(&mut self, anchor: Anchor) -> Result<(), EditError> {
-        let entry = self
-            .anchors
+        self.anchors
             .get(anchor.as_usize())
             .ok_or(EditError::InvalidHandle)?;
-        if entry.user != AnchorUser::Direct {
-            return Err(EditError::PairOwnedAnchor);
-        }
         self.release_anchor(anchor);
-        Ok(())
-    }
-
-    /// Destroy a pair and its endpoints, or report a vacant pair handle.
-    pub fn try_destroy_pair(&mut self, pair: Pair) -> Result<(), EditError> {
-        let entry = self
-            .pairs
-            .take(pair.as_usize())
-            .ok_or(EditError::InvalidHandle)?;
-        self.release_anchor(entry.start);
-        self.release_anchor(entry.end);
         Ok(())
     }
 
@@ -916,99 +652,6 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         Ok(())
     }
 
-    /// Create a pair after checking both absolute endpoints and their shared reference use.
-    pub fn try_create_pair<U: TextUnit>(
-        &mut self,
-        bounds: BoundsSpan<AbsolutePosition<U>>,
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Result<Pair, EditError>
-    where
-        S: BytePosition<U>,
-        S::Summary: SizeIn<U>,
-    {
-        self.try_create_pair_impl::<U, false>(bounds, affinity, delete_behaviour)
-    }
-
-    fn try_create_pair_in_bounds<U: TextUnit>(
-        &mut self,
-        bounds: BoundsSpan<AbsolutePosition<U>>,
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Result<Pair, EditError>
-    where
-        S: BytePosition<U>,
-        S::Summary: SizeIn<U>,
-    {
-        self.try_create_pair_impl::<U, true>(bounds, affinity, delete_behaviour)
-    }
-
-    fn try_create_pair_impl<U: TextUnit, const BOUNDS_CHECKED: bool>(
-        &mut self,
-        bounds: BoundsSpan<AbsolutePosition<U>>,
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Result<Pair, EditError>
-    where
-        S: BytePosition<U>,
-        S::Summary: SizeIn<U>,
-    {
-        let reversed = bounds.start.raw > bounds.end.raw;
-        let positions = [
-            bounds.start.raw.min(bounds.end.raw),
-            bounds.start.raw.max(bounds.end.raw),
-        ];
-        let mut slots = [MaybeUninit::uninit(); 2];
-        if BOUNDS_CHECKED {
-            self.bst
-                .try_create_boundary_at_known_sorted_positions_in_bounds::<U>(
-                    &positions,
-                    OutputBuffer::new(&mut slots),
-                )?;
-        } else {
-            self.bst.try_create_boundary_at_sorted_positions::<U>(
-                &positions,
-                OutputBuffer::new(&mut slots),
-            )?;
-        }
-        // The successful raw batch initialized both output slots.
-        let [mut start, mut end] = slots.map(|slot| unsafe { slot.assume_init() });
-        if reversed {
-            std::mem::swap(&mut start, &mut end);
-        }
-        let (start_affinity, end_affinity) = affinity.anchors();
-        let start = self.acquire_anchor(start, start_affinity, delete_behaviour);
-        let end = self.acquire_anchor(end, end_affinity, delete_behaviour);
-        Ok(self.own_pair(start, end))
-    }
-
-    fn create_pair_in_bounds<U: TextUnit>(
-        &mut self,
-        bounds: BoundsSpan<AbsolutePosition<U>>,
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Pair
-    where
-        S: BytePosition<U>,
-        S::Summary: SizeIn<U>,
-    {
-        let (start_affinity, end_affinity) = affinity.anchors();
-        let start = self.bst.create_boundary_at_in_bounds::<U>(bounds.start.raw);
-        let end = self.bst.create_boundary_at_in_bounds::<U>(bounds.end.raw);
-        let start = self.acquire_anchor(start, start_affinity, delete_behaviour);
-        let end = self.acquire_anchor(end, end_affinity, delete_behaviour);
-        self.own_pair(start, end)
-    }
-
-    fn own_pair(&mut self, start: Anchor, end: Anchor) -> Pair {
-        let id = self.pairs.acquire(PairEntry { start, end });
-        let pair = Pair::new(u32::try_from(id).expect("pair ID overflow"));
-        // The two live endpoints are independently owned until this transfer.
-        self.live_anchor_entry_mut(start).user = AnchorUser::Pair(pair);
-        self.live_anchor_entry_mut(end).user = AnchorUser::Pair(pair);
-        pair
-    }
-
     // Each caller supplies one boundary reference for the new anchor to own.
     /// Allocate an anchor and register it in its boundary's reverse membership list.
     ///
@@ -1031,7 +674,6 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             group_slot,
             affinity,
             delete_behaviour,
-            user: AnchorUser::Direct,
         });
         let id = u32::try_from(id).expect("anchor ID overflow");
         assert!(
@@ -1098,19 +740,6 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             resolve(end)
         };
         BoundsSpan::new(start_pos, end_pos)
-    }
-
-    /// Resolve an endpoint already known to be owned by a live pair.
-    ///
-    /// # Safety
-    /// The tree must be usable and the anchor slot must be occupied.
-    unsafe fn live_anchor_position<U: TextUnit>(&self, anchor: Anchor) -> u32
-    where
-        S::Summary: SizeIn<U>,
-    {
-        let entry = self.live_anchor_entry(anchor);
-        let node = unsafe { self.bst.live_boundary_node(entry.boundary) };
-        self.bst.resolve_boundary_node::<U>(node)
     }
 
     /// Borrow a live stored anchor entry; sentinel anchors are rejected because they have no pool entry.
@@ -1238,17 +867,6 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         // SAFETY: The removed anchor owned this reference until release.
         unsafe { self.bst.release_live_boundary(boundary) };
     }
-
-    /// Borrow the ownership record of a live pair in this model.
-    #[inline]
-    fn get_pair_entry(&self, pair: Pair) -> &PairEntry {
-        &self.pairs[pair.as_usize()]
-    }
-
-    /// Remove a pair's record. The caller releases its endpoint anchors.
-    fn take_pair_entry(&mut self, pair: Pair) -> PairEntry {
-        self.pairs.take_strict(pair.as_usize())
-    }
 }
 
 impl<const MAX_WEIGHT: u32, S: TextSegment, P: QueryOrigin<S, U, MAX_WEIGHT>, U: TextUnit>
@@ -1265,12 +883,11 @@ where
             }),
             between: BetweenRelation {
                 surrounding_anchors: Self::surrounding_groups::<U>(&query),
-                pairs: self.pairs_at_position::<U>(query.position),
             },
         }
     }
 
-    /// Return strict neighboring groups with distances in U, without requiring pair results.
+    /// Return strict neighboring groups with distances in U,.
     fn query_position_surrounding(&mut self, pos: P) -> SurroundingAnchors<CoincidentAnchors, U> {
         let query = self.query_from_origin::<U>(pos.query_origin(self));
         Self::surrounding_groups::<U>(&query)
@@ -1297,7 +914,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment, T: QuerySpanBounds<S, U, MAX_WEIGHT>
 where
     S::Summary: SizeIn<U>,
 {
-    /// Query normalized span bounds, endpoint relations, and contained/enclosing identities.
+    /// Query normalized span bounds, endpoint relations, and contained anchors.
     fn query_span(&mut self, span: T) -> SpanQueryResult<Self, U> {
         let (start, end) = self.normalized_query_bounds::<T, U>(span);
         let (left, right) = self.bst.query_span::<U>(start, end);
@@ -1308,31 +925,9 @@ where
             right: right_surrounding.right,
         };
 
-        // Resolve each live pair once for all four relations, rather than
-        // invoking the two full position queries and scanning pairs repeatedly.
-        let mut contained = Vec::new();
-        let mut enclosing = Vec::new();
-        let mut at_left = Vec::new();
-        let mut at_right = Vec::new();
-        self.visit_pairs::<U>(|pair, pair_start, pair_end| {
-            if pair_within_span(start, end, pair_start, pair_end) {
-                contained.push(pair);
-            }
-            if pair_encloses_span(start, end, pair_start, pair_end) {
-                enclosing.push(pair);
-            }
-            if pair_start <= start && start < pair_end {
-                at_left.push(pair);
-            }
-            if pair_start <= end && end < pair_end {
-                at_right.push(pair);
-            }
-        });
-
         SpanQueryResult {
             contains: ContainsRelation {
                 anchors: AnchorContainsRelation(self.anchors_in_span::<U>(start, end)),
-                pairs: PairContainsRelation(contained.into_boxed_slice()),
             },
             left: PositionQueryResult {
                 at: left.at.map(|boundary| AtRelation {
@@ -1340,7 +935,6 @@ where
                 }),
                 between: BetweenRelation {
                     surrounding_anchors: left_surrounding,
-                    pairs: at_left.into_boxed_slice(),
                 },
             },
             right: PositionQueryResult {
@@ -1349,39 +943,29 @@ where
                 }),
                 between: BetweenRelation {
                     surrounding_anchors: right_surrounding,
-                    pairs: at_right.into_boxed_slice(),
                 },
             },
             between: BetweenRelation {
                 surrounding_anchors: surrounding,
-                pairs: enclosing.into_boxed_slice(),
             },
         }
     }
 
-    /// Collect anchors and pairs contained by the normalized span.
+    /// Collect anchors contained by the normalized span.
     fn query_span_contains(&mut self, span: T) -> ContainsRelation<Self> {
         let (start, end) = self.normalized_query_bounds::<T, U>(span);
-        let pairs = self.contained_pairs::<U>(start, end);
         ContainsRelation {
             anchors: AnchorContainsRelation(self.anchors_in_span::<U>(start, end)),
-            pairs: PairContainsRelation(pairs),
         }
     }
 
-    /// Collect anchors in the normalized half-open span without requiring pair results.
+    /// Collect anchors in the normalized half-open span.
     fn query_span_contains_anchors(&mut self, span: T) -> AnchorContainsRelation<Anchor> {
         let (start, end) = self.normalized_query_bounds::<T, U>(span);
         AnchorContainsRelation(self.anchors_in_span::<U>(start, end))
     }
 
-    /// Collect wholly contained pairs; empty query spans contain no pairs.
-    fn query_span_contains_pairs(&mut self, span: T) -> PairContainsRelation<Pair> {
-        let (start, end) = self.normalized_query_bounds::<T, U>(span);
-        PairContainsRelation(self.contained_pairs::<U>(start, end))
-    }
-
-    /// Return the outer strict neighbors and pairs enclosing the complete span.
+    /// Return the outer strict neighbors outside the complete span.
     fn query_span_between(&mut self, span: T) -> BetweenRelation<Self, U> {
         let (start, end) = self.normalized_query_bounds::<T, U>(span);
         let (left, right) = self.bst.query_span::<U>(start, end);
@@ -1396,13 +980,10 @@ where
                     TextSize::new(right.right.distance),
                 ),
             },
-            pairs: self.matching_pairs::<U>(|pair_start, pair_end| {
-                pair_encloses_span(start, end, pair_start, pair_end)
-            }),
         }
     }
 
-    /// Return strict neighbors outside normalized span bounds without scanning pair ownership.
+    /// Return strict neighbors outside normalized span bounds.
     fn query_span_surrounding(&mut self, span: T) -> SurroundingAnchors<CoincidentAnchors, U> {
         let (start, end) = self.normalized_query_bounds::<T, U>(span);
         let (left, right) = self.bst.query_span::<U>(start, end);
@@ -1609,7 +1190,7 @@ where
 {
     /// Resolve both endpoints in U, preserving their representation's direction.
     ///
-    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
+    /// An extent evaluates its base once. Bounds resolve their endpoints.
     /// Rows exclude LF, and Point spans cover the row prefix through the column.
     fn try_resolve_span(&self, row: Row) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError> {
         let (start, end) = self
@@ -1635,7 +1216,7 @@ where
 {
     /// Resolve both endpoints in U, preserving their representation's direction.
     ///
-    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
+    /// An extent evaluates its base once. Bounds resolve their endpoints.
     /// Rows exclude LF, and Point spans cover the row prefix through the column.
     fn try_resolve_span(
         &self,
@@ -1735,7 +1316,7 @@ where
 {
     /// Resolve both endpoints in U, preserving their representation's direction.
     ///
-    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
+    /// An extent evaluates its base once. Bounds resolve their endpoints.
     /// Rows exclude LF, and Point spans cover the row prefix through the column.
     fn try_resolve_span(
         &self,
@@ -1749,28 +1330,6 @@ where
     }
 }
 
-impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit> SpanResolution<Pair, U>
-    for AnchorBst<S, MAX_WEIGHT>
-where
-    S::Summary: SizeIn<U>,
-{
-    /// Resolve both endpoints in U, preserving their representation's direction.
-    ///
-    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
-    /// Rows exclude LF, and Point spans cover the row prefix through the column.
-    fn try_resolve_span(
-        &self,
-        span: Pair,
-    ) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError> {
-        let span = self.try_pair_anchors(span)?;
-        self.try_resolve_position_pair(span.start, span.end)
-    }
-
-    fn resolve_span(&self, span: Pair) -> BoundsSpan<AbsolutePosition<U>> {
-        self.resolve_span(self.pair_anchors(span))
-    }
-}
-
 impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
     SpanResolution<Extent<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
 where
@@ -1779,7 +1338,7 @@ where
 {
     /// Resolve both endpoints in U, preserving their representation's direction.
     ///
-    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
+    /// An extent evaluates its base once. Bounds resolve their endpoints.
     /// Rows exclude LF, and Point spans cover the row prefix through the column.
     fn try_resolve_span(
         &self,
@@ -1802,43 +1361,6 @@ where
 
     /// Return the unsigned span length in U. Offset-based forms can compute it without resolving their base.
     fn resolve_span_size(&self, span: Extent<P, U>) -> TextSize<U> {
-        span.size()
-    }
-}
-
-impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
-    SpanResolution<OffsetSpan<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
-where
-    Self: PositionResolution<P, U>,
-    S::Summary: SizeIn<U>,
-{
-    /// Resolve both endpoints in U, preserving their representation's direction.
-    ///
-    /// OffsetSpan and Extent evaluate the base once; bounds resolve their endpoints.
-    /// Rows exclude LF, and Point spans cover the row prefix through the column.
-    fn try_resolve_span(
-        &self,
-        span: OffsetSpan<P, U>,
-    ) -> Result<BoundsSpan<AbsolutePosition<U>>, PositionError> {
-        let base = self.try_resolve_position(span.base)?;
-        Ok(BoundsSpan::new(
-            self.shift_checked(base, span.start)?,
-            self.shift_checked(base, span.end)?,
-        ))
-    }
-
-    fn resolve_span(&self, span: OffsetSpan<P, U>) -> BoundsSpan<AbsolutePosition<U>> {
-        let base = self.resolve_position(span.base);
-        BoundsSpan::new(
-            base.checked_shift(span.start)
-                .expect("position is out of bounds"),
-            base.checked_shift(span.end)
-                .expect("position is out of bounds"),
-        )
-    }
-
-    /// Return the unsigned span length in U. Offset-based forms can compute it without resolving their base.
-    fn resolve_span_size(&self, span: OffsetSpan<P, U>) -> TextSize<U> {
         span.size()
     }
 }
@@ -1985,51 +1507,6 @@ where
 }
 
 impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit>
-    SpanOperations<<Self as AnchorModel>::Pair, U> for AnchorBst<S, MAX_WEIGHT>
-where
-    Self: SpanOperations<BoundsSpan<Self::Anchor>, U> + PairAnchors,
-{
-    /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
-    fn resolve_intersection(
-        &mut self,
-        s1: <Self as AnchorModel>::Pair,
-        s2: <Self as AnchorModel>::Pair,
-    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
-        self.resolve_intersection(self.pair_anchors(s1), self.pair_anchors(s2))
-    }
-
-    /// Return the intersection length, using zero for empty or disjoint spans.
-    fn intersection_size(
-        &mut self,
-        s1: <Self as AnchorModel>::Pair,
-        s2: <Self as AnchorModel>::Pair,
-    ) -> TextSize<U> {
-        self.intersection_size(self.pair_anchors(s1), self.pair_anchors(s2))
-    }
-
-    /// Return a contiguous normalized union, or None for disjoint nonempty spans.
-    ///
-    /// Touching spans join; empty operands are ignored, with two empties choosing
-    /// the earlier coordinate.
-    fn resolve_union(
-        &mut self,
-        s1: <Self as AnchorModel>::Pair,
-        s2: <Self as AnchorModel>::Pair,
-    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
-        self.resolve_union(self.pair_anchors(s1), self.pair_anchors(s2))
-    }
-
-    /// Return the contiguous union length, or zero when no contiguous union exists.
-    fn union_size(
-        &mut self,
-        s1: <Self as AnchorModel>::Pair,
-        s2: <Self as AnchorModel>::Pair,
-    ) -> TextSize<U> {
-        self.union_size(self.pair_anchors(s1), self.pair_anchors(s2))
-    }
-}
-
-impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit>
     SpanOperations<BoundsSpan<AbsolutePosition<U>>, U> for AnchorBst<S, MAX_WEIGHT>
 {
     /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
@@ -2064,7 +1541,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment, U: TextUnit>
 }
 
 impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
-    SpanOperations<OffsetSpan<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
+    SpanOperations<Extent<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
 where
     Self: PositionResolution<P, U>,
     S::Summary: SizeIn<U>,
@@ -2072,12 +1549,11 @@ where
     /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
     fn resolve_intersection(
         &mut self,
-        s1: OffsetSpan<P, U>,
-        s2: OffsetSpan<P, U>,
+        s1: Extent<P, U>,
+        s2: Extent<P, U>,
     ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
         if s1.base == s2.base {
-            let (start, end) =
-                intersect_intervals((s1.start.raw, s1.end.raw), (s2.start.raw, s2.end.raw))?;
+            let (start, end) = intersect_intervals((0, s1.offset.raw), (0, s2.offset.raw))?;
             let base = self.resolve_position(s1.base);
             return Some(BoundsSpan::new(
                 AbsolutePosition::new(
@@ -2098,9 +1574,9 @@ where
     }
 
     /// Return the intersection length, using zero for empty or disjoint spans.
-    fn intersection_size(&mut self, s1: OffsetSpan<P, U>, s2: OffsetSpan<P, U>) -> TextSize<U> {
+    fn intersection_size(&mut self, s1: Extent<P, U>, s2: Extent<P, U>) -> TextSize<U> {
         if s1.base == s2.base {
-            return intersect_intervals((s1.start.raw, s1.end.raw), (s2.start.raw, s2.end.raw))
+            return intersect_intervals((0, s1.offset.raw), (0, s2.offset.raw))
                 .map_or(TextSize::zero(), |(start, end)| {
                     TextSize::new(start.abs_diff(end))
                 });
@@ -2116,12 +1592,11 @@ where
     /// the earlier coordinate.
     fn resolve_union(
         &mut self,
-        s1: OffsetSpan<P, U>,
-        s2: OffsetSpan<P, U>,
+        s1: Extent<P, U>,
+        s2: Extent<P, U>,
     ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
         if s1.base == s2.base {
-            let (start, end) =
-                unite_intervals((s1.start.raw, s1.end.raw), (s2.start.raw, s2.end.raw))?;
+            let (start, end) = unite_intervals((0, s1.offset.raw), (0, s2.offset.raw))?;
             let base = self.resolve_position(s1.base);
             return Some(BoundsSpan::new(
                 AbsolutePosition::new(
@@ -2142,9 +1617,9 @@ where
     }
 
     /// Return the contiguous union length, or zero when no contiguous union exists.
-    fn union_size(&mut self, s1: OffsetSpan<P, U>, s2: OffsetSpan<P, U>) -> TextSize<U> {
+    fn union_size(&mut self, s1: Extent<P, U>, s2: Extent<P, U>) -> TextSize<U> {
         if s1.base == s2.base {
-            return unite_intervals((s1.start.raw, s1.end.raw), (s2.start.raw, s2.end.raw))
+            return unite_intervals((0, s1.offset.raw), (0, s2.offset.raw))
                 .map_or(TextSize::zero(), |(start, end)| {
                     TextSize::new(start.abs_diff(end))
                 });
@@ -2152,44 +1627,6 @@ where
         let first = self.resolve_span(s1);
         let second = self.resolve_span(s2);
         self.union_size(first, second)
-    }
-}
-
-impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition, U: TextUnit>
-    SpanOperations<Extent<P, U>, U> for AnchorBst<S, MAX_WEIGHT>
-where
-    Self: PositionResolution<P, U>,
-    S::Summary: SizeIn<U>,
-{
-    /// Return normalized bounds for the nonempty intersection, or None for empty/disjoint spans.
-    fn resolve_intersection(
-        &mut self,
-        s1: Extent<P, U>,
-        s2: Extent<P, U>,
-    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
-        self.resolve_intersection(OffsetSpan::from(s1), OffsetSpan::from(s2))
-    }
-
-    /// Return the intersection length, using zero for empty or disjoint spans.
-    fn intersection_size(&mut self, s1: Extent<P, U>, s2: Extent<P, U>) -> TextSize<U> {
-        self.intersection_size(OffsetSpan::from(s1), OffsetSpan::from(s2))
-    }
-
-    /// Return a contiguous normalized union, or None for disjoint nonempty spans.
-    ///
-    /// Touching spans join; empty operands are ignored, with two empties choosing
-    /// the earlier coordinate.
-    fn resolve_union(
-        &mut self,
-        s1: Extent<P, U>,
-        s2: Extent<P, U>,
-    ) -> Option<BoundsSpan<AbsolutePosition<U>>> {
-        self.resolve_union(OffsetSpan::from(s1), OffsetSpan::from(s2))
-    }
-
-    /// Return the contiguous union length, or zero when no contiguous union exists.
-    fn union_size(&mut self, s1: Extent<P, U>, s2: Extent<P, U>) -> TextSize<U> {
-        self.union_size(OffsetSpan::from(s1), OffsetSpan::from(s2))
     }
 }
 
@@ -2363,128 +1800,12 @@ where
 {
 }
 
-impl<const MAX_WEIGHT: u32, S: TextSegment, P: TextPosition> CreatePair<BoundsSpan<P>>
-    for AnchorBst<S, MAX_WEIGHT>
-where
-    Self: CreateAnchor<P> + AnchorModel<Anchor = Anchor, Pair = Pair>,
-{
-    /// Create an owned pair using the creation capability of each supplied endpoint.
-    ///
-    /// Both newly created anchors transfer to pair ownership. In particular, anchor
-    /// bounds only retain existing boundaries and require no unit-specific capabilities.
-    fn try_create_pair(
-        &mut self,
-        span: BoundsSpan<P>,
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Result<Pair, AnchorCreationError> {
-        let (start_affinity, end_affinity) = affinity.anchors();
-        let start = CreateAnchor::<P>::try_create_anchor(
-            self,
-            span.start,
-            start_affinity,
-            delete_behaviour,
-        )?;
-        match CreateAnchor::<P>::try_create_anchor(self, span.end, end_affinity, delete_behaviour) {
-            Ok(end) => Ok(self.own_pair(start, end)),
-            Err(error) => {
-                self.release_anchor(start);
-                Err(error)
-            }
-        }
-    }
-
-    fn create_pair(
-        &mut self,
-        span: BoundsSpan<P>,
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Pair {
-        let (start_affinity, end_affinity) = affinity.anchors();
-        let start = self.create_anchor(span.start, start_affinity, delete_behaviour);
-        let end = self.create_anchor(span.end, end_affinity, delete_behaviour);
-        // Custom CreateAnchor implementations must supply independent live endpoints.
-        assert_ne!(start, end, "pair endpoints must own separate anchors");
-        assert_eq!(self.get_anchor_entry(start).user, AnchorUser::Direct);
-        assert_eq!(self.get_anchor_entry(end).user, AnchorUser::Direct);
-        self.own_pair(start, end)
-    }
-}
-
-/// Resolve a span once, then create its two owned endpoint anchors.
-macro_rules! resolved_pair_creation {
-    ($span:ty, $unit:ty $(, $generic:ident : $bound:path)*) => {
-        impl<const MAX_WEIGHT: u32, S: BytePosition<$unit>, $($generic: $bound),*> CreatePair<$span> for AnchorBst<S, MAX_WEIGHT>
-        where
-            Self: SpanResolution<$span, $unit> + AnchorModel<Anchor = Anchor, Pair = Pair>,
-            S::Summary: SizeIn<$unit>,
-        {
-            /// Resolve both coordinates before creation, then create the owned endpoints.
-            ///
-            /// OffsetSpan and Extent evaluate their base once rather than resolving a base
-            /// independently for each offset.
-            fn try_create_pair(&mut self, span: $span, affinity: PairAffinity, delete_behaviour: AnchorDeleteBehaviour) -> Result<Pair, AnchorCreationError> {
-                let bounds = self.try_resolve_span(span)?;
-                self.try_create_pair_in_bounds::<$unit>(bounds, affinity, delete_behaviour).map_err(Into::into)
-            }
-
-            fn create_pair(&mut self, span: $span, affinity: PairAffinity, delete_behaviour: AnchorDeleteBehaviour) -> Pair {
-                // Resolve OffsetSpan and Extent once before either endpoint is created.
-                let bounds = self.resolve_span(span);
-                self.create_pair_in_bounds::<$unit>(bounds, affinity, delete_behaviour)
-            }
-        }
-    };
-}
-
-resolved_pair_creation!(OffsetSpan<P, U>, U, P: TextPosition, U: TextUnit);
-resolved_pair_creation!(Extent<P, U>, U, P: TextPosition, U: TextUnit);
-resolved_pair_creation!(Point<U>, U, U: TextUnit);
-resolved_pair_creation!(Row, ByteUnit);
-
-impl<const MAX_WEIGHT: u32, S: TextSegment> CreatePair<Pair> for AnchorBst<S, MAX_WEIGHT> {
-    /// Create an independent pair sharing the original pair's boundary locations.
-    ///
-    /// The new pair owns new anchors with the supplied affinity; no unit-specific
-    /// resolution or conversion is needed.
-    fn try_create_pair(
-        &mut self,
-        pair: Pair,
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Result<Pair, AnchorCreationError> {
-        let endpoints = self.try_pair_anchors(pair)?;
-        CreatePair::<BoundsSpan<Anchor>>::try_create_pair(
-            self,
-            endpoints,
-            affinity,
-            delete_behaviour,
-        )
-    }
-
-    fn create_pair(
-        &mut self,
-        pair: Pair,
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Pair {
-        self.create_pair(self.pair_anchors(pair), affinity, delete_behaviour)
-    }
-}
-
-impl<const MAX_WEIGHT: u32, S: TextSegment, B: TextSpanBatch> BatchCreatePairs<B>
-    for AnchorBst<S, MAX_WEIGHT>
-where
-    Self: CreatePair<B::Member>,
-{
-}
-
 // Resolve model inputs before editing; the core operations below use absolute
 // coordinates. Model-specific APIs supply replacement and empty segments.
 // Anchor ownership, affinity, and batch snapshot handling live only here.
 impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     /// Resolve the complete span before any mutation and replace its normalized bounds with one segment.
-    pub(crate) fn replace_span_with_segment<T: TextSpan, U: TextUnit>(
+    pub(crate) fn replace_span_with_segment<T, U: TextUnit>(
         &mut self,
         span: T,
         replacement: S,
@@ -2504,11 +1825,8 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     }
 
     /// Resolve both endpoints before deletion can destroy input anchor identities, then delete normalized bounds.
-    pub(crate) fn delete_span_content<T: TextSpan, U: TextUnit>(
-        &mut self,
-        span: T,
-        empty: impl Fn() -> S,
-    ) where
+    pub(crate) fn delete_span_content<T, U: TextUnit>(&mut self, span: T, empty: impl Fn() -> S)
+    where
         Self: SpanResolution<T, U>,
         S: BytePosition<U>,
         S::Summary: SizeIn<U>,
@@ -2959,8 +2277,8 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
                 )?;
             }
 
-            // The next edit touches a cut. Its repair can move other cuts or
-            // release a pair's distant endpoint, so plan again after applying it.
+            // The next edit touches a cut. Its repair can move other cuts,
+            // so plan again after applying it.
             if let Some((&(start, end), remaining)) = ranges.split_last() {
                 let inserted = if remaining.is_empty() {
                     replacement.take().unwrap()
@@ -2985,7 +2303,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         Ok(())
     }
 
-    /// Destroy selected anchors and owning pairs, coalesce surviving endpoints,
+    /// Destroy selected anchors, coalesce surviving endpoints,
     /// then let BST repair the text range and released cuts in one batch.
     /// `empty` must construct a segment with the additive-identity summary.
     pub(crate) fn delete_segment_range<U: TextUnit>(
@@ -3044,17 +2362,14 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         let mut interior = Vec::new();
         let mut edges = SmallVec::<Anchor, 4>::new();
         let mut collapse = SmallVec::<Anchor, 4>::new();
-        let mut pairs = HashSet::new();
         let mut select = |anchor, entry: &AnchorEntry, edge| {
             if entry.delete_behaviour == AnchorDeleteBehaviour::Collapse {
                 collapse.push(anchor);
             } else {
-                match entry.user {
-                    AnchorUser::Direct if edge => edges.push(anchor),
-                    AnchorUser::Direct => interior.push(anchor),
-                    AnchorUser::Pair(pair) => {
-                        pairs.insert(pair);
-                    }
+                if edge {
+                    edges.push(anchor);
+                } else {
+                    interior.push(anchor);
                 }
             }
         };
@@ -3078,11 +2393,6 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
             }
         }
 
-        let survives_pair = |entry: &AnchorEntry| match entry.user {
-            AnchorUser::Direct => true,
-            AnchorUser::Pair(pair) => !pairs.contains(&pair),
-        };
-        collapse.retain(|&anchor| survives_pair(self.live_anchor_entry(anchor)));
         let limit = usize::from(crate::sumtree::bst::MAX_BOUNDARY_REFS);
         let edge_refs = [left, right]
             .into_iter()
@@ -3102,7 +2412,7 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
                     .iter()
                     .filter(|&&anchor| {
                         let entry = self.live_anchor_entry(anchor);
-                        entry.affinity == affinity && survives_pair(entry)
+                        entry.affinity == affinity
                     })
                     .count()
             })
@@ -3113,11 +2423,6 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
         }
 
         let mut released = Vec::new();
-        for pair in pairs {
-            let entry = self.take_pair_entry(pair);
-            released.extend(self.release_anchor_deferred(entry.start));
-            released.extend(self.release_anchor_deferred(entry.end));
-        }
         for anchor in edges {
             released.extend(self.release_anchor_deferred(anchor));
         }

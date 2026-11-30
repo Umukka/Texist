@@ -5,21 +5,20 @@ mod lines;
 pub use lines::AnchorFenwickChunk2D;
 mod storage;
 
-use std::{cmp, collections::HashMap, num::NonZeroU32, ops::Range};
-use unyk::collections::{SlabPool, SmallVec};
+use std::{cmp, collections::HashMap, ops::Range};
+use unyk::collections::SmallVec;
 
 use crate::model::{
     AbsolutePosition, AnchorCreationError, BatchStructuralOffsetEditError, BoundsSpan,
     DestroyAnchorError, Extent, InvalidHandle, PositionError, StructuralOffsetEditError,
-    TextOffset, TextPosition, TextPositionBatch, TextSize, TextSpan, TextSpanBatch,
+    TextOffset, TextPosition, TextPositionBatch, TextSize, TextSpanBatch,
     anchor::{
         AnchorAffinity, AnchorDeleteBehaviour, AnchorHandle, AnchorModel, BatchCreateAnchors,
-        BatchCreatePairs, BatchStructuralEditError, CoincidentAnchorAccess,
-        CoincidentAnchorsHandle, CreateAnchor, CreatePair, DestroyAnchor, DestroyPair,
-        PairAffinity, PairAnchors, PairHandle, PositionOperations, PositionResolution,
-        SpanResolution, StructuralEditError, StructuralEditModel, StructuralSpanEdit,
+        BatchStructuralEditError, CoincidentAnchorAccess, CoincidentAnchorsHandle, CreateAnchor,
+        DestroyAnchor, MoveAnchor, PositionOperations, PositionResolution, SpanResolution,
+        StructuralEditError, StructuralEditModel, StructuralSpanEdit,
     },
-    unit::ByteUnit,
+    unit::{ByteUnit, TextUnit},
 };
 
 pub use super::payloads::FenwickPayload as AnchorFenwickChunk;
@@ -52,7 +51,6 @@ pub struct ChunkedAnchors<C, I> {
     pub(super) chunks: I,
     payload: PhantomData<C>,
     size: u32,
-    pairs: SlabPool<BoundsSpan<Anchor>>,
     // Public handles keep their original slot. Only anchors that cross slots
     // on collapse have a forwarding entry, with a reverse lookup for enumeration.
     forwarded: HashMap<Anchor, Anchor>,
@@ -123,14 +121,6 @@ impl AnchorHandle for Anchor {
     };
 }
 
-/// An owned pair of endpoints, which can live in different chunks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Pair(NonZeroU32);
-
-impl TextSpan for Pair {}
-
-impl PairHandle for Pair {}
-
 /// A coincident group at a document coordinate. Reacquire after an edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CoincidentAnchors(u32);
@@ -144,7 +134,6 @@ pub enum EditError {
     SizeOverflow,
     OverlappingEdits,
     InvalidHandle,
-    PairOwnedAnchor,
     InvalidSplit,
 }
 
@@ -154,8 +143,7 @@ impl std::fmt::Display for EditError {
             Self::OutOfBounds => "position is out of bounds",
             Self::SizeOverflow => "text size overflow",
             Self::OverlappingEdits => "batch selections overlap",
-            Self::InvalidHandle => "invalid anchor or pair handle",
-            Self::PairOwnedAnchor => "destroy the pair to release its endpoint",
+            Self::InvalidHandle => "invalid anchor handle",
             Self::InvalidSplit => "invalid chunk split position",
         })
     }
@@ -170,7 +158,6 @@ impl From<EditError> for crate::backends::BackendEditError {
             EditError::SizeOverflow => Self::SizeOverflow,
             EditError::OverlappingEdits => Self::OverlappingEdits,
             EditError::InvalidHandle => Self::InvalidHandle,
-            EditError::PairOwnedAnchor => Self::PairOwnedAnchor,
             EditError::InvalidSplit => Self::InvalidSplit,
         }
     }
@@ -251,7 +238,6 @@ impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> ChunkedAnchors<C, 
             chunks,
             payload: PhantomData,
             size,
-            pairs: SlabPool::new(),
             forwarded: HashMap::new(),
             origins: HashMap::new(),
         }
@@ -414,12 +400,6 @@ impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> ChunkedAnchors<C, 
                 .release_reserved(physical.local);
         }
         let moved = self.create_anchor_at((slot, byte), entry.affinity, entry.delete_behaviour);
-        let target = self
-            .chunks
-            .metadata_mut(slot)
-            .entry_mut(moved.local)
-            .unwrap();
-        target.pair = entry.pair;
         self.forwarded.insert(origin, moved);
         self.origins.insert(moved, origin);
     }
@@ -431,6 +411,25 @@ impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> ChunkedAnchors<C, 
                 .metadata_mut(origin.chunk as usize)
                 .release_reserved(origin.local);
         }
+    }
+
+    fn move_anchor_to_byte(&mut self, handle: Anchor, target: Position) -> Result<(), EditError> {
+        let physical = self.physical_anchor(handle);
+        let affinity = self.physical_entry(physical)?.affinity;
+        let (slot, byte) = self.anchor_site(target, affinity)?;
+        let source = physical.chunk as usize;
+        if source == slot {
+            self.chunks
+                .metadata_mut(source)
+                .set_position(physical.local, byte);
+        } else {
+            let entry = self
+                .chunks
+                .metadata_mut(source)
+                .remove_and_reserve(physical.local);
+            self.move_anchor(physical, entry, slot, byte);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -448,66 +447,13 @@ impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> ChunkedAnchors<C, 
     }
 
     pub fn try_destroy_anchor(&mut self, anchor: Anchor) -> Result<(), EditError> {
-        if self.entry(anchor)?.pair.is_some() {
-            return Err(EditError::PairOwnedAnchor);
-        }
+        self.entry(anchor)?;
         let physical = self.physical_anchor(anchor);
         self.chunks
             .metadata_mut(physical.chunk as usize)
             .remove(physical.local);
         self.forget_physical_anchor(physical);
         Ok(())
-    }
-
-    pub fn try_create_pair(
-        &mut self,
-        bounds: Bounds,
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Result<Pair, EditError> {
-        let (a, b) = affinity.anchors();
-        let start = self.anchor_site(bounds.start, a)?;
-        let end = self.anchor_site(bounds.end, b)?;
-        let start = self.create_anchor_at(start, a, delete_behaviour);
-        let end = self.create_anchor_at(end, b, delete_behaviour);
-        let slot = self.pairs.acquire(BoundsSpan::new(start, end));
-        let Some(id) = u32::try_from(slot).ok().and_then(NonZeroU32::new) else {
-            self.pairs.release_strict(slot);
-            self.chunks
-                .metadata_mut(start.chunk as usize)
-                .remove(start.local);
-            self.chunks
-                .metadata_mut(end.chunk as usize)
-                .remove(end.local);
-            panic!("pair ID exceeds the supported range");
-        };
-        let pair = Pair(id);
-        for anchor in [start, end] {
-            self.chunks
-                .metadata_mut(anchor.chunk as usize)
-                .set_pair(anchor.local, id);
-        }
-        Ok(pair)
-    }
-
-    pub fn try_destroy_pair(&mut self, pair: Pair) -> Result<(), EditError> {
-        let endpoints = self
-            .pairs
-            .take(pair.0.get() as usize)
-            .ok_or(EditError::InvalidHandle)?;
-        self.remove_endpoints(endpoints);
-        Ok(())
-    }
-
-    fn remove_endpoints(&mut self, endpoints: BoundsSpan<Anchor>) {
-        for anchor in [endpoints.start, endpoints.end] {
-            let physical = self.physical_anchor(anchor);
-            let child = self.chunks.metadata_mut(physical.chunk as usize);
-            if child.entry(physical.local).is_ok() {
-                child.remove(physical.local);
-                self.forget_physical_anchor(physical);
-            }
-        }
     }
 }
 
@@ -521,14 +467,14 @@ impl<I: SlotStorage<AnchorFenwickChunk1D, PackedAnchors>> ChunkedAnchors<AnchorF
             .unwrap_or_else(|error| panic!("{error}"));
     }
 
-    pub fn delete_span<S: TextSpan>(&mut self, span: S)
+    pub fn delete_span<S>(&mut self, span: S)
     where
         Self: SpanResolution<S, ByteUnit>,
     {
         self.replace_span(span, Size::new(0));
     }
 
-    pub fn replace_span<S: TextSpan>(&mut self, span: S, inserted: Size)
+    pub fn replace_span<S>(&mut self, span: S, inserted: Size)
     where
         Self: SpanResolution<S, ByteUnit>,
     {
@@ -574,7 +520,7 @@ impl<I: SlotStorage<AnchorFenwickChunk1D, PackedAnchors>> ChunkedAnchors<AnchorF
     }
 
     // Conservative fast path: all insertions lie strictly inside one chunk.
-    // No deletion or pair invalidation; chunk seams use the original path.
+    // No deletion; chunk seams use the original path.
     fn try_local_insert_batch(
         &mut self,
         edits: &[(u32, u32)],
@@ -701,14 +647,6 @@ impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> ChunkedAnchors<C, 
         C::byte_count(&self.chunks.summary(index))
     }
 
-    fn release_edit_pairs(&mut self, removed_pairs: SmallVec<Pair, 4>) {
-        for pair in removed_pairs.into_iter().rev() {
-            if let Some(endpoints) = self.pairs.take(pair.0.get() as usize) {
-                self.remove_endpoints(endpoints);
-            }
-        }
-    }
-
     pub(super) fn apply_slot_edits(
         &mut self,
         changes: super::SlotEdits,
@@ -717,9 +655,9 @@ impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> ChunkedAnchors<C, 
         if changes.range.is_empty() && changes.inserted == 0 {
             return;
         }
-        // Removing a pair may mutate either endpoint's chunk. Defer cleanup.
-        let mut removed_pairs = SmallVec::<Pair, 4>::new();
         let mut moved = SmallVec::<(Anchor, Entry), 4>::new();
+        let mut removed = SmallVec::<Anchor, 4>::new();
+        let origins = &self.origins;
         let mut chunk_end = changes.chunk_end;
         for index in (changes.first..=changes.last).rev() {
             let old_size = C::byte_count(&self.chunks.summary(index));
@@ -747,8 +685,8 @@ impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> ChunkedAnchors<C, 
                         moved.push((physical, entry));
                         true
                     } else {
-                        if let Some(pair) = entry.pair {
-                            removed_pairs.push(Pair(pair));
+                        if origins.contains_key(&physical) {
+                            removed.push(physical);
                         }
                         false
                     }
@@ -764,7 +702,9 @@ impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> ChunkedAnchors<C, 
                 );
             });
         }
-        self.release_edit_pairs(removed_pairs);
+        for physical in removed {
+            self.forget_physical_anchor(physical);
+        }
         if !moved.is_empty() {
             let byte = changes.range.start - self.byte_prefix(changes.first - 1);
             for (physical, entry) in moved {
@@ -788,7 +728,8 @@ impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> ChunkedAnchors<C, 
             shift += i64::from(inserted) - i64::from(end - start);
             moves.push((start - base, end - base, shift));
         }
-        let mut removed_pairs = SmallVec::<Pair, 4>::new();
+        let origins = &self.origins;
+        let mut removed = SmallVec::<Anchor, 4>::new();
         self.chunks.metadata_mut(index).relocate(
             |entry| {
                 let position = entry.position;
@@ -824,18 +765,24 @@ impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> ChunkedAnchors<C, 
                 }
             },
             |entry| {
-                if let Some(pair) = entry.pair {
-                    removed_pairs.push(Pair(pair));
+                let physical = Anchor {
+                    chunk: index as u32,
+                    local: entry.anchor,
+                };
+                if origins.contains_key(&physical) {
+                    removed.push(physical);
                 }
                 false
             },
         );
+        for physical in removed {
+            self.forget_physical_anchor(physical);
+        }
         self.chunks.update(index, |parts, summary| {
             for &(start, end) in edits.iter().rev() {
                 replace_parts_with(parts, summary, start - base..end - base, inserted, &replace);
             }
         });
-        self.release_edit_pairs(removed_pairs);
         self.size = (i64::from(self.size) + shift) as u32;
     }
 }
@@ -854,7 +801,6 @@ fn offset_span(start: Position, offset: TextOffset<ByteUnit>) -> Bounds {
 
 impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> AnchorModel for ChunkedAnchors<C, I> {
     type Anchor = Anchor;
-    type Pair = Pair;
     type CoincidentAnchors = CoincidentAnchors;
 }
 
@@ -980,6 +926,26 @@ impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> DestroyAnchor
     }
 }
 
+impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>, U: TextUnit> MoveAnchor<U>
+    for ChunkedAnchors<C, I>
+where
+    Self: PositionResolution<AbsolutePosition<U>, ByteUnit> + PositionResolution<Anchor, U>,
+{
+    fn move_anchor_to(&mut self, handle: Anchor, target: AbsolutePosition<U>) {
+        let target = self.resolve_position(target);
+        self.move_anchor_to_byte(handle, target)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    fn move_anchor_by(&mut self, handle: Anchor, offset: TextOffset<U>) {
+        let at = <Self as PositionResolution<Anchor, U>>::resolve_position(self, handle);
+        let target = at
+            .checked_shift(offset)
+            .expect("anchor target is out of bounds");
+        self.move_anchor_to(handle, target);
+    }
+}
+
 impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>, P: TextPosition>
     SpanResolution<BoundsSpan<P>, ByteUnit> for ChunkedAnchors<C, I>
 where
@@ -991,77 +957,6 @@ where
 
     fn resolve_span(&self, span: BoundsSpan<P>) -> Bounds {
         self.resolve_position_pair(span.start, span.end)
-    }
-}
-
-impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> SpanResolution<Pair, ByteUnit>
-    for ChunkedAnchors<C, I>
-{
-    fn try_resolve_span(&self, pair: Pair) -> Result<Bounds, PositionError> {
-        let span = self.try_pair_anchors(pair)?;
-        self.try_resolve_position_pair(span.start, span.end)
-    }
-
-    fn resolve_span(&self, pair: Pair) -> Bounds {
-        self.resolve_span(self.pair_anchors(pair))
-    }
-}
-
-impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>, S: TextSpan> CreatePair<S>
-    for ChunkedAnchors<C, I>
-where
-    Self: SpanResolution<S, ByteUnit> + AnchorModel<Pair = Pair>,
-{
-    fn try_create_pair(
-        &mut self,
-        span: S,
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Result<Pair, AnchorCreationError> {
-        let span = self.try_resolve_span(span)?;
-        self.try_create_pair(span, affinity, delete_behaviour)
-            .map_err(|error| crate::backends::BackendEditError::from(error).into())
-    }
-
-    fn create_pair(
-        &mut self,
-        span: S,
-        affinity: PairAffinity,
-        delete_behaviour: AnchorDeleteBehaviour,
-    ) -> Pair {
-        self.try_create_pair(self.resolve_span(span), affinity, delete_behaviour)
-            .unwrap_or_else(|error| panic!("{error}"))
-    }
-}
-
-impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>, B: TextSpanBatch> BatchCreatePairs<B>
-    for ChunkedAnchors<C, I>
-where
-    Self: CreatePair<B::Member>,
-{
-}
-
-impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> PairAnchors for ChunkedAnchors<C, I> {
-    fn try_pair_anchors(&self, pair: Pair) -> Result<BoundsSpan<Anchor>, InvalidHandle> {
-        self.pairs
-            .get(pair.0.get() as usize)
-            .cloned()
-            .ok_or(InvalidHandle)
-    }
-
-    fn pair_anchors(&self, pair: Pair) -> BoundsSpan<Anchor> {
-        self.pairs[pair.0.get() as usize].clone()
-    }
-}
-
-impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> DestroyPair for ChunkedAnchors<C, I> {
-    fn try_destroy_pair(&mut self, pair: Pair) -> Result<(), InvalidHandle> {
-        self.try_destroy_pair(pair).map_err(|_| InvalidHandle)
-    }
-
-    fn destroy_pair(&mut self, pair: Pair) {
-        self.try_destroy_pair(pair)
-            .unwrap_or_else(|error| panic!("{error}"));
     }
 }
 
@@ -1105,21 +1000,6 @@ impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> CoincidentAnchorAc
             return Vec::new().into_iter();
         }
         self.coincident_anchors_in_bounds(group.0)
-    }
-
-    fn try_anchor_pair(&self, anchor: Anchor) -> Result<Option<Pair>, InvalidHandle> {
-        Ok(self
-            .entry(anchor)
-            .map_err(|_| InvalidHandle)?
-            .pair
-            .map(Pair))
-    }
-
-    fn anchor_pair(&self, anchor: Anchor) -> Option<Pair> {
-        self.entry(anchor)
-            .expect("expected a live stored anchor")
-            .pair
-            .map(Pair)
     }
 }
 

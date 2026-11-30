@@ -6,10 +6,8 @@ use unyk::collections::SlabPool;
 
 use crate::{
     model::{
-        AbsolutePosition, BoundsSpan, PositionError, TextLength, TextPosition, TextSize, TextSpan,
-        anchor::{
-            AnchorAffinity, AnchorHandle, CoincidentAnchorsHandle, PairHandle, PositionResolution,
-        },
+        AbsolutePosition, PositionError, TextLength, TextPosition, TextSize,
+        anchor::{AnchorAffinity, AnchorHandle, CoincidentAnchorsHandle, PositionResolution},
         unit::TextUnit,
     },
     sumtree::{AdaptiveSumTree, LeafIndex, Segment, SizeIn},
@@ -34,7 +32,6 @@ pub struct AnchoredAdaptiveSumTree<S: Segment> {
     tree: AdaptiveSumTree<Leaf<S>>,
     slots: SlabPool<LeafAnchors>,
     anchors: SlabPool<AnchorEntry>,
-    pairs: SlabPool<BoundsSpan<Anchor>>,
     has_collapsing_anchors: bool,
 }
 
@@ -87,7 +84,6 @@ impl<S: Segment> Segment for Leaf<S> {
 struct AnchorEntry {
     slot: usize,
     dense: usize,
-    pair: Option<Pair>,
 }
 
 /// A retained position in an anchored sum tree.
@@ -100,14 +96,6 @@ impl AnchorHandle for Anchor {
     const START_SENTINEL: Self = Self(NonZeroUsize::new(usize::MAX - 1).unwrap());
     const END_SENTINEL: Self = Self(NonZeroUsize::MAX);
 }
-
-/// A document-wide pair, which may span leaves.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct Pair(NonZeroUsize);
-
-impl TextSpan for Pair {}
-
-impl PairHandle for Pair {}
 
 /// A byte boundary with coincident anchors. Reacquire after edits.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -146,7 +134,6 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
             tree,
             slots,
             anchors: SlabPool::new(),
-            pairs: SlabPool::new(),
             has_collapsing_anchors: false,
         }
     }
