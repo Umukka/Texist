@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "texist"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "caseless",
  "criterion",
@@ -597,9 +597,9 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "unyk"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e968b71281eb3d4da2d661078a5b46ae5031b1a4aad24a606df731ce4e0ef736"
+checksum = "5f3369620de677af73bee89204e4e8ffb9d35c9edf240c7a9cb29d4a50bec706"
 dependencies = [
  "serde",
 ]

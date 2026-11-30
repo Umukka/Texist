@@ -2,6 +2,10 @@
 
 Version history for Texist.
 
+## 0.12.1
+
+- Switched the anchor-only pools to unyk’s contiguous `VecPool` storage.
+
 ## 0.12.0
 
 - Added `AnchorPool1D` and `AnchorPool2D`, slab-backed anchor-only models

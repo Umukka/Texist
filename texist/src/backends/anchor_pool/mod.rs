@@ -15,7 +15,7 @@ use crate::model::{
     unit::ByteUnit,
 };
 use std::{cmp::Ordering, num::NonZeroUsize};
-use unyk::collections::SlabPool;
+use unyk::collections::VecPool;
 
 type BytePosition = AbsolutePosition<ByteUnit>;
 type ByteSize = TextSize<ByteUnit>;
@@ -29,7 +29,7 @@ type ByteSpan = BoundsSpan<BytePosition>;
 /// against its text storage.
 pub struct AnchorPool<L> {
     size: u32,
-    anchors: SlabPool<Entry>,
+    anchors: VecPool<Entry>,
     lines: L,
 }
 
@@ -68,7 +68,7 @@ impl<L: Default> AnchorPool<L> {
     pub fn with_size(size: ByteSize) -> Self {
         Self {
             size: size.raw,
-            anchors: SlabPool::new(),
+            anchors: VecPool::new(),
             lines: L::default(),
         }
     }
@@ -174,7 +174,7 @@ impl<L> AnchorPool<L> {
             }
         }
         for id in removed {
-            self.anchors.release_strict(id);
+            assert!(self.anchors.take(id).is_some());
         }
     }
 }
@@ -282,7 +282,7 @@ where
             delete_behaviour,
         });
         if id >= AnchorPoolAnchor::START_SENTINEL.0.get() {
-            self.anchors.release_strict(id);
+            assert!(self.anchors.take(id).is_some());
             return Err(AnchorCreationError::StorageLimit);
         }
         Ok(AnchorPoolAnchor(

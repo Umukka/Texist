@@ -77,7 +77,7 @@ scalar coordinates. All Texist lanes use 1D models. The BST uses sorted
 anchor creation and its structural batch edit API. The adaptive SumTree
 starts with leaves of up to 2,048 scalar positions. The fixed SumTree and
 Fenwick initialize slots of 1,024 scalar positions. `AnchorPool1D` stores
-absolute positions in a slab and scans its live anchors on structural edits.
+absolute positions in a pool and scans its live anchors on structural edits.
 Editor-core keeps sorted `TextAnchor` values and updates affected slices. All
 lanes receive edit lengths and precomputed viewport row starts.
 The replay keeps a line count from the trace and its edit deltas. The replay
