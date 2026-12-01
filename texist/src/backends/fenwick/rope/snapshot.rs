@@ -23,8 +23,8 @@ use crate::{
 /// A standalone Fixed SumTree rope with opt-in copy-on-write text snapshots.
 ///
 /// The live rope maintains its normal index. A second, read-only representation
-/// shares fixed slots with snapshots. Edits copy the text of affected slots.
-/// The first write to a shared version also copies the slot directory.
+/// shares fixed slots with snapshots. Edits copy affected slot text and
+/// rebuild the paths to those slots, sharing the rest of the tree.
 pub struct SnapshotFixedSumTreeRope2D {
     rope: FixedSumTreeRope2D,
     snapshot: FixedSumTreeSnapshot2D,
@@ -67,14 +67,9 @@ impl SnapshotFixedSumTreeRope2D {
     }
 
     fn capture_text(rope: &FixedSumTreeRope2D) -> TextSnapshot {
-        TextSnapshot {
-            slots: Arc::new(
-                (1..=rope.chunk_count())
-                    .map(|index| Self::capture_slot(rope, index))
-                    .collect(),
-            ),
-            total: rope.chunk_prefix(rope.chunk_count()),
-        }
+        TextSnapshot::from_slots(
+            (1..=rope.chunk_count()).map(|index| Self::capture_slot(rope, index)),
+        )
     }
 
     fn affected_slots<U: TextUnit>(
@@ -101,16 +96,15 @@ impl SnapshotFixedSumTreeRope2D {
             return;
         }
         dirty.sort_unstable_by_key(|range| *range.start());
-        let slots = Arc::make_mut(&mut self.snapshot.slots);
         let mut next = 1;
         for range in dirty {
             let last = *range.end();
             for index in (*range.start()).max(next)..=last {
-                slots[index - 1] = Self::capture_slot(&self.rope, index);
+                self.snapshot
+                    .replace_slot(index - 1, Self::capture_slot(&self.rope, index));
             }
             next = next.max(last + 1);
         }
-        self.snapshot.total = self.rope.chunk_prefix(self.rope.chunk_count());
     }
 
     fn finish_edit<T, E>(
@@ -247,7 +241,7 @@ mod tests {
         let rope = FixedSumTreeRope2D::with_chunk_size(source, ByteUnit::size(4));
         let mut rope = SnapshotFixedSumTreeRope2D::from_rope(rope);
         let old = rope.snapshot();
-        assert!(Arc::ptr_eq(&old.slots, &rope.snapshot().slots));
+        assert!(old.shares_root(&rope.snapshot()));
         assert_eq!(
             &*rope.apply_edit(TextEdit::replace(
                 CharUnit::position(0),
@@ -257,9 +251,9 @@ mod tests {
             "a"
         );
         let new = rope.snapshot();
-        assert!(!Arc::ptr_eq(&old.slots[0], &new.slots[0]));
-        for (before, after) in old.slots.iter().zip(&*new.slots).skip(1) {
-            assert!(Arc::ptr_eq(before, after));
+        assert!(!old.shares_root(&new));
+        for (before, after) in old.chunks().zip(new.chunks()).skip(1) {
+            assert!(std::ptr::eq(before, after));
         }
         assert_eq!(text(&old), source);
         assert_eq!(text(&new), source.replacen('a', "Z", 1));
@@ -306,9 +300,6 @@ mod tests {
             rope.try_apply_transaction(&builder.build().unwrap()),
             Err(ReplaceTextError::InvalidSplit),
         );
-        assert!(Arc::ptr_eq(
-            &after_transaction.slots,
-            &rope.snapshot().slots
-        ));
+        assert!(after_transaction.shares_root(&rope.snapshot()));
     }
 }

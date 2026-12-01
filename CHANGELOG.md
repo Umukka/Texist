@@ -2,6 +2,12 @@
 
 Version history for Texist.
 
+## 0.12.2
+
+- Replaced the shared snapshot chunk directory with a persistent balanced text
+  tree. Snapshot capture still shares the root in constant time, while reads
+  seek through subtree summaries and edits share untouched subtrees.
+
 ## 0.12.1
 
 - Switched the anchor-only pools to unyk’s contiguous `VecPool` storage.

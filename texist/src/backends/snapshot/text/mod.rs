@@ -5,7 +5,6 @@ use crate::{
         ChunkCounts, TextMetadata,
         text::{line_breaks_before, split_text},
     },
-    fenwick::FenwickSummary,
     model::{
         AbsolutePosition, BoundsSpan, PositionError, ReadTextSpan, Row, TextLength, TextLineCount,
         TextLineIndex, TextSize, VisitTextLines, WriteText, unit::TextUnit,
@@ -20,14 +19,14 @@ use std::{
 
 const SNAPSHOT_CHUNK_BYTES: usize = 4096;
 
-/// An immutable, independently owned view of a snapshot-capable rope.
-///
-/// Cloning a snapshot shares its slot directory. Reads scan slot summaries to
-/// locate endpoints and read text directly from the shared slots.
+mod tree;
+use tree::Node;
+
+/// An immutable view of a snapshot-capable rope.
+/// Clones share the root of a balanced tree of UTF-8 chunks.
 #[derive(Clone)]
 pub struct TextSnapshot {
-    pub(in crate::backends) slots: Arc<Vec<Arc<SnapshotSlot>>>,
-    pub(in crate::backends) total: ChunkCounts,
+    root: Arc<Node>,
 }
 
 pub(in crate::backends) struct SnapshotSlot {
@@ -50,12 +49,36 @@ impl SnapshotSlot {
 }
 
 impl TextSnapshot {
+    pub(in crate::backends) fn from_slots(
+        slots: impl IntoIterator<Item = Arc<SnapshotSlot>>,
+    ) -> Self {
+        let slots: Vec<_> = slots.into_iter().collect();
+        Self {
+            root: Node::build(&slots)
+                .unwrap_or_else(|| Node::leaf(SnapshotSlot::from_text(String::new()))),
+        }
+    }
+
+    pub(in crate::backends) fn replace_slot(&mut self, index: usize, slot: Arc<SnapshotSlot>) {
+        self.root = self.root.replace_slot(index, slot);
+    }
+
+    #[cfg(test)]
+    pub(in crate::backends) fn shares_root(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.root, &other.root)
+    }
+
+    #[cfg(test)]
+    pub(in crate::backends) fn chunks(&self) -> impl Iterator<Item = &str> {
+        tree::Chunks::from_byte(&self.root, 0).map(|slot| slot.text.as_ref())
+    }
+
     /// Return the length of the captured text in the requested coordinate unit.
     pub fn size_in<U: TextUnit>(&self) -> TextSize<U>
     where
         TextMetadata: SizeIn<U>,
     {
-        TextSize::new(SizeIn::<U>::size_in(&self.total))
+        TextSize::new(SizeIn::<U>::size_in(&self.root.counts))
     }
 
     fn locate(
@@ -63,18 +86,25 @@ impl TextSnapshot {
         mut position: u32,
         measure: impl Fn(&ChunkCounts) -> u32,
     ) -> (&SnapshotSlot, u32, u32, u32) {
+        let mut node = &*self.root;
         let mut bytes = 0;
         let mut breaks = 0;
-        for (i, slot) in self.slots.iter().enumerate() {
-            let size = measure(&slot.counts);
-            if position < size || i + 1 == self.slots.len() {
-                return (slot, position, bytes, breaks);
+        loop {
+            match &node.data {
+                tree::Data::Leaf(slot) => return (slot, position, bytes, breaks),
+                tree::Data::Branch(left, right) => {
+                    let size = measure(&left.counts);
+                    if position < size {
+                        node = left;
+                    } else {
+                        position -= size;
+                        bytes += left.counts.size();
+                        breaks += left.counts.line_breaks();
+                        node = right;
+                    }
+                }
             }
-            position -= size;
-            bytes += slot.counts.size();
-            breaks += slot.counts.line_breaks();
         }
-        unreachable!("a snapshot always has a slot")
     }
 
     pub(in crate::backends) fn byte_at<U: TextUnit>(
@@ -98,12 +128,7 @@ impl TextSnapshot {
         rope.try_write_to(&mut bytes)
             .expect("writing to a Vec cannot fail");
         let text = String::from_utf8(bytes).expect("rope contains UTF-8");
-        let total = ChunkCounts::from_text(&text);
-        let slots = Self::split(text).collect();
-        Self {
-            slots: Arc::new(slots),
-            total,
-        }
+        Self::from_slots(Self::split(text))
     }
 
     fn split(text: String) -> impl Iterator<Item = Arc<SnapshotSlot>> {
@@ -116,60 +141,48 @@ impl TextSnapshot {
         if bytes.is_empty() && content.is_empty() {
             return;
         }
-        let mut first = 0;
-        let mut base = 0;
-        for slot in self.slots.iter() {
-            let end = base + slot.counts.size();
-            if bytes.start <= end {
-                break;
-            }
-            first += 1;
-            base = end;
+        if self.root.counts.size() == 0 {
+            *self = Self::from_slots(Self::split(content.to_owned()));
+            return;
         }
-        let mut last = first;
-        let mut last_base = base;
-        let mut replaced = ChunkCounts::default();
-        for slot in &self.slots[first..] {
-            replaced = replaced.combine(&slot.counts);
-            let end = last_base + slot.counts.size();
-            if bytes.end <= end {
-                break;
-            }
-            last += 1;
-            last_base = end;
-        }
-        let start = (bytes.start - base) as usize;
-        let end = (bytes.end - last_base) as usize;
-        let left = &self.slots[first].text[..start];
-        let right = &self.slots[last].text[end..];
-        let mut text = String::with_capacity(left.len() + content.len() + right.len());
-        text.push_str(left);
+        let (first, start, first_base, _) = self.locate(bytes.start, Summary::size);
+        let (last, end, last_base, _) = self.locate(bytes.end, Summary::size);
+        let prefix = &first.text[..start as usize];
+        let suffix = &last.text[end as usize..];
+        let mut text = String::with_capacity(prefix.len() + content.len() + suffix.len());
+        text.push_str(prefix);
         text.push_str(content);
-        text.push_str(right);
-        let counts = ChunkCounts::from_text(&text);
-        let slots = Arc::make_mut(&mut self.slots);
-        if text.is_empty() && last - first + 1 < slots.len() {
-            slots.drain(first..=last);
+        text.push_str(suffix);
+
+        let (left, rest) = Node::split_at(Some(self.root.clone()), first_base);
+        let (_, right) = Node::split_at(rest, last_base + last.counts.size() - first_base);
+        let middle = if text.is_empty() {
+            None
         } else {
-            drop(slots.splice(first..=last, Self::split(text)));
-        }
-        self.total = self.total.checked_sub(replaced).unwrap().combine(&counts);
+            Node::build(&Self::split(text).collect::<Vec<_>>())
+        };
+        self.root = Node::join(Node::join(left, middle), right)
+            .unwrap_or_else(|| Node::leaf(SnapshotSlot::from_text(String::new())));
     }
 
     fn append_bytes(&self, range: Range<u32>, out: &mut String) {
-        let mut base = 0;
-        for slot in &*self.slots {
-            let end = base + slot.counts.size();
-            let start = range.start.max(base);
-            let last = range.end.min(end);
-            if start < last {
-                out.push_str(&slot.text[(start - base) as usize..(last - base) as usize]);
-            }
-            if end >= range.end {
+        let mut remaining = range.end - range.start;
+        for chunk in self.chunks_from(range.start) {
+            let take = (remaining as usize).min(chunk.len());
+            out.push_str(&chunk[..take]);
+            remaining -= take as u32;
+            if remaining == 0 {
                 break;
             }
-            base = end;
         }
+    }
+
+    fn chunks_from(&self, start: u32) -> impl Iterator<Item = &str> {
+        let (_, offset, _, _) = self.locate(start, Summary::size);
+        crate::backends::query::clip_first(
+            tree::Chunks::from_byte(&self.root, start).map(|slot| slot.text.as_ref()),
+            offset,
+        )
     }
 
     fn line_break_at(&self, ordinal: u32) -> u32 {
@@ -212,7 +225,7 @@ where
 
 impl TextLineCount for TextSnapshot {
     fn line_count(&self) -> u32 {
-        self.total.line_breaks().saturating_add(1)
+        self.root.counts.line_breaks().saturating_add(1)
     }
 }
 
@@ -234,7 +247,7 @@ where
 impl ReadTextSpan<Row> for TextSnapshot {
     fn try_read_span_into(&self, row: Row, out: &mut String) -> Result<(), PositionError> {
         let row = row.get();
-        let breaks = self.total.line_breaks();
+        let breaks = self.root.counts.line_breaks();
         if row > breaks {
             return Err(PositionError::OutOfBounds);
         }
@@ -244,7 +257,7 @@ impl ReadTextSpan<Row> for TextSnapshot {
             self.line_break_at(row - 1) + 1
         };
         let end = if row == breaks {
-            self.total.size()
+            self.root.counts.size()
         } else {
             self.line_break_at(row)
         };
@@ -257,35 +270,17 @@ impl VisitTextLines for TextSnapshot {}
 
 impl crate::backends::query::QueryChunks for TextSnapshot {
     fn query_chunks(&self, start: u32) -> impl Iterator<Item = &str> {
-        assert!(start <= self.total.size(), "search bound is out of bounds");
-        let mut remaining = start;
-        let first = self
-            .slots
-            .iter()
-            .take_while(|slot| {
-                if remaining < slot.counts.size() {
-                    return false;
-                }
-                remaining -= slot.counts.size();
-                true
-            })
-            .count();
-        let first = first.min(self.slots.len() - 1);
-        let offset = if start == self.total.size() {
-            self.slots[first].counts.size()
-        } else {
-            remaining
-        };
-        crate::backends::query::clip_first(
-            self.slots[first..].iter().map(|slot| slot.text.as_ref()),
-            offset,
-        )
+        assert!(
+            start <= self.root.counts.size(),
+            "search bound is out of bounds"
+        );
+        self.chunks_from(start)
     }
 }
 
 impl WriteText for TextSnapshot {
     fn try_write_to(&self, mut writer: impl Write) -> io::Result<()> {
-        for slot in &*self.slots {
+        for slot in tree::Chunks::from_byte(&self.root, 0) {
             writer.write_all(slot.text.as_bytes())?;
         }
         Ok(())
@@ -299,23 +294,20 @@ mod tests {
     #[test]
     fn local_replacement_keeps_other_chunks_shared() {
         let text = "x".repeat(9000);
-        let total = ChunkCounts::from_text(&text);
-        let mut live = TextSnapshot {
-            slots: Arc::new(TextSnapshot::split(text).collect()),
-            total,
-        };
+        let mut live = TextSnapshot::from_slots(TextSnapshot::split(text));
         let old = live.clone();
-        let middle_start = old.slots[0].counts.size();
+        let before: Vec<_> = old.chunks().collect();
+        let middle_start = before[0].len() as u32;
         live.replace_bytes(middle_start + 1..middle_start + 2, "é");
-        assert!(!Arc::ptr_eq(&old.slots, &live.slots));
-        assert!(Arc::ptr_eq(&old.slots[0], &live.slots[0]));
-        assert!(!Arc::ptr_eq(&old.slots[1], &live.slots[1]));
-        assert!(Arc::ptr_eq(&old.slots[2], live.slots.last().unwrap()));
-        assert_eq!(old.total.size(), 9000);
-        assert_eq!(live.total.size(), 9001);
+        assert!(!old.shares_root(&live));
+        let after: Vec<_> = live.chunks().collect();
+        assert!(std::ptr::eq(before[0], after[0]));
+        assert!(!std::ptr::eq(before[1], after[1]));
+        assert!(std::ptr::eq(before[2], after[2]));
+        assert_eq!(old.root.counts.size(), 9000);
+        assert_eq!(live.root.counts.size(), 9001);
         live.replace_bytes(0..9001, "");
-        assert_eq!(live.slots.len(), 1);
-        assert!(live.slots[0].text.is_empty());
-        assert_eq!(old.total.size(), 9000);
+        assert_eq!(live.chunks().collect::<Vec<_>>(), [""]);
+        assert_eq!(old.root.counts.size(), 9000);
     }
 }

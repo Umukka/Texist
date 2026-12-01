@@ -40,13 +40,12 @@ Construct a wrapper with `from_text` or move an existing rope into
 text. The returned `TextSnapshot` supports typed span reads, line queries,
 and writing to a stream. Anchor operations act on the live rope.
 
-Capturing a snapshot shares the slot directory. Edits copy the text of
-affected chunks, and the first edit to a shared version copies the directory
-of chunk references. Each wrapper keeps a separate copy of live text for
-snapshots. Snapshot reads scan chunk summaries, while `as_rope()` exposes
-the live rope's indexed reads. The standalone 2D Fixed SumTree wrapper
-mirrors the existing live slots. The other wrappers track edits in their
-own UTF-8 chunks and scan their summaries to resolve snapshot coordinates.
+Capturing a snapshot shares the root of a balanced text tree in constant
+time. Snapshot reads use subtree summaries to seek in logarithmic time and
+then visit the chunks they need. Edits rebuild affected chunks and share
+untouched subtrees with older snapshots. Each wrapper maintains a separate
+text tree alongside its live rope. The standalone 2D Fixed SumTree wrapper
+mirrors live slots in that tree; the other wrappers use their own UTF-8 chunks.
 
 The [anchored adaptive rope](anchored_adaptive_sumtree.md) uses adaptive
 leaves and has a separate anchor migration policy.
