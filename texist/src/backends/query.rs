@@ -1,7 +1,6 @@
 //! Pattern matching over bounded rope spans.
 
 use std::borrow::Cow;
-#[cfg(feature = "case-fold")]
 use std::collections::VecDeque;
 
 #[cfg(feature = "case-fold")]
@@ -13,7 +12,12 @@ use crate::model::{MatchSpan, Pattern, TextQuery, unit::ByteUnit};
 /// Borrow the suffix of the first piece followed by the remaining pieces.
 /// The implementation validates the start coordinate, including at EOF.
 pub(super) trait QueryChunks {
-    fn query_chunks(&self, start: u32) -> impl Iterator<Item = &str>;
+    fn raw_query_chunks(&self, start: u32) -> (u32, impl Iterator<Item = &str>);
+
+    fn query_chunks(&self, start: u32) -> impl Iterator<Item = &str> {
+        let (base, chunks) = self.raw_query_chunks(start);
+        clip_first(chunks, start - base)
+    }
 }
 
 impl<T: QueryChunks> TextQuery for T {
@@ -26,6 +30,9 @@ impl<T: QueryChunks> TextQuery for T {
     }
 
     fn find_last(&self, span: MatchSpan, pattern: Pattern<'_>) -> Option<MatchSpan> {
+        if pattern.case_sensitive && !pattern.regex && !pattern.whole_word {
+            return exact_last(self, span.normalized(), pattern.text);
+        }
         search(self, span, pattern, true).last()
     }
 }
@@ -111,8 +118,12 @@ fn search<'a>(
         {
             return false;
         }
-        let boundaries = boundaries.get_or_insert_with(|| word_boundaries(rope, &span));
-        if boundaries.binary_search(&start).is_err() || boundaries.binary_search(&end).is_err() {
+        let boundaries = boundaries.get_or_insert_with(|| WordBoundaries {
+            text: query_text(rope),
+            offsets: VecDeque::from([0]),
+            scanned: 0,
+        });
+        if !boundaries.contains_match(start, end) {
             return false;
         }
         previous_end = Some(end);
@@ -120,28 +131,167 @@ fn search<'a>(
     })
 }
 
-fn word_boundaries(rope: &impl QueryChunks, span: &MatchSpan) -> Vec<u32> {
+fn query_text(rope: &impl QueryChunks) -> Cow<'_, str> {
     // Segment the original document so a selection or leaf seam cannot create
-    // a word boundary. Keep only the boundary coordinates in the search span.
+    // a word boundary.
     let mut pieces = rope.query_chunks(0).filter(|piece| !piece.is_empty());
     let first = pieces.next().unwrap_or_default();
-    let text = if let Some(second) = pieces.next() {
+    if let Some(second) = pieces.next() {
         let mut text = String::from(first);
         text.push_str(second);
         text.extend(pieces);
         Cow::Owned(text)
     } else {
         Cow::Borrowed(first)
-    };
-    text.split_word_bound_indices()
-        .map(|(offset, _)| offset as u32)
-        .chain(std::iter::once(text.len() as u32))
-        .skip_while(|&offset| offset < span.start.raw)
-        .take_while(|&offset| offset <= span.end.raw)
-        .collect()
+    }
+}
+
+struct WordBoundaries<'a> {
+    text: Cow<'a, str>,
+    offsets: VecDeque<u32>,
+    scanned: u32,
+}
+
+impl WordBoundaries<'_> {
+    fn scan_to(&mut self, position: u32, keep_from: u32) {
+        while self.scanned < position {
+            // Resume only at a boundary emitted by the Unicode segmenter.
+            let word = self.text[self.scanned as usize..]
+                .split_word_bounds()
+                .next()
+                .expect("match endpoint is in bounds");
+            self.scanned += word.len() as u32;
+            if self.scanned >= keep_from {
+                self.offsets.push_back(self.scanned);
+            }
+        }
+    }
+
+    fn contains_match(&mut self, start: u32, end: u32) -> bool {
+        self.scan_to(start, start);
+        while self.offsets.front().is_some_and(|&offset| offset < start) {
+            self.offsets.pop_front();
+        }
+        if self.offsets.front() != Some(&start) {
+            return false;
+        }
+        self.scan_to(end, start);
+        self.offsets.binary_search(&end).is_ok()
+    }
+}
+
+fn match_span(start: u32, end: u32) -> MatchSpan {
+    MatchSpan::new(ByteUnit::position(start), ByteUnit::position(end))
+}
+
+fn exact_last(rope: &impl QueryChunks, span: MatchSpan, needle: &str) -> Option<MatchSpan> {
+    let start = span.start.raw;
+    let end = span.end.raw;
+    drop(rope.query_chunks(start));
+    drop(rope.query_chunks(end));
+    if needle.is_empty() || needle.len() > (end - start) as usize {
+        return None;
+    }
+
+    // Partition possible match starts into windows. Read enough bytes to
+    // the right of each window to catch matches crossing its boundary.
+    let finder = memchr::memmem::FinderRev::new(needle);
+    let overlap = needle.len() as u32 - 1;
+    let width = (overlap + 1).max(16 * 1024);
+    let mut right = end - overlap;
+    let mut buffer = Vec::new();
+    while right > start {
+        let left = right.saturating_sub(width).max(start);
+        let len = (right + overlap - left) as usize;
+        let (base, mut chunks) = rope.raw_query_chunks(left);
+        let first = &chunks.next().unwrap().as_bytes()[(left - base) as usize..];
+        let found = if first.len() >= len {
+            finder.rfind(&first[..len])
+        } else {
+            buffer.clear();
+            buffer.extend_from_slice(first);
+            for chunk in chunks {
+                let take = (len - buffer.len()).min(chunk.len());
+                buffer.extend_from_slice(&chunk.as_bytes()[..take]);
+                if buffer.len() == len {
+                    break;
+                }
+            }
+            finder.rfind(&buffer)
+        };
+        if let Some(offset) = found {
+            let at = left + offset as u32;
+            return Some(match_span(at, at + overlap + 1));
+        }
+        right = left;
+    }
+    None
 }
 
 fn exact_matches<'a>(
+    pieces: impl Iterator<Item = &'a str> + 'a,
+    start: u32,
+    pattern: &'a str,
+    overlapping: bool,
+) -> impl Iterator<Item = MatchSpan> + 'a {
+    // Bound seam work for unusually large needles.
+    let use_kmp = pattern.len() > 64;
+    let mut pieces = Some(pieces);
+    let mut stream =
+        use_kmp.then(|| exact_kmp(pieces.take().unwrap(), start, pattern, overlapping));
+    let finder = memchr::memmem::Finder::new(pattern);
+    let mut piece = &[][..];
+    let mut seam = Vec::new();
+    let mut tail = Vec::new();
+    let mut base = start;
+    let mut next = start;
+    let mut seam_base = start;
+    std::iter::from_fn(move || {
+        if let Some(stream) = &mut stream {
+            return stream.next();
+        }
+        if pattern.is_empty() {
+            return None;
+        }
+        let overlap = pattern.len() - 1;
+        loop {
+            if next < base {
+                let offset = next.saturating_sub(seam_base) as usize;
+                if let Some(found) = seam.get(offset..).and_then(|bytes| finder.find(bytes)) {
+                    let at = seam_base + (offset + found) as u32;
+                    if at < base {
+                        let end = at + pattern.len() as u32;
+                        next = if overlapping { at + 1 } else { end };
+                        return Some(match_span(at, end));
+                    }
+                }
+            }
+            let offset = next.saturating_sub(base) as usize;
+            if let Some(found) = piece.get(offset..).and_then(|bytes| finder.find(bytes)) {
+                let at = base + (offset + found) as u32;
+                let end = at + pattern.len() as u32;
+                next = if overlapping { at + 1 } else { end };
+                return Some(match_span(at, end));
+            }
+            base += piece.len() as u32;
+            piece = pieces.as_mut().unwrap().next()?.as_bytes();
+            seam_base = base - tail.len() as u32;
+            seam.clear();
+            seam.extend_from_slice(&tail);
+            seam.extend_from_slice(&piece[..piece.len().min(overlap)]);
+            if piece.len() >= overlap {
+                tail.clear();
+                tail.extend_from_slice(&piece[piece.len() - overlap..]);
+            } else {
+                let discard = (tail.len() + piece.len()).saturating_sub(overlap);
+                tail.drain(..discard);
+                tail.extend_from_slice(piece);
+            }
+        }
+    })
+}
+
+fn exact_kmp<'a>(
     pieces: impl Iterator<Item = &'a str> + 'a,
     start: u32,
     pattern: &'a str,
@@ -187,18 +337,36 @@ fn folded_matches<'a>(
     let prefixes = build_prefixes(&needle);
     let mut origins = VecDeque::with_capacity(needle.len());
     let mut tokens = pieces
-        .flat_map(str::chars)
-        .scan(start, |at, ch| {
-            let start = *at;
-            *at += ch.len_utf8() as u32;
-            Some((ch, start, *at))
+        .scan(start, |at, piece| {
+            let base = *at;
+            *at += piece.len() as u32;
+            Some((base, piece))
         })
-        .flat_map(|(ch, start, end)| {
-            let mut folded = std::iter::once(ch).default_case_fold().peekable();
-            let mut start = Some(start);
+        .flat_map(|(base, piece)| {
+            let ascii = piece.is_ascii();
+            let mut bytes = piece.bytes().enumerate();
+            let mut chars = piece.char_indices().flat_map(move |(offset, ch)| {
+                let start = base + offset as u32;
+                let end = start + ch.len_utf8() as u32;
+                let mut folded = std::iter::once(ch).default_case_fold().peekable();
+                let mut start = Some(start);
+                std::iter::from_fn(move || {
+                    let token = folded.next()?;
+                    Some((token, start.take(), folded.peek().is_none().then_some(end)))
+                })
+            });
             std::iter::from_fn(move || {
-                let token = folded.next()?;
-                Some((token, start.take(), folded.peek().is_none().then_some(end)))
+                if ascii {
+                    let (offset, byte) = bytes.next()?;
+                    let at = base + offset as u32;
+                    Some((
+                        char::from(byte.to_ascii_lowercase()),
+                        Some(at),
+                        Some(at + 1),
+                    ))
+                } else {
+                    chars.next()
+                }
             })
         });
 
@@ -232,6 +400,34 @@ fn folded_matches<'a>(
 }
 
 #[cfg(feature = "regex")]
+fn cached_regex(pattern: Pattern<'_>) -> regex::Regex {
+    // Keep the last expression per thread without an unbounded pattern cache.
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(String, bool, regex::Regex)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some((text, case_sensitive, compiled)) = &*last
+            && text == pattern.text
+            && *case_sensitive == pattern.case_sensitive
+        {
+            return compiled.clone();
+        }
+        let compiled = regex::RegexBuilder::new(pattern.text)
+            .case_insensitive(!pattern.case_sensitive)
+            .build()
+            .unwrap_or_else(|error| panic!("invalid regex pattern: {error}"));
+        *last = Some((
+            pattern.text.to_owned(),
+            pattern.case_sensitive,
+            compiled.clone(),
+        ));
+        compiled
+    })
+}
+
+#[cfg(feature = "regex")]
 fn regex_matches<'a>(
     mut pieces: impl Iterator<Item = &'a str>,
     start: u32,
@@ -239,12 +435,7 @@ fn regex_matches<'a>(
     pattern: Pattern<'_>,
     overlapping: bool,
 ) -> impl Iterator<Item = MatchSpan> {
-    let regex = (!pattern.text.is_empty()).then(|| {
-        regex::RegexBuilder::new(pattern.text)
-            .case_insensitive(!pattern.case_sensitive)
-            .build()
-            .unwrap_or_else(|error| panic!("invalid regex pattern: {error}"))
-    });
+    let regex = (!pattern.text.is_empty()).then(|| cached_regex(pattern));
     let haystack = if regex.is_some() {
         let first = pieces.next().unwrap_or_default();
         if let Some(second) = pieces.next() {
@@ -318,4 +509,26 @@ pub(super) fn clip_first<'a>(
         .get(offset as usize..)
         .expect("search bound must be a Unicode scalar boundary");
     std::iter::once(first).chain(pieces)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finder_matches_across_several_short_chunks() {
+        let pieces = ["a", "", "b", "a", "b", "a"];
+        let matches: Vec<_> = exact_matches(pieces.into_iter(), 0, "aba", true).collect();
+        assert_eq!(matches, [match_span(0, 3), match_span(2, 5)]);
+        let matches: Vec<_> = exact_matches(pieces.into_iter(), 0, "aba", false).collect();
+        assert_eq!(matches, [match_span(0, 3)]);
+    }
+
+    #[cfg(feature = "case-fold")]
+    #[test]
+    fn ascii_and_unicode_fold_share_matcher_state() {
+        let matches: Vec<_> =
+            folded_matches(["xA", "K", "B"].into_iter(), 0, "akb", false).collect();
+        assert_eq!(matches, [match_span(1, 6)]);
+    }
 }

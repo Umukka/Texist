@@ -1,0 +1,13 @@
+benchmark_id,lower_us,estimate_us,upper_us
+editor-session-rope-only/text_queries/texist_rope_bst,91.406,98.212,112.97
+editor-session-rope-only/text_queries/texist_rope_bst/find_last,2.0565,2.8564,4.0753
+editor-session-rope-only/text_queries/texist_rope_bst/whole_word_first,8.782,9.9638,11.007
+editor-session-rope-only/text_queries/texist_adaptive_sumtree_rope,85.009,104.44,112.91
+editor-session-rope-only/text_queries/texist_adaptive_sumtree_rope/find_last,1.2499,1.3374,1.4528
+editor-session-rope-only/text_queries/texist_adaptive_sumtree_rope/whole_word_first,6.9775,7.1923,7.807
+editor-session-rope-only/text_queries/texist_fixed_sumtree_rope,130.15,178.73,236.74
+editor-session-rope-only/text_queries/texist_fixed_sumtree_rope/find_last,1.2301,1.3673,1.6771
+editor-session-rope-only/text_queries/texist_fixed_sumtree_rope/whole_word_first,6.5426,7.6522,9.1352
+editor-session-rope-only/text_queries/texist_rope_fenwick,90.298,97.636,112.78
+editor-session-rope-only/text_queries/texist_rope_fenwick/find_last,1.2598,1.3229,1.4706
+editor-session-rope-only/text_queries/texist_rope_fenwick/whole_word_first,7.0118,7.8858,9.3439

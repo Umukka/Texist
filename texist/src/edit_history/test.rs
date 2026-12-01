@@ -35,6 +35,28 @@ fn edit_record_builds_ordered_redo_and_undo_edits() {
 }
 
 #[test]
+fn undo_round_trips_edits_at_the_same_position() {
+    let mut builder = EditRecordBuilder::new();
+    builder.add_edit(0, "A", "");
+    builder.add_edit(0, "BB", "");
+    builder.add_edit(1, "!", "y");
+    let record = builder.freeze();
+
+    let mut text = String::from("xyz");
+    for edit in record.redo_edits() {
+        let start = edit.base.raw as usize;
+        text.replace_range(start..start + edit.offset.raw as usize, edit.content);
+    }
+    assert_eq!(text, "BBAx!z");
+
+    for edit in record.undo_edits() {
+        let start = edit.base.raw as usize;
+        text.replace_range(start..start + edit.offset.raw as usize, edit.content);
+    }
+    assert_eq!(text, "xyz");
+}
+
+#[test]
 fn linear_history_moves_and_discards_redo_tail_on_new_record() {
     let mut history = LinearEditHistory::new();
     assert!(history.is_empty());

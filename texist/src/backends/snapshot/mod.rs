@@ -106,8 +106,8 @@ macro_rules! snapshot_rope {
         }
 
         impl crate::backends::query::QueryChunks for $wrapper {
-            fn query_chunks(&self, start: u32) -> impl Iterator<Item = &str> {
-                crate::backends::query::QueryChunks::query_chunks(&self.rope, start)
+            fn raw_query_chunks(&self, start: u32) -> (u32, impl Iterator<Item = &str>) {
+                crate::backends::query::QueryChunks::raw_query_chunks(&self.rope, start)
             }
         }
 

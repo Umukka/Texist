@@ -260,13 +260,6 @@ byte_backend!(
     byte_of_line,
     |rope: &crop::Rope, range| { rope.byte_slice(range).to_string() }
 );
-byte_backend!(
-    xi_rope::Rope,
-    "xi_rope",
-    edit,
-    offset_of_line,
-    |rope: &xi_rope::Rope, range| { rope.slice_to_cow(range).into_owned() }
-);
 
 struct SessionEdit<'a> {
     scalars: Box<[Range<usize>]>,
@@ -485,7 +478,7 @@ fn bench_reads<B: Backend>(
 
 macro_rules! rope_backends {
     ($apply:ident $(, $args:tt)*) => {
-        $apply!([RopeBst2D, AdaptiveSumTreeRope2D, FixedSumTreeRope2D, RopeFenwick2D, LineIndex, Rope, crop::Rope, xi_rope::Rope] $(, $args)*)
+        $apply!([RopeBst2D, AdaptiveSumTreeRope2D, FixedSumTreeRope2D, RopeFenwick2D, LineIndex, Rope, crop::Rope] $(, $args)*)
     };
 }
 
@@ -599,6 +592,28 @@ fn bench_text_queries<B: Backend + TextQuery>(
     group.bench_function(BenchmarkId::from_parameter(B::NAME), |b| {
         b.iter(|| black_box(rope.find_all(span.clone(), pattern)));
     });
+    group.throughput(Throughput::Elements(1));
+    group.bench_function(BenchmarkId::new(B::NAME, "find_last"), |b| {
+        b.iter(|| black_box(rope.find_last(span.clone(), pattern)));
+    });
+    let whole_word = Pattern::new("needle", true, true, false);
+    group.bench_function(BenchmarkId::new(B::NAME, "whole_word_first"), |b| {
+        b.iter(|| black_box(rope.find_first(span.clone(), whole_word)));
+    });
+    #[cfg(feature = "case-fold")]
+    {
+        let folded = Pattern::new("NEEDLE", false, false, false);
+        group.bench_function(BenchmarkId::new(B::NAME, "folded_count"), |b| {
+            b.iter(|| black_box(rope.count_matches(span.clone(), folded)));
+        });
+    }
+    #[cfg(feature = "regex")]
+    {
+        let regex = Pattern::new(r"needle[^a-z]+omega", true, false, true);
+        group.bench_function(BenchmarkId::new(B::NAME, "regex_repeated"), |b| {
+            b.iter(|| black_box(rope.find_first(span.clone(), regex)));
+        });
+    }
 }
 
 fn profile_text_queries<B: Backend + TextQuery>(source: &str) {

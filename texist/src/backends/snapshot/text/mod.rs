@@ -269,12 +269,16 @@ impl ReadTextSpan<Row> for TextSnapshot {
 impl VisitTextLines for TextSnapshot {}
 
 impl crate::backends::query::QueryChunks for TextSnapshot {
-    fn query_chunks(&self, start: u32) -> impl Iterator<Item = &str> {
+    fn raw_query_chunks(&self, start: u32) -> (u32, impl Iterator<Item = &str>) {
         assert!(
             start <= self.root.counts.size(),
             "search bound is out of bounds"
         );
-        self.chunks_from(start)
+        let (_, _, base, _) = self.locate(start, Summary::size);
+        (
+            base,
+            tree::Chunks::from_byte(&self.root, start).map(|slot| slot.text.as_ref()),
+        )
     }
 }
 

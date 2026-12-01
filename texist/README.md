@@ -118,6 +118,6 @@ the returned record's edits through the document's `EditText` API.
 - [Rust API reference](https://docs.rs/texist)
 - [Project documentation](https://codeberg.org/umukka/Texist/src/branch/main/docs)
 - [Executable examples](https://codeberg.org/umukka/Texist/src/branch/main/texist/examples)
-- [0.12.0 benchmark results](https://codeberg.org/umukka/Texist/src/branch/main/docs/benchmarks/results/v0.12.0/results.md)
+- [0.12.3 benchmark results](https://codeberg.org/umukka/Texist/src/branch/main/docs/benchmarks/results/v0.12.3/results.md)
 - [Changelog](https://codeberg.org/umukka/Texist/src/branch/main/CHANGELOG.md)
 - [Apache-2.0 license](LICENSE)

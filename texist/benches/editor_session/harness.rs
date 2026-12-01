@@ -141,9 +141,10 @@ fn durations(label: &str, samples: &mut [Duration]) {
     let total = samples.iter().sum::<Duration>().as_secs_f64() * 1e6;
     let p = |p: usize| samples[(n * p).div_ceil(100) - 1].as_secs_f64() * 1e6;
     println!(
-        "  {label}: n={n} total_us={total:.3} mean_us={:.3} p50_us={:.3} p95_us={:.3} p99_us={:.3}",
+        "  {label}: n={n} total_us={total:.3} mean_us={:.3} p50_us={:.3} p90_us={:.3} p95_us={:.3} p99_us={:.3}",
         total / n as f64,
         p(50),
+        p(90),
         p(95),
         p(99)
     );
@@ -202,6 +203,53 @@ fn profile<B: Backend>(case: Case, trace: &Trace, viewport: usize) {
     durations("frame_reused_end_to_end", &mut c.reused_frames);
 }
 
+fn profile_latency<B: Backend>(
+    suite: &str,
+    case: Case,
+    trace: &Trace,
+    viewport: usize,
+    runs: usize,
+) {
+    let mut samples: BTreeMap<&str, Vec<Duration>> = BTreeMap::new();
+    for _ in 0..runs {
+        let mut state = Replay::<B, true>::new(trace, case.policy, viewport);
+        for (index, action) in trace.actions.iter().enumerate() {
+            let start = Instant::now();
+            state.step(black_box(action), index);
+            let elapsed = start.elapsed();
+            samples.entry(action.label()).or_default().push(elapsed);
+            samples.entry("all_actions").or_default().push(elapsed);
+        }
+        let counts = state.counts;
+        for (label, durations) in [
+            ("frame_prepare", counts.prepares),
+            ("frame_read_pass", counts.reads),
+            ("frame_rebuilt_end_to_end", counts.rebuilt_frames),
+            ("frame_reused_end_to_end", counts.reused_frames),
+        ] {
+            samples.entry(label).or_default().extend(durations);
+        }
+    }
+    for (label, mut durations) in samples {
+        let n = durations.len();
+        if n == 0 {
+            continue;
+        }
+        durations.sort_unstable();
+        let percentile = |p: usize| durations[(n * p).div_ceil(100) - 1].as_secs_f64() * 1e6;
+        println!(
+            "{suite},{},{},{label},{n},{:.3},{:.3},{:.3},{:.3},{}",
+            case.name,
+            B::NAME,
+            percentile(50),
+            percentile(90),
+            percentile(95),
+            percentile(99),
+            n < 100,
+        );
+    }
+}
+
 fn profile_memory<B: Backend>(case: Case, trace: &Trace, viewport: usize) {
     memory::profile(
         case.name,
@@ -221,6 +269,7 @@ struct SessionBackend {
     new_replay: for<'a> fn(&'a Trace, Policy, usize) -> Box<dyn validate::ValidateReplay<'a> + 'a>,
     profile_memory: fn(Case, &Trace, usize),
     profile: fn(Case, &Trace, usize),
+    profile_latency: fn(&str, Case, &Trace, usize, usize),
     bench: fn(&mut Criterion, &str, Case, &Trace, usize, bool),
 }
 
@@ -232,6 +281,7 @@ impl SessionBackend {
             new_replay: validate::replay::<B>,
             profile_memory: profile_memory::<B>,
             profile: profile::<B>,
+            profile_latency: profile_latency::<B>,
             bench: bench_backend::<B>,
         }
     }
@@ -269,6 +319,24 @@ fn run_suite<const WITH_TEXT: bool, A: CursorQueries>(suite: &str, backends: &[S
     let validate_only = args.iter().any(|arg| arg == "--validate");
     let memory_only = args.iter().any(|arg| arg == "--profile-memory");
     let profile_only = args.iter().any(|arg| arg == "--profile-session");
+    let latency_only = args.iter().any(|arg| arg == "--profile-latency");
+    assert!(
+        !latency_only || !(validate_only || memory_only || profile_only),
+        "--profile-latency must run on its own"
+    );
+    let latency_runs = if latency_only {
+        std::env::var("TEXIST_LATENCY_RUNS")
+            .ok()
+            .map_or(10, |value| {
+                value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .expect("TEXIST_LATENCY_RUNS must be a positive integer")
+            })
+    } else {
+        0
+    };
     let perf_backend = std::env::var("TEXIST_PERF_BACKEND").ok();
     let perf_filter = std::env::var("TEXIST_PERF_FILTER").ok();
     if let Some(name) = perf_backend.as_deref() {
@@ -277,7 +345,7 @@ fn run_suite<const WITH_TEXT: bool, A: CursorQueries>(suite: &str, backends: &[S
             "unknown TEXIST_PERF_BACKEND"
         );
         assert!(
-            !validate_only && !memory_only && !profile_only,
+            !validate_only && !memory_only && !profile_only && !latency_only,
             "TEXIST_PERF_BACKEND is only for Criterion hardware-counter runs"
         );
         assert!(perf_filter.is_some(), "TEXIST_PERF_FILTER must be set");
@@ -291,14 +359,15 @@ fn run_suite<const WITH_TEXT: bool, A: CursorQueries>(suite: &str, backends: &[S
         });
     assert!(viewport > 0 && viewport <= 100_000);
     let selected = std::env::var("TEXIST_SESSION_CASE").ok();
-    let mut criterion = (!validate_only && !profile_only && !memory_only).then(|| {
-        Criterion::default()
-            .plotting_backend(PlottingBackend::Plotters)
-            .sample_size(10)
-            .warm_up_time(Duration::from_secs(1))
-            .measurement_time(Duration::from_secs(3))
-            .configure_from_args()
-    });
+    let mut criterion =
+        (!validate_only && !profile_only && !memory_only && !latency_only).then(|| {
+            Criterion::default()
+                .plotting_backend(PlottingBackend::Plotters)
+                .sample_size(10)
+                .warm_up_time(Duration::from_secs(1))
+                .measurement_time(Duration::from_secs(3))
+                .configure_from_args()
+        });
     let mut validated = Vec::new();
     for case in cases::cases() {
         if selected.as_deref().is_some_and(|name| name != case.name) {
@@ -321,19 +390,21 @@ fn run_suite<const WITH_TEXT: bool, A: CursorQueries>(suite: &str, backends: &[S
                 _ => Option::None,
             })
             .sum();
-        println!(
-            "SESSION {suite}/{} bytes={} lines={} retained_anchors={} view_local_carets=1 features={} actions={} edit_transactions={} frames={} viewport={} policy={:?}",
-            case.name,
-            trace.text.len(),
-            trace.lines,
-            trace.anchors.len(),
-            trace.features.len(),
-            trace.actions.len(),
-            edits,
-            frames,
-            viewport,
-            case.policy
-        );
+        if !latency_only {
+            println!(
+                "SESSION {suite}/{} bytes={} lines={} retained_anchors={} view_local_carets=1 features={} actions={} edit_transactions={} frames={} viewport={} policy={:?}",
+                case.name,
+                trace.text.len(),
+                trace.lines,
+                trace.anchors.len(),
+                trace.features.len(),
+                trace.actions.len(),
+                edits,
+                frames,
+                viewport,
+                case.policy
+            );
+        }
         if perf_backend.is_none() {
             eprintln!("Validating {}", case.name);
             let mut states: Vec<_> = backends
@@ -365,10 +436,16 @@ fn run_suite<const WITH_TEXT: bool, A: CursorQueries>(suite: &str, backends: &[S
             validated.len()
         );
     }
+    if latency_only && !args.iter().any(|arg| arg == "--latency-no-header") {
+        println!("suite,fixture,backend,action,samples,p50_us,p90_us,p95_us,p99_us,p99_sparse");
+    }
     for &(case, ref trace) in &validated {
         for lane in backends {
             if memory_only {
                 (lane.profile_memory)(case, trace, viewport);
+            }
+            if latency_only {
+                (lane.profile_latency)(suite, case, trace, viewport, latency_runs);
             }
             if profile_only {
                 (lane.profile)(case, trace, viewport);

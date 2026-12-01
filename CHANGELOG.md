@@ -2,6 +2,22 @@
 
 Version history for Texist.
 
+## 0.12.3
+
+- Accelerated exact text searches and rightmost exact matches. Whole-word
+  queries check candidate endpoints against Unicode boundaries, case folding
+  has an ASCII path, and repeated regex queries reuse the last compiled
+  expression per thread.
+- Added text query benchmarks for rightmost matches, whole-word search,
+  case folding, and repeated regex searches.
+- Added editor session tail latency profiles with p90, p95, and p99 for
+  individual actions and viewport frames.
+- Removed Xi Rope from the benchmark code and perf runner.
+- Added fallible `EditRecordBuilder::build()` to reject overlapping source
+  ranges and unrepresentable redo or undo byte coordinates. `freeze()` now
+  performs the same validation and panics if the record is invalid.
+- Fixed undo for edit records with multiple edits at the same byte position.
+
 ## 0.12.2
 
 - Replaced the shared snapshot chunk directory with a persistent balanced text

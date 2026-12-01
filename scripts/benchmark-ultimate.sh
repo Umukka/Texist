@@ -42,4 +42,12 @@ printf 'Running memory profiles...\n'
 run_logged "$output_dir/memory-results.txt" \
   cargo bench --quiet --locked --manifest-path Cargo.toml "$@" -- --profile-memory
 
+printf 'Running tail latency profiles...\n'
+{
+  printf 'suite,fixture,backend,action,samples,p50_us,p90_us,p95_us,p99_us,p99_sparse\n'
+  cargo bench --quiet --locked --manifest-path Cargo.toml \
+    --bench editor-session-combined --bench editor-session-anchor-only -- \
+    --profile-latency --latency-no-header
+} > "$output_dir/latency.csv"
+
 printf 'Done. Results are under %s\n' "$output_dir"

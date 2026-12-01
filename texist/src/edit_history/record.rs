@@ -24,13 +24,15 @@ struct RecordEdit {
     deleted: Box<str>,
 }
 
-/// An edit could not be represented by the byte-coordinate edit API.
+/// An edit record contains unrepresentable coordinates or overlapping edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditRecordError {
     /// An edit position cannot be represented by the model's byte coordinate.
     PositionOutOfRange { edit: usize },
     /// An edit's selected byte length cannot be represented by a signed offset.
     OffsetOutOfRange { edit: usize },
+    /// An edit consumes source bytes that belong to a group to its right.
+    OverlappingEdits { edit: usize, next: usize },
 }
 
 impl RecordEdit {
@@ -64,6 +66,8 @@ impl EditRecord {
                     .map_err(|_| EditRecordError::PositionOutOfRange { edit: index })?;
                 let offset = i32::try_from(edit.deleted.len())
                     .map_err(|_| EditRecordError::OffsetOutOfRange { edit: index })?;
+                at.checked_add(offset as u32)
+                    .ok_or(EditRecordError::PositionOutOfRange { edit: index })?;
                 let content = &self.inserts[edit.inserted.clone()];
                 Ok(TextEdit::new(
                     AbsolutePosition::new(at),
@@ -98,14 +102,14 @@ impl EditRecord {
             }
 
             let group = &ascending[start..end];
-            let mut suffix_delta = 0_i128;
-            for &(index, edit) in group.iter().rev() {
-                let adjusted = at as i128 + prior_delta + suffix_delta;
+            // Inverses run in reverse order within the group. Each one
+            // restores the text at the same position before the next inverse.
+            let adjusted = at as i128 + prior_delta;
+            for &(index, edit) in group {
                 undo_at[index] = u32::try_from(adjusted)
                     .map_err(|_| EditRecordError::PositionOutOfRange { edit: index })?;
-                suffix_delta += edit.inserted.len() as i128 - edit.deleted.len() as i128;
+                prior_delta += edit.inserted.len() as i128 - edit.deleted.len() as i128;
             }
-            prior_delta += suffix_delta;
             start = end;
         }
 
@@ -118,6 +122,9 @@ impl EditRecord {
                 let inserted = &self.inserts[edit.inserted.clone()];
                 let offset = i32::try_from(inserted.len())
                     .map_err(|_| EditRecordError::OffsetOutOfRange { edit: index })?;
+                undo_at[index]
+                    .checked_add(offset as u32)
+                    .ok_or(EditRecordError::PositionOutOfRange { edit: index })?;
                 Ok(TextEdit::new(
                     AbsolutePosition::new(undo_at[index]),
                     TextOffset::new(offset),
@@ -188,12 +195,48 @@ impl EditRecordBuilder {
         self
     }
 
-    /// Finish assembling a record.
-    pub fn freeze(self) -> EditRecord {
-        EditRecord {
+    /// Build a record after checking byte coordinates and source overlap.
+    ///
+    /// Same-position edits run in insertion order. Deleted text and UTF-8
+    /// boundaries must be checked against the document by the caller.
+    pub fn build(self) -> Result<EditRecord, EditRecordError> {
+        let record = EditRecord {
             inserts: self.inserts.into_boxed_str(),
             edits: self.edits.into_boxed_slice(),
+        };
+        record.try_redo_edits()?;
+        record.try_undo_edits()?;
+
+        let mut order: Vec<_> = record.edits.iter().enumerate().collect();
+        order.sort_by_key(|&(index, edit)| (edit.at, index));
+        let mut groups = order.chunk_by(|a, b| a.1.at == b.1.at).peekable();
+        while let Some(group) = groups.next() {
+            let mut delta = 0_i128;
+            for &(index, edit) in group {
+                // Bytes inserted by earlier edits at this position can satisfy
+                // part or all of this deletion without consuming source bytes.
+                let source_end = edit.at as i128 + edit.deleted.len() as i128 - delta;
+                if source_end > i128::from(u32::MAX) {
+                    return Err(EditRecordError::PositionOutOfRange { edit: index });
+                }
+                if let Some(next) = groups.peek() {
+                    let (next_index, next_edit) = next[0];
+                    if source_end > next_edit.at as i128 {
+                        return Err(EditRecordError::OverlappingEdits {
+                            edit: index,
+                            next: next_index,
+                        });
+                    }
+                }
+                delta += edit.inserted.len() as i128 - edit.deleted.len() as i128;
+            }
         }
+        Ok(record)
+    }
+
+    /// Build the record, panicking if its coordinates or edits are invalid.
+    pub fn freeze(self) -> EditRecord {
+        self.build().expect("invalid edit record")
     }
 }
 

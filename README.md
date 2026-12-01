@@ -51,15 +51,14 @@ differ. [Architecture](docs/architecture.md)
 Texist benchmarks standalone text operations, anchor-only editor sessions, and
 sessions that combine text and anchors.
 
-| Workload | 0.12.0 observations |
+| Workload | 0.12.3 observations |
 | --- | --- |
-| Combined editor sessions | Rope BST had the lowest replay estimate in 10 of 15 cases. |
-| Anchor-only editor sessions | Anchor Fenwick had the lowest replay estimate in 8 of 15 cases. Anchor Pool used the least peak heap among Texist anchor backends on structural medium, with slower edit replay. |
-| Standalone ropes | Adaptive SumTree had the lowest replay estimate in two of five cases. The suite also measures exact search and text snapshots. |
+| Text queries | Collecting 4,096 exact matches took 98–179 µs across the four Texist ropes. Finding the rightmost exact match took 1.32–2.86 µs. |
+| Editor tail latency | On structural medium, combined-editor all-action p99 was 21.6 µs for Anchored Adaptive SumTree and 24.3 µs for Rope BST. |
 
-The release report includes 333 timing measurements, 522 heap phase
-measurements, and 349 hardware counter cases.
-[0.12.0 results](docs/benchmarks/results/v0.12.0/results.md) ·
+The 0.12.3 report focuses on text query changes and the new tail latency
+profile. Earlier reports cover the full benchmark suites.
+[0.12.3 results](docs/benchmarks/results/v0.12.3/results.md) ·
 [All benchmark results](docs/benchmarks/results/README.md) ·
 [Methodology and reproduction](docs/benchmarks/methodology.md)
 

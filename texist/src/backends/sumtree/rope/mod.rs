@@ -391,12 +391,12 @@ where
 impl<R: RopeRows, S: Segment<Summary = ChunkCounts<R>> + AsRef<str>>
     crate::backends::query::QueryChunks for AdaptiveSumTreeRope<S>
 {
-    fn query_chunks(&self, start: u32) -> impl Iterator<Item = &str> {
+    fn raw_query_chunks(&self, start: u32) -> (u32, impl Iterator<Item = &str>) {
         assert!(
             start <= self.index.size_in::<ByteUnit>(),
             "search bound is out of bounds"
         );
         let (base, leaves) = self.index.leaves_from(start, crate::sumtree::Summary::size);
-        crate::backends::query::clip_first(leaves.map(AsRef::as_ref), start - base)
+        (base, leaves.map(AsRef::as_ref))
     }
 }

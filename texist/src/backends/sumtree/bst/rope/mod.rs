@@ -43,9 +43,9 @@ macro_rules! rope_edits {
         impl<const MAX_WEIGHT: u32> crate::backends::query::QueryChunks
             for AnchorBst<$segment, MAX_WEIGHT>
         {
-            fn query_chunks(&self, start: u32) -> impl Iterator<Item = &str> {
+            fn raw_query_chunks(&self, start: u32) -> (u32, impl Iterator<Item = &str>) {
                 let (base, leaves) = self.bst().segments_from_byte(start);
-                crate::backends::query::clip_first(leaves.map(<$segment>::as_str), start - base)
+                (base, leaves.map(<$segment>::as_str))
             }
         }
 

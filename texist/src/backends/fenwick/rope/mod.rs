@@ -510,15 +510,22 @@ macro_rules! impl_rope {
         }
 
         impl<R: RopeRows> crate::backends::query::QueryChunks for $rope<R> {
-            fn query_chunks(&self, start: u32) -> impl Iterator<Item = &str> {
-                let at = self
-                    .cursor_locate(ByteUnit::position(start))
-                    .expect("invalid search bound");
-                let offset = start - at.prefix.size();
-                let first = self.chunk(at.slot).unwrap()[at.piece..].iter();
+            fn raw_query_chunks(&self, start: u32) -> (u32, impl Iterator<Item = &str>) {
+                assert!(
+                    start <= self.size_in::<ByteUnit>().raw,
+                    "search bound is out of bounds"
+                );
+                let measure = SizeIn::<ByteUnit>::size_in;
+                let (slot, prefix) = self.chunks.locate_with_prefix(start, false, measure);
+                let parts = self.chunk(slot).unwrap();
+                let (piece, local) = locate(parts, start - measure(&prefix), false, &measure);
+                let first = parts[piece..].iter();
                 let rest =
-                    (at.slot + 1..=self.chunk_count()).flat_map(|slot| self.chunk(slot).unwrap());
-                crate::backends::query::clip_first(first.chain(rest).map(AsRef::as_ref), offset)
+                    (slot + 1..=self.chunk_count()).flat_map(|slot| self.chunk(slot).unwrap());
+                (
+                    measure(&prefix) + measure(&local),
+                    first.chain(rest).map(AsRef::as_ref),
+                )
             }
         }
 

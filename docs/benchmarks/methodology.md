@@ -26,28 +26,30 @@ available separately through the Bash `perf-*` scripts on Linux.
 ## Rope storage
 
 The `editor-session-rope-only` target compares four 2D Texist ropes with
-editor-core 0.4.1's rope-backed `LineIndex`, Ropey 1.6.1, Crop 0.4.3, and
-Xi Rope 0.3.0. It runs without application anchors. Its five edit workloads
+editor-core 0.4.1's rope-backed `LineIndex`, Ropey 1.6.1, and Crop 0.4.3. It runs without application anchors. Its five edit workloads
 use the same initial documents and text edit transactions as representative
 editor-session cases, while excluding
 anchor maintenance and editor replay. The coding-medium workload uses the
 `coding_medium_persistent` fixture; reuse, frame-ratio, and anchor-density
 variants are omitted because their rope text and edits are identical. It also
 measures 60-row windows and owned text range reads on the `coding_small`,
-`structural_medium`, and `navigation_large` documents. Crop and Xi Rope
-receive native UTF-8 byte coordinates. The other backends receive Unicode
+`structural_medium`, and `navigation_large` documents. Crop
+receives native UTF-8 byte coordinates. The other backends receive Unicode
 scalar coordinates. On consecutive single edits at the same moving caret,
 including steady-state typing and backspacing, the Texist ropes open a
 mutation cursor using a scalar position and reuse it with signed byte offsets.
 The harness prepares equivalent positions outside the
 timed loop and validates row offsets in each backend's unit. Comparisons
-with Crop or Xi Rope therefore include a difference in coordinate work.
+with Crop therefore include a difference in coordinate work.
 Edit measurements exclude rope construction, and each workload checks its
 results against a UTF-8 string.
 
-The rope-only suite also has a `text_queries` case over 4,096 repeated UTF-8
-lines. Each Texist rope counts and collects exact matches for `needle🙂` across
-the full document; match counts are checked before timing. A `snapshots` case
+The rope-only suite also has a `text_queries` group over 4,096 repeated UTF-8
+lines. Each Texist rope collects exact matches for `needle🙂` across
+the full document, finds the rightmost exact match, and finds the first
+whole-word match. Match counts for the exact pattern are checked before
+timing. Pass `--all-features` to Cargo to include case-folded counting and
+repeated regex search. A `snapshots` case
 measures capturing a text snapshot, replacing `alpha` with same-length `bravo`
 in the live rope, then reading three retained spans into a reused buffer.
 Snapshot setup is outside the timed region. These cases cover the BST,
@@ -187,7 +189,6 @@ Use these backend IDs with `TEXIST_PERF_BACKEND` and the perf scripts.
 | Rope-only | `editor_core_line_index` | editor-core line index |
 | Rope-only | `ropey` | Ropey |
 | Rope-only | `crop` | Crop |
-| Rope-only | `xi_rope` | Xi Rope |
 | Combined | `texist_rope_bst` | `RopeBst2D` |
 | Combined | `texist_anchored_rope_fenwick` | `AnchoredRopeFenwick2D` |
 | Combined | `texist_anchored_adaptive_sumtree_rope` | `AnchoredAdaptiveSumTreeRope2D` |
@@ -219,7 +220,7 @@ hardware-counter matrix from the repository root.
 scripts/perf-all-operations.sh
 ```
 
-It runs 280 exact model/operation cases by default, using a one-second target
+It runs 338 exact model/operation cases by default, using a one-second target
 measurement time per case. Set `PERF_MEASUREMENT_TIME` and `PERF_SAMPLE_SIZE`
 to change the Criterion run. To run one suite, pass `editor-session-rope-only`,
 `editor-session-combined`, or `editor-session-anchor-only`. The reports and raw output
@@ -316,6 +317,24 @@ separately for the three default sessions. Each target's
 endpoints of the 20 large-file navigation features directly through each
 backend. Each iteration reads 100 endpoints with the application position
 cache bypassed.
+
+## Tail latency
+
+The full runner writes `benchmarks/latency.csv` for the combined and
+anchor-only suites. For each fixture and backend, the profiler replays the
+trace 10 times from fresh state by default. It pools individual action and
+frame durations before computing nearest-rank p50, p90, p95, and p99 in
+microseconds. Setup is outside the timed actions. Rebuilt and reused frames
+have separate rows. The sample count is reported, and `p99_sparse` marks
+groups with fewer than 100 samples. Empty groups are omitted.
+
+To reproduce one fixture, run from the repository root:
+
+```sh
+env TEXIST_SESSION_CASE=structural_medium TEXIST_LATENCY_RUNS=20 \
+  cargo bench --quiet --locked --manifest-path texist/Cargo.toml \
+  --bench editor-session-combined -- --profile-latency > benchmarks/latency-structural.csv
+```
 
 ## Memory profiling
 

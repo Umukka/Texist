@@ -23,6 +23,16 @@ try {
     & cargo bench --quiet --locked --manifest-path Cargo.toml @benchTargets -- --profile-memory 2>&1 |
         Tee-Object -FilePath (Join-Path $outputDir 'memory-results.txt')
     if ($LASTEXITCODE -ne 0) { throw "Memory profiles failed with exit code $LASTEXITCODE" }
+
+    Write-Host 'Running tail latency profiles...'
+    $latencyPath = Join-Path $outputDir 'latency.csv'
+    'suite,fixture,backend,action,samples,p50_us,p90_us,p95_us,p99_us,p99_sparse' |
+        Set-Content -Encoding ascii -Path $latencyPath
+    & cargo bench --quiet --locked --manifest-path Cargo.toml `
+        --bench editor-session-combined --bench editor-session-anchor-only -- `
+        --profile-latency --latency-no-header |
+        Add-Content -Encoding ascii -Path $latencyPath
+    if ($LASTEXITCODE -ne 0) { throw "Tail latency profiles failed with exit code $LASTEXITCODE" }
 }
 finally {
     Pop-Location

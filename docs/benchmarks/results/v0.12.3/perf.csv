@@ -1,0 +1,5 @@
+suite,operation,workload,backend,benchmark_id,measured_iterations,cycles_per_iteration,instructions_per_iteration,cache_references_per_iteration,cache_misses_per_iteration,branches_per_iteration,branch_misses_per_iteration
+editor-session-rope-only,text_queries,utf8_repeated,texist_adaptive_sumtree_rope,editor-session-rope-only/text_queries/texist_adaptive_sumtree_rope,12100,418626.86,1182488.53,9525.47,423.66,202014.67,731.12
+editor-session-rope-only,text_queries,utf8_repeated,texist_fixed_sumtree_rope,editor-session-rope-only/text_queries/texist_fixed_sumtree_rope,4235,619005.33,1673684.22,19943.35,1297.94,312528.70,1862.01
+editor-session-rope-only,text_queries,utf8_repeated,texist_rope_bst,editor-session-rope-only/text_queries/texist_rope_bst,11605,440078.48,1233195.23,10260.34,427.31,211653.22,923.67
+editor-session-rope-only,text_queries,utf8_repeated,texist_rope_fenwick,editor-session-rope-only/text_queries/texist_rope_fenwick,12100,421936.51,1189608.88,9646.63,468.04,205883.49,719.70

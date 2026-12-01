@@ -1,0 +1,9 @@
+suite,workload,backend,phase,live_bytes,peak_bytes,allocated_bytes,allocation_calls
+editor-session-rope-only,text_queries,texist_rope_bst,setup,109800,205864,207548,119
+editor-session-rope-only,text_queries,texist_rope_bst,operation,109800,142595,65540,14
+editor-session-rope-only,text_queries,texist_adaptive_sumtree_rope,setup,97800,189168,192888,37
+editor-session-rope-only,text_queries,texist_adaptive_sumtree_rope,operation,97800,130595,65540,14
+editor-session-rope-only,text_queries,texist_fixed_sumtree_rope,setup,96304,189168,191352,30
+editor-session-rope-only,text_queries,texist_fixed_sumtree_rope,operation,96304,129099,65540,14
+editor-session-rope-only,text_queries,texist_rope_fenwick,setup,96336,189168,191384,30
+editor-session-rope-only,text_queries,texist_rope_fenwick,operation,96336,129131,65540,14

@@ -11,8 +11,10 @@ after applying the original edit.
 2. Apply the edits and capture their removed text.
 3. Build a record with `EditRecordBuilder::add_edit`, or use
    `add_batch_edit` to store a shared replacement once. Use one record for
-   edits with coordinates in the same pre-edit document. Freeze the
-   builder and record it in the history.
+   edits with coordinates in the same pre-edit document. Call `build()`
+   to check for overlapping source ranges and unrepresentable byte
+   coordinates, then store the record in the history. `freeze()` performs
+   the same checks and panics if validation fails.
 4. To undo or redo, get the record from the history and apply
    `try_undo_edits` or `try_redo_edits` in returned order through
    `EditText`. Undo adjusts byte positions for the effects of the original
