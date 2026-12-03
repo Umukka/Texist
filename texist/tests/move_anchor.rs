@@ -11,7 +11,7 @@ use texist::{
             AnchorAffinity, AnchorDeleteBehaviour, AnchorHandle, AnchorModel, CreateAnchor,
             DestroyAnchor, MoveAnchorBy, MoveAnchorByError, MoveAnchorTo, MoveAnchorToError,
         },
-        unit::{ByteUnit, CharUnit, Utf16Unit},
+        unit::{ByteUnit, CharUnit, GraphemeUnit, Utf16Unit},
     },
 };
 
@@ -192,6 +192,78 @@ fn moves_accept_line_positions_points_and_extents() {
             assert_eq!(
                 PositionResolution::<_, ByteUnit>::resolve_position(&rope, anchor),
                 p(11)
+            );
+        }};
+    }
+    check!(AnchoredAdaptiveSumTreeRope2D);
+    check!(AnchoredFixedSumTreeRope2D);
+    check!(AnchoredRopeFenwick2D);
+    check!(SnapshotAnchoredAdaptiveSumTreeRope2D);
+}
+
+#[test]
+fn grapheme_moves_follow_cluster_boundaries_and_clamp_offsets() {
+    macro_rules! check {
+        ($rope:ty) => {{
+            let mut rope = <$rope>::from_text("a\r\ne\u{301}👩🏽‍🔬Z");
+            let p = ByteUnit::position;
+            let g = GraphemeUnit::position;
+            let anchor = CreateAnchor::create_anchor(
+                &mut rope,
+                p(4),
+                AnchorAffinity::Before,
+                AnchorDeleteBehaviour::Collapse,
+            );
+            let at =
+                |rope: &$rope| PositionResolution::<_, ByteUnit>::resolve_position(rope, anchor);
+            assert_eq!(
+                rope.try_move_anchor_by(anchor, GraphemeUnit::offset(1)),
+                Err(MoveAnchorByError::Position(PositionError::InvalidSplit)),
+            );
+            assert_eq!(at(&rope), p(4));
+
+            rope.try_move_anchor_to(anchor, g(2)).unwrap();
+            rope.try_move_anchor_by(anchor, GraphemeUnit::offset(2))
+                .unwrap();
+            assert_eq!(at(&rope), p(21));
+            rope.try_move_anchor_to(anchor, Extent::new(anchor, GraphemeUnit::offset(-1)))
+                .unwrap();
+            assert_eq!(at(&rope), p(6));
+            rope.try_move_anchor_to(anchor, Point::new(Row::new(1), GraphemeUnit::size(2)))
+                .unwrap();
+            assert_eq!(at(&rope), p(21));
+            assert_eq!(
+                rope.try_move_anchor_to(anchor, Point::new(Row::new(0), GraphemeUnit::size(2))),
+                Err(MoveAnchorToError::Target(PositionError::InvalidSplit)),
+            );
+            assert_eq!(
+                rope.try_move_anchor_to(anchor, g(6)),
+                Err(MoveAnchorToError::Target(PositionError::OutOfBounds)),
+            );
+            assert_eq!(at(&rope), p(21));
+
+            rope.try_move_anchor_by(anchor, GraphemeUnit::offset(i32::MIN))
+                .unwrap();
+            assert_eq!(at(&rope), p(0));
+            rope.try_move_anchor_by(anchor, GraphemeUnit::offset(i32::MAX))
+                .unwrap();
+            assert_eq!(at(&rope), p(22));
+            assert_eq!(
+                rope.try_move_anchor_to(AnchorHandle::START_SENTINEL, g(1)),
+                Err(MoveAnchorToError::Sentinel),
+            );
+            assert_eq!(
+                rope.try_move_anchor_by(AnchorHandle::END_SENTINEL, GraphemeUnit::offset(0)),
+                Err(MoveAnchorByError::Sentinel),
+            );
+            rope.destroy_anchor(anchor);
+            assert_eq!(
+                rope.try_move_anchor_to(anchor, g(1)),
+                Err(MoveAnchorToError::InvalidHandle)
+            );
+            assert_eq!(
+                rope.try_move_anchor_by(anchor, GraphemeUnit::offset(0)),
+                Err(MoveAnchorByError::InvalidHandle),
             );
         }};
     }

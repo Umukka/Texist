@@ -144,7 +144,7 @@ where
 
 impl<U: TextUnit> MoveAnchorTo<Point<U>> for AnchoredAdaptiveSumTreeRope2D
 where
-    TextMetadata: SizeIn<U>,
+    Self: PositionResolution<Point<U>, U> + MoveAnchorTo<AbsolutePosition<U>>,
 {
     fn try_move_anchor_to(
         &mut self,

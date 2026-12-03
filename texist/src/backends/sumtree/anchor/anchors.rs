@@ -8,7 +8,7 @@ use crate::{
     backends::BackendEditError as EditError,
     model::{
         AbsolutePosition, AnchorCreationError, BoundsSpan, DestroyAnchorError, Extent,
-        InvalidHandle, PositionError, TextOffset, TextPosition,
+        InvalidHandle, PositionError, TextLength, TextOffset, TextPosition,
         anchor::{
             AnchorAffinity, AnchorDeleteBehaviour, AnchorHandle, AnchorModel, BatchCreateAnchors,
             CoincidentAnchorAccess, CreateAnchor, DestroyAnchor, MoveAnchorBy, MoveAnchorByError,
@@ -196,9 +196,7 @@ where
 impl<S: Segment, P: TextPosition, U: TextUnit> MoveAnchorTo<Extent<P, U>>
     for AnchoredAdaptiveSumTree<S>
 where
-    S: SumTreeAnchorSegment<U>,
-    S::Summary: SizeIn<U>,
-    Self: PositionResolution<P, U>,
+    Self: AnchorModel<Anchor = Anchor> + PositionResolution<P, U> + MoveAnchorTo<AbsolutePosition<U>>,
 {
     fn try_move_anchor_to(
         &mut self,
@@ -217,8 +215,10 @@ where
 
 impl<S: Segment, U: TextUnit> MoveAnchorBy<U> for AnchoredAdaptiveSumTree<S>
 where
-    S: SumTreeAnchorSegment<U>,
-    S::Summary: SizeIn<U>,
+    Self: AnchorModel<Anchor = Anchor>
+        + PositionResolution<Anchor, U>
+        + TextLength<U>
+        + MoveAnchorTo<AbsolutePosition<U>>,
 {
     fn try_move_anchor_by(
         &mut self,
@@ -229,7 +229,7 @@ where
             return Err(MoveAnchorByError::Sentinel);
         }
         let at = self.try_resolve_position(handle)?;
-        let size = self.size_in::<U>().raw;
+        let size = TextLength::<U>::size_in(self).raw;
         let target = AbsolutePosition::<U>::new(at.raw.saturating_add_signed(offset.raw).min(size));
         Ok(self.try_move_anchor_to(handle, target)?)
     }

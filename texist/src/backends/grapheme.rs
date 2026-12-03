@@ -14,9 +14,12 @@ use crate::{
         AbsolutePosition, BatchTextEditError, BoundsSpan, EditText, Extent, LineEnd, LineStart,
         Point, PositionError, PositionResolution, PositionSliceBatch, ReadTextPosition,
         ReadTextSpan, ReplaceTextError, Row, TextEdit, TextEditBatch, TextLength, TextLineIndex,
-        TextOffset, TextPosition, TextPositionBatch, TextSize, TextTransaction,
-        TextTransactionBuildError, TextTransactionBuilder,
-        anchor::{AnchorAffinity, AnchorDeleteBehaviour, CreateAnchor, MoveAnchor, SpanResolution},
+        TextPosition, TextPositionBatch, TextSize, TextTransaction, TextTransactionBuildError,
+        TextTransactionBuilder,
+        anchor::{
+            AnchorAffinity, AnchorDeleteBehaviour, AnchorHandle, CreateAnchor, MoveAnchorTo,
+            MoveAnchorToError, SpanResolution,
+        },
         unit::{ByteUnit, CharUnit, GraphemeUnit, TextUnit, Utf16Unit},
     },
     sumtree::Segment,
@@ -472,6 +475,12 @@ macro_rules! impl_grapheme_lines {
             }
         }
 
+        impl<$($generic)*> PositionResolution<Point<GraphemeUnit>, ByteUnit> for $rope {
+            fn try_resolve_position(&self, position: Point<GraphemeUnit>) -> Result<AbsolutePosition<ByteUnit>, PositionError> {
+                line_column_byte(self, position)
+            }
+        }
+
         impl<$($generic)*> ReadTextSpan<Point<GraphemeUnit>> for $rope {
             fn try_read_span_into(&self, point: Point<GraphemeUnit>, out: &mut String) -> Result<(), PositionError> {
                 let start = line_start_byte(self, point.row)?;
@@ -571,18 +580,22 @@ impl_grapheme_anchor_creation!([R: RopeRows] AnchoredAdaptiveSumTreeRope<R>, Sum
 impl_grapheme_anchor_creation!([const MAX_WEIGHT: u32] AnchorBst<RopeSegment1D, MAX_WEIGHT>, BstAnchor);
 impl_grapheme_anchor_creation!([const MAX_WEIGHT: u32] AnchorBst<RopeSegment2D, MAX_WEIGHT>, BstAnchor);
 
-impl<R: RopeRows> MoveAnchor<GraphemeUnit> for AnchoredAdaptiveSumTreeRope<R> {
-    fn move_anchor_to(&mut self, handle: SumTreeAnchor, target: AbsolutePosition<GraphemeUnit>) {
-        let byte = byte_at(self, target).expect("valid grapheme target");
-        MoveAnchor::<ByteUnit>::move_anchor_to(self, handle, byte);
-    }
-
-    fn move_anchor_by(&mut self, handle: SumTreeAnchor, offset: TextOffset<GraphemeUnit>) {
-        let at: AbsolutePosition<GraphemeUnit> = self.resolve_position(handle);
-        let target = at
-            .checked_shift(offset)
-            .expect("anchor target is out of bounds");
-        self.move_anchor_to(handle, target);
+impl<R: RopeRows> MoveAnchorTo<AbsolutePosition<GraphemeUnit>> for AnchoredAdaptiveSumTreeRope<R> {
+    fn try_move_anchor_to(
+        &mut self,
+        handle: SumTreeAnchor,
+        target: AbsolutePosition<GraphemeUnit>,
+    ) -> Result<(), MoveAnchorToError> {
+        if matches!(
+            handle,
+            SumTreeAnchor::START_SENTINEL | SumTreeAnchor::END_SENTINEL
+        ) {
+            return Err(MoveAnchorToError::Sentinel);
+        }
+        PositionResolution::<_, ByteUnit>::try_resolve_position(self, handle)
+            .map_err(|_| MoveAnchorToError::InvalidHandle)?;
+        let byte = byte_at(self, target).map_err(MoveAnchorToError::Target)?;
+        self.try_move_anchor_to(handle, byte)
     }
 }
 

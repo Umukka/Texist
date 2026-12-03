@@ -32,6 +32,10 @@ Target representations depend on the backend and can include coordinates,
 other anchors, and line positions. A sentinel can serve as a target.
 Offset moves clamp to the document edges in the requested unit, and
 text-backed models require the resulting position to be a scalar boundary.
+With `GraphemeUnit`, absolute and relative targets use extended grapheme
+cluster boundaries. A relative move from inside a cluster returns
+`MoveAnchorByError::Position(PositionError::InvalidSplit)`. An absolute move
+can reposition that anchor at any valid target boundary.
 Use `try_move_anchor_to` and `try_move_anchor_by` to handle invalid or
 sentinel source handles and invalid target positions. The plain wrappers
 panic on error.
