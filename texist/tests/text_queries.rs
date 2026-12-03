@@ -201,3 +201,59 @@ fn regex_respects_both_pattern_flags() {
     let needle = Pattern::new("w.rd", false, true, true);
     assert_eq!(rope.find_all(span(0, 12), needle).as_ref(), &[span(7, 11)]);
 }
+
+#[cfg(feature = "regex")]
+#[test]
+fn rightmost_regex_agrees_with_engine_at_each_scalar_start() {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let text = "outside\naaa🙂 ab a\n";
+    let rope = RopeFenwick2D::with_chunk_size(text, ByteUnit::size(4));
+    let mut boundaries: Vec<_> = text.split_word_bound_indices().map(|(at, _)| at).collect();
+    boundaries.push(text.len());
+    for (from, to) in [(0, text.len()), (8, text.len() - 1), (8, 8)] {
+        let haystack = &text[from..to];
+        for expression in [
+            "a+", "aa", ".*?", "a|ab", "ab|a", "^a", "(?m)^a", r"\b", r"\B", "$", "🙂|$", "a.*z",
+        ] {
+            let regex = regex::Regex::new(expression).unwrap();
+            for whole_word in [false, true] {
+                let expected = haystack
+                    .char_indices()
+                    .map(|(at, _)| at)
+                    .chain([haystack.len()])
+                    .rev()
+                    .find_map(|at| {
+                        let found = regex.find_at(haystack, at)?;
+                        let start = from + found.start();
+                        let end = from + found.end();
+                        (found.start() == at
+                            && (!whole_word
+                                || (boundaries.contains(&start) && boundaries.contains(&end))))
+                        .then(|| span(start as u32, end as u32))
+                    });
+                let pattern = Pattern::new(expression, true, whole_word, true);
+                assert_eq!(
+                    rope.find_last(span(from as u32, to as u32), pattern),
+                    expected,
+                    "{expression}, whole_word={whole_word}, span={from}..{to}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "regex")]
+#[test]
+fn rightmost_regex_handles_long_runs_of_overlapping_matches() {
+    let size = 20_000;
+    let rope = RopeBst2D::from_text("a".repeat(size as usize));
+    assert_eq!(
+        rope.find_last(span(0, size), Pattern::new("a+", true, false, true)),
+        Some(span(size - 1, size))
+    );
+    assert_eq!(
+        rope.find_last(span(0, size), Pattern::new("a+", true, true, true)),
+        Some(span(0, size))
+    );
+}

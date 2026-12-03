@@ -129,3 +129,52 @@ fn branching_history_preserves_sibling_continuations_and_undo_all() {
     assert_eq!(history.redo(0), Some(&record("root child")));
     assert_eq!(history.redo_choice_count(), 1);
 }
+
+#[test]
+fn records_transactions_in_application_order() {
+    use crate::{
+        backends::AdaptiveSumTreeRope2D,
+        edit_history::record::TransactionRecordError,
+        model::{
+            BoundsSpan, EditText, ReadTextSpan, TextEdit, TextTransactionBuilder, unit::ByteUnit,
+        },
+    };
+
+    let p = ByteUnit::position;
+    let o = ByteUnit::offset;
+    let mut builder = TextTransactionBuilder::new();
+    builder.push(TextEdit::insert(p(0), "X"));
+    builder.push(TextEdit::replace(p(2), o(-2), "β"));
+    builder.push(TextEdit::insert(p(0), "Y"));
+    builder.push(TextEdit::insert(p(2), "!"));
+    let transaction = builder.build().unwrap();
+
+    let mut rope = AdaptiveSumTreeRope2D::from_text("ébc");
+    let removed = rope.apply_transaction(&transaction);
+    assert_eq!(rope.read_span(BoundsSpan::new(p(0), p(7))), "XYβ!bc");
+    assert_eq!(
+        EditRecord::from_transaction(&transaction, &removed[1..]),
+        Err(TransactionRecordError::RemovedTextCount {
+            expected: 4,
+            actual: 3
+        })
+    );
+    assert_eq!(
+        EditRecord::from_transaction(&transaction, &["", "e", "", ""]),
+        Err(TransactionRecordError::RemovedTextLength {
+            edit: 1,
+            expected: 2,
+            actual: 1
+        })
+    );
+
+    let record = EditRecord::from_transaction(&transaction, &removed).unwrap();
+    for edit in record.undo_edits() {
+        rope.apply_edit(edit);
+    }
+    assert_eq!(rope.read_span(BoundsSpan::new(p(0), p(4))), "ébc");
+    for edit in record.redo_edits() {
+        rope.apply_edit(edit);
+    }
+    assert_eq!(rope.read_span(BoundsSpan::new(p(0), p(7))), "XYβ!bc");
+}

@@ -6,19 +6,20 @@ after applying the original edit.
 
 ## Record and replay a transaction
 
-1. Resolve the selections to byte coordinates in the pre-edit document.
-   For each replacement, record the lower byte endpoint.
-2. Apply the edits and capture their removed text.
-3. Build a record with `EditRecordBuilder::add_edit`, or use
-   `add_batch_edit` to store a shared replacement once. Use one record for
-   edits with coordinates in the same pre-edit document. Call `build()`
-   to check for overlapping source ranges and unrepresentable byte
-   coordinates, then store the record in the history. `freeze()` performs
-   the same checks and panics if validation fails.
+1. Use a byte-coordinate transaction. Resolve selections expressed in other
+   units to byte coordinates in the original document before building it.
+2. Apply the transaction and capture the removed strings in input order.
+3. Pass the transaction and removed strings to `EditRecord::from_transaction`.
+   The record preserves application order for edits at the same position.
 4. To undo or redo, get the record from the history and apply
    `try_undo_edits` or `try_redo_edits` in returned order through
    `EditText`. Undo adjusts byte positions for the effects of the original
    edits. Redo uses the original positions.
+
+When recording edits manually with `EditRecordBuilder`, use the lower byte
+endpoint of each original selection. For edits at the same byte position,
+add them in the order they were applied. Use `add_batch_edit` to store shared
+replacement text once.
 
 Histories move their cursor when they hand you a record. Your application
 is responsible for keeping its document at the corresponding state if it

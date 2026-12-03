@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::model::{AbsolutePosition, TextEdit, TextOffset, unit::ByteUnit};
+use crate::model::{AbsolutePosition, TextEdit, TextOffset, TextTransaction, unit::ByteUnit};
 
 /// A group of replacements whose positions refer to one pre-edit document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +35,21 @@ pub enum EditRecordError {
     OverlappingEdits { edit: usize, next: usize },
 }
 
+/// An applied transaction could not be converted into a replay record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionRecordError {
+    /// The number of removed strings differs from the transaction's edit count.
+    RemovedTextCount { expected: usize, actual: usize },
+    /// A removed string's byte length differs from its original selection.
+    RemovedTextLength {
+        edit: usize,
+        expected: usize,
+        actual: usize,
+    },
+    /// The resulting record cannot be replayed with representable coordinates.
+    Record(EditRecordError),
+}
+
 impl RecordEdit {
     fn new(at: usize, inserted: Range<usize>, deleted: impl Into<Box<str>>) -> Self {
         Self {
@@ -46,6 +61,43 @@ impl RecordEdit {
 }
 
 impl EditRecord {
+    /// Record a byte-coordinate transaction after applying it to a document.
+    ///
+    /// Pass the removed strings returned by the model in input order. The record
+    /// preserves the transaction's application order for edits at the same position.
+    pub fn from_transaction<T: AsRef<str>>(
+        transaction: &TextTransaction<ByteUnit>,
+        removed: &[T],
+    ) -> Result<Self, TransactionRecordError> {
+        if removed.len() != transaction.len() {
+            return Err(TransactionRecordError::RemovedTextCount {
+                expected: transaction.len(),
+                actual: removed.len(),
+            });
+        }
+
+        let mut builder = EditRecordBuilder::new();
+        for (index, edit) in transaction.edits().rev() {
+            let deleted = removed[index].as_ref();
+            let expected = edit.offset.raw.unsigned_abs() as usize;
+            if deleted.len() != expected {
+                return Err(TransactionRecordError::RemovedTextLength {
+                    edit: index,
+                    expected,
+                    actual: deleted.len(),
+                });
+            }
+            let start = edit.base.raw.min(
+                edit.base
+                    .checked_shift(edit.offset)
+                    .expect("validated endpoint")
+                    .raw,
+            );
+            builder.add_edit(start as usize, edit.content, deleted);
+        }
+        builder.build().map_err(TransactionRecordError::Record)
+    }
+
     /// Build the byte-coordinate edits that reapply this record.
     ///
     /// All stored positions refer to the document before the record. Edits are
@@ -199,6 +251,7 @@ impl EditRecordBuilder {
     ///
     /// Same-position edits run in insertion order. Deleted text and UTF-8
     /// boundaries must be checked against the document by the caller.
+    /// Use [`EditRecord::from_transaction`] to record an applied transaction.
     pub fn build(self) -> Result<EditRecord, EditRecordError> {
         let record = EditRecord {
             inserts: self.inserts.into_boxed_str(),
@@ -247,3 +300,30 @@ impl std::fmt::Display for EditRecordError {
 }
 
 impl std::error::Error for EditRecordError {}
+
+impl std::fmt::Display for TransactionRecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RemovedTextCount { expected, actual } => {
+                write!(f, "expected {expected} removed strings, got {actual}")
+            }
+            Self::RemovedTextLength {
+                edit,
+                expected,
+                actual,
+            } => {
+                write!(f, "edit {edit} removed {actual} bytes, expected {expected}")
+            }
+            Self::Record(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for TransactionRecordError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Record(error) => Some(error),
+            _ => None,
+        }
+    }
+}

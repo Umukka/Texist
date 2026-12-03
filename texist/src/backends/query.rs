@@ -1,6 +1,8 @@
 //! Pattern matching over bounded rope spans.
 
+#[cfg(feature = "regex")]
 use std::borrow::Cow;
+#[cfg(feature = "case-fold")]
 use std::collections::VecDeque;
 
 #[cfg(feature = "case-fold")]
@@ -33,6 +35,10 @@ impl<T: QueryChunks> TextQuery for T {
         if pattern.case_sensitive && !pattern.regex && !pattern.whole_word {
             return exact_last(self, span.normalized(), pattern.text);
         }
+        #[cfg(feature = "regex")]
+        if pattern.regex {
+            return regex_last(self, span.normalized(), pattern);
+        }
         search(self, span, pattern, true).last()
     }
 }
@@ -46,18 +52,7 @@ fn search<'a>(
     let span = span.normalized();
     let start = span.start.raw;
     let width = (span.end.raw - start) as usize;
-    let mut remaining = width;
-    let chunks = rope.query_chunks(start);
-    // Constructing the iterator validates its start, even when it is empty.
-    drop(rope.query_chunks(span.end.raw));
-    let pieces = chunks.scan((), move |(), piece| {
-        if remaining == 0 {
-            return None;
-        }
-        let len = remaining.min(piece.len());
-        remaining -= len;
-        Some(&piece[..len])
-    });
+    let pieces = bounded_pieces(rope, span.start.raw, span.end.raw);
 
     let scan_overlaps = overlapping || pattern.whole_word;
     let mut exact;
@@ -69,7 +64,13 @@ fn search<'a>(
         #[cfg(feature = "regex")]
         {
             exact = None;
-            regex = Some(regex_matches(pieces, start, width, pattern, scan_overlaps));
+            regex = Some(regex_matches(
+                pieces,
+                start,
+                width,
+                pattern,
+                pattern.whole_word,
+            ));
         }
         #[cfg(not(feature = "regex"))]
         panic!("regex queries require the `regex` feature");
@@ -104,7 +105,7 @@ fn search<'a>(
         }
         None
     });
-    let mut boundaries = None;
+    let mut boundaries = WordBoundaries::default();
     let mut previous_end = None;
     candidates.filter(move |matched| {
         if !pattern.whole_word {
@@ -118,12 +119,7 @@ fn search<'a>(
         {
             return false;
         }
-        let boundaries = boundaries.get_or_insert_with(|| WordBoundaries {
-            text: query_text(rope),
-            offsets: VecDeque::from([0]),
-            scanned: 0,
-        });
-        if !boundaries.contains_match(start, end) {
+        if !boundaries.contains_match(rope, start, end) {
             return false;
         }
         previous_end = Some(end);
@@ -131,52 +127,136 @@ fn search<'a>(
     })
 }
 
-fn query_text(rope: &impl QueryChunks) -> Cow<'_, str> {
-    // Segment the original document so a selection or leaf seam cannot create
-    // a word boundary.
-    let mut pieces = rope.query_chunks(0).filter(|piece| !piece.is_empty());
-    let first = pieces.next().unwrap_or_default();
-    if let Some(second) = pieces.next() {
-        let mut text = String::from(first);
-        text.push_str(second);
-        text.extend(pieces);
-        Cow::Owned(text)
-    } else {
-        Cow::Borrowed(first)
+fn bounded_pieces<'a>(
+    rope: &'a impl QueryChunks,
+    start: u32,
+    end: u32,
+) -> impl Iterator<Item = &'a str> + 'a {
+    let mut remaining = (end - start) as usize;
+    let chunks = rope.query_chunks(start);
+    // Constructing the iterator validates its start, even when it is empty.
+    drop(rope.query_chunks(end));
+    chunks.scan((), move |(), piece| {
+        if remaining == 0 {
+            return None;
+        }
+        let len = remaining.min(piece.len());
+        remaining -= len;
+        Some(&piece[..len])
+    })
+}
+
+#[derive(Default)]
+struct WordBoundaries {
+    start: BoundaryWindow,
+    end: BoundaryWindow,
+}
+
+impl WordBoundaries {
+    fn contains_match(&mut self, rope: &impl QueryChunks, start: u32, end: u32) -> bool {
+        self.start.contains(rope, start)
+            && if self.start.covers(end) {
+                self.start.has_boundary(end)
+            } else {
+                self.end.contains(rope, end)
+            }
     }
 }
 
-struct WordBoundaries<'a> {
-    text: Cow<'a, str>,
-    offsets: VecDeque<u32>,
-    scanned: u32,
+#[derive(Default)]
+struct BoundaryWindow {
+    range: Option<std::ops::RangeInclusive<u32>>,
+    offsets: Vec<u32>,
+    text: String,
 }
 
-impl WordBoundaries<'_> {
-    fn scan_to(&mut self, position: u32, keep_from: u32) {
-        while self.scanned < position {
-            // Resume only at a boundary emitted by the Unicode segmenter.
-            let word = self.text[self.scanned as usize..]
-                .split_word_bounds()
-                .next()
-                .expect("match endpoint is in bounds");
-            self.scanned += word.len() as u32;
-            if self.scanned >= keep_from {
-                self.offsets.push_back(self.scanned);
+// Restart segmentation where the adjacent bytes guarantee a break and the
+// preceding Unicode state cannot affect the next word. In particular, an
+// arbitrary chunk boundary would lose context for regional-indicator pairs.
+fn word_restart(previous: u8, next: u8) -> bool {
+    previous == b'\n' || (previous.is_ascii_alphanumeric() && next == b' ')
+}
+
+impl BoundaryWindow {
+    fn covers(&self, position: u32) -> bool {
+        self.range
+            .as_ref()
+            .is_some_and(|range| range.contains(&position))
+    }
+
+    fn has_boundary(&self, position: u32) -> bool {
+        self.offsets.binary_search(&position).is_ok()
+    }
+
+    fn contains(&mut self, rope: &impl QueryChunks, position: u32) -> bool {
+        if !self.covers(position) {
+            self.load(rope, position);
+        }
+        self.has_boundary(position)
+    }
+
+    #[cfg(feature = "regex")]
+    fn previous(&mut self, rope: &impl QueryChunks, position: u32) -> Option<u32> {
+        let before = position.checked_sub(1)?;
+        if !self.covers(before) {
+            self.load(rope, before);
+        }
+        let index = self.offsets.partition_point(|&offset| offset < position);
+        index.checked_sub(1).map(|index| self.offsets[index])
+    }
+
+    fn load(&mut self, rope: &impl QueryChunks, position: u32) {
+        const WINDOW_BYTES: u32 = 1024;
+        let mut right = position;
+        let start = loop {
+            let left = right.saturating_sub(WINDOW_BYTES);
+            // Read one byte of context so the window's left edge is eligible.
+            let from = left.saturating_sub(1);
+            let (base, chunks) = rope.raw_query_chunks(from);
+            let bytes = chunks.flat_map(str::bytes).skip((from - base) as usize);
+            let mut previous = 0;
+            let mut restart = None;
+            for (offset, next) in bytes.take((right - from) as usize + 1).enumerate() {
+                let at = from + offset as u32;
+                if at >= left && word_restart(previous, next) {
+                    restart = Some(at);
+                }
+                previous = next;
+            }
+            if let Some(restart) = restart {
+                break restart;
+            }
+            if left == 0 {
+                break 0;
+            }
+            right = left;
+        };
+
+        self.text.clear();
+        let mut end = start;
+        let mut previous = 0;
+        let minimum_end = position.saturating_add(WINDOW_BYTES);
+        for piece in rope.query_chunks(start) {
+            let stop = piece.bytes().enumerate().find_map(|(index, next)| {
+                let restart = end + index as u32 >= minimum_end && word_restart(previous, next);
+                previous = next;
+                restart.then_some(index)
+            });
+            let len = stop.unwrap_or(piece.len());
+            self.text.push_str(&piece[..len]);
+            end += len as u32;
+            if stop.is_some() {
+                break;
             }
         }
-    }
-
-    fn contains_match(&mut self, start: u32, end: u32) -> bool {
-        self.scan_to(start, start);
-        while self.offsets.front().is_some_and(|&offset| offset < start) {
-            self.offsets.pop_front();
-        }
-        if self.offsets.front() != Some(&start) {
-            return false;
-        }
-        self.scan_to(end, start);
-        self.offsets.binary_search(&end).is_ok()
+        self.range = Some(start..=end);
+        self.offsets.clear();
+        self.offsets.extend(
+            self.text
+                .split_word_bound_indices()
+                .map(|(offset, _)| start + offset as u32),
+        );
+        self.offsets.push(end);
     }
 }
 
@@ -428,8 +508,82 @@ fn cached_regex(pattern: Pattern<'_>) -> regex::Regex {
 }
 
 #[cfg(feature = "regex")]
+fn regex_haystack<'a>(mut pieces: impl Iterator<Item = &'a str>, width: usize) -> Cow<'a, str> {
+    let first = pieces.next().unwrap_or_default();
+    if let Some(second) = pieces.next() {
+        let mut text = String::with_capacity(width);
+        text.push_str(first);
+        text.push_str(second);
+        text.extend(pieces);
+        Cow::Owned(text)
+    } else {
+        Cow::Borrowed(first)
+    }
+}
+
+#[cfg(feature = "regex")]
+fn regex_last(rope: &impl QueryChunks, span: MatchSpan, pattern: Pattern<'_>) -> Option<MatchSpan> {
+    let pieces = bounded_pieces(rope, span.start.raw, span.end.raw);
+    if pattern.text.is_empty() {
+        return None;
+    }
+
+    let base = span.start.raw;
+    let regex = cached_regex(pattern);
+    let text = regex_haystack(pieces, (span.end.raw - base) as usize);
+    let first = regex.find(&text)?;
+    let mut upper = text.len();
+    let mut boundaries = WordBoundaries::default();
+    loop {
+        if upper < first.start() {
+            return None;
+        }
+        let found = rightmost_regex_match(&regex, &text, first, upper);
+        let start = base + found.start() as u32;
+        let end = base + found.end() as u32;
+        if !pattern.whole_word || boundaries.contains_match(rope, start, end) {
+            return Some(match_span(start, end));
+        }
+
+        // Skip starts that cannot pass the whole-word filter. Keep the
+        // original haystack so anchors and look-around retain their context.
+        upper = (boundaries.start.previous(rope, start)?.checked_sub(base)?) as usize;
+    }
+}
+
+#[cfg(feature = "regex")]
+fn rightmost_regex_match<'a>(
+    regex: &regex::Regex,
+    text: &'a str,
+    mut found: regex::Match<'a>,
+    mut upper: usize,
+) -> regex::Match<'a> {
+    // For a search offset at or before the rightmost start, find_at returns
+    // a match with start <= upper. Beyond it there is no such match. Bisect
+    // this predicate while keeping the engine's match preference at each start.
+    while found.start() < upper {
+        let mut probe = found.start() + (upper - found.start()).div_ceil(2);
+        while !text.is_char_boundary(probe) {
+            probe += 1;
+        }
+        if let Some(next) = regex
+            .find_at(text, probe)
+            .filter(|next| next.start() <= upper)
+        {
+            found = next;
+        } else {
+            upper = probe - 1;
+            while !text.is_char_boundary(upper) {
+                upper -= 1;
+            }
+        }
+    }
+    found
+}
+
+#[cfg(feature = "regex")]
 fn regex_matches<'a>(
-    mut pieces: impl Iterator<Item = &'a str>,
+    pieces: impl Iterator<Item = &'a str>,
     start: u32,
     width: usize,
     pattern: Pattern<'_>,
@@ -437,16 +591,7 @@ fn regex_matches<'a>(
 ) -> impl Iterator<Item = MatchSpan> {
     let regex = (!pattern.text.is_empty()).then(|| cached_regex(pattern));
     let haystack = if regex.is_some() {
-        let first = pieces.next().unwrap_or_default();
-        if let Some(second) = pieces.next() {
-            let mut text = String::with_capacity(width);
-            text.push_str(first);
-            text.push_str(second);
-            text.extend(pieces);
-            Cow::Owned(text)
-        } else {
-            Cow::Borrowed(first)
-        }
+        regex_haystack(pieces, width)
     } else {
         Cow::Borrowed("")
     };
@@ -514,6 +659,57 @@ pub(super) fn clip_first<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_boundary_windows_match_document_segmentation() {
+        use crate::backends::RopeFenwick2D;
+
+        let text =
+            "a'. x  12'3 \r\n\u{301}🇦🇧🇨🇩🇪🇫 👩\u{200d}💻 אב״ג カタカナ a\u{2060}b ".repeat(64);
+        let rope = RopeFenwick2D::with_chunk_size(&text, ByteUnit::size(11));
+        let mut expected: Vec<_> = text.split_word_bound_indices().map(|(at, _)| at).collect();
+        expected.push(text.len());
+
+        let mut window = BoundaryWindow::default();
+        for (at, _) in text.char_indices().chain([(text.len(), '\0')]) {
+            assert_eq!(
+                window.contains(&rope, at as u32),
+                expected.binary_search(&at).is_ok(),
+                "byte {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_word_search_reads_only_near_a_small_selection() {
+        struct CountedChunks {
+            text: String,
+            chunks_read: std::cell::Cell<usize>,
+        }
+
+        impl QueryChunks for CountedChunks {
+            fn raw_query_chunks(&self, start: u32) -> (u32, impl Iterator<Item = &str>) {
+                let base = start / 16 * 16;
+                let pieces = self.text.as_bytes()[base as usize..].chunks(16);
+                let pieces = pieces.map(|piece| {
+                    self.chunks_read.set(self.chunks_read.get() + 1);
+                    std::str::from_utf8(piece).unwrap()
+                });
+                (base, pieces)
+            }
+        }
+
+        let rope = CountedChunks {
+            text: "word ".repeat(100_000),
+            chunks_read: std::cell::Cell::new(0),
+        };
+        let selection = match_span(400_000, 400_004);
+        assert_eq!(
+            rope.find_first(selection.clone(), Pattern::new("word", true, true, false)),
+            Some(selection)
+        );
+        assert!(rope.chunks_read.get() < 256);
+    }
 
     #[test]
     fn finder_matches_across_several_short_chunks() {
