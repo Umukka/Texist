@@ -1,13 +1,16 @@
 use texist::{
     backends::{
-        AdaptiveSumTreeAnchor1D, AnchorFenwick1D, AnchorFenwick2D, AnchoredAdaptiveSumTreeRope2D,
-        AnchoredFixedSumTreeRope2D, AnchoredRopeFenwick2D, FixedSumTreeAnchor1D,
-        SnapshotAnchoredAdaptiveSumTreeRope2D,
+        AdaptiveSumTreeAnchor1D, AnchorFenwick1D, AnchorFenwick2D, AnchorPool1D,
+        AnchoredAdaptiveSumTreeRope2D, AnchoredFixedSumTreeRope2D, AnchoredRopeFenwick2D,
+        FixedSumTreeAnchor1D, SnapshotAnchoredAdaptiveSumTreeRope2D,
     },
     model::{
-        AbsolutePosition, EditText, PositionResolution, PositionSliceBatch, TextEdit,
-        TextEditBatch,
-        anchor::{AnchorAffinity, AnchorDeleteBehaviour, CreateAnchor, DestroyAnchor, MoveAnchor},
+        AbsolutePosition, EditText, Extent, Point, PositionError, PositionResolution,
+        PositionSliceBatch, Row, TextEdit, TextEditBatch,
+        anchor::{
+            AnchorAffinity, AnchorDeleteBehaviour, AnchorHandle, AnchorModel, CreateAnchor,
+            DestroyAnchor, MoveAnchorBy, MoveAnchorByError, MoveAnchorTo, MoveAnchorToError,
+        },
         unit::{ByteUnit, CharUnit, Utf16Unit},
     },
 };
@@ -16,7 +19,9 @@ type BytePosition = AbsolutePosition<ByteUnit>;
 
 fn move_stored_anchor<M>(mut model: M)
 where
-    M: MoveAnchor<ByteUnit>
+    M: MoveAnchorBy<ByteUnit>
+        + MoveAnchorTo<BytePosition>
+        + MoveAnchorTo<<M as AnchorModel>::Anchor>
         + CreateAnchor<BytePosition>
         + PositionResolution<M::Anchor, ByteUnit>
         + DestroyAnchor,
@@ -33,16 +38,48 @@ where
     model.move_anchor_to(anchor.clone(), p(8500));
     model.move_anchor_by(anchor.clone(), ByteUnit::offset(-4000));
     assert_eq!(model.resolve_position(anchor.clone()), p(4500));
-    model.move_anchor_to(anchor.clone(), p(3));
+    model.move_anchor_to(anchor.clone(), neighbor.clone());
     assert_eq!(model.resolve_position(anchor.clone()), p(3));
     assert_eq!(model.resolve_position(neighbor), p(3));
+    assert_eq!(
+        model.try_move_anchor_by(anchor.clone(), ByteUnit::offset(i32::MIN)),
+        Ok(())
+    );
+    assert_eq!(model.resolve_position(anchor.clone()), p(0));
+    assert_eq!(
+        model.try_move_anchor_by(anchor.clone(), ByteUnit::offset(i32::MAX)),
+        Ok(())
+    );
+    assert_eq!(model.resolve_position(anchor.clone()), p(9000));
+    assert_eq!(
+        model.try_move_anchor_to(anchor.clone(), p(9001)),
+        Err(MoveAnchorToError::Target(PositionError::OutOfBounds))
+    );
+    assert_eq!(model.resolve_position(anchor.clone()), p(9000));
+    assert_eq!(
+        model.try_move_anchor_to(M::Anchor::START_SENTINEL, p(1)),
+        Err(MoveAnchorToError::Sentinel)
+    );
+    assert_eq!(
+        model.try_move_anchor_by(M::Anchor::END_SENTINEL, ByteUnit::offset(0)),
+        Err(MoveAnchorByError::Sentinel)
+    );
     model.destroy_anchor(anchor.clone());
+    assert_eq!(
+        model.try_move_anchor_to(anchor.clone(), p(1)),
+        Err(MoveAnchorToError::InvalidHandle)
+    );
+    assert_eq!(
+        model.try_move_anchor_by(anchor.clone(), ByteUnit::offset(0)),
+        Err(MoveAnchorByError::InvalidHandle)
+    );
     assert!(model.try_resolve_position(anchor).is_err());
 }
 
 #[test]
 fn moves_keep_handles_live_across_slots_and_leaves() {
     let size = ByteUnit::size(9000);
+    move_stored_anchor(AnchorPool1D::with_size(size));
     move_stored_anchor(AnchorFenwick1D::with_size(size, ByteUnit::size(128)));
     move_stored_anchor(AnchorFenwick2D::from_text(
         &"a".repeat(9000),
@@ -71,10 +108,10 @@ fn moved_anchors_keep_affinity_and_deletion_behavior_in_unicode_edits() {
                 rope.resolve_position(anchor.clone()),
                 ByteUnit::position(5005)
             );
-            let invalid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                rope.move_anchor_by(anchor.clone(), Utf16Unit::offset(-1));
-            }));
-            assert!(invalid.is_err());
+            assert_eq!(
+                rope.try_move_anchor_by(anchor.clone(), Utf16Unit::offset(-1)),
+                Err(MoveAnchorByError::Position(PositionError::InvalidSplit))
+            );
             assert_eq!(
                 rope.resolve_position(anchor.clone()),
                 ByteUnit::position(5005)
@@ -115,4 +152,51 @@ fn destroyed_forwarded_handles_do_not_alias_new_destination_anchors() {
         assert!(rope.try_resolve_anchor(anchor).is_err());
         rope.try_destroy_anchor(new).unwrap();
     }
+}
+
+#[test]
+fn moves_accept_line_positions_points_and_extents() {
+    macro_rules! check {
+        ($rope:ty) => {{
+            let mut rope = <$rope>::from_text("hello\n🙂x");
+            let p = ByteUnit::position;
+            let anchor =
+                rope.create_anchor(p(0), AnchorAffinity::Before, AnchorDeleteBehaviour::Destroy);
+            let row = Row::new(1);
+            rope.try_move_anchor_to(anchor, row.start()).unwrap();
+            assert_eq!(
+                PositionResolution::<_, ByteUnit>::resolve_position(&rope, anchor),
+                p(6)
+            );
+            assert_eq!(
+                rope.try_move_anchor_to(anchor, Point::new(row, Utf16Unit::size(1))),
+                Err(MoveAnchorToError::Target(PositionError::InvalidSplit))
+            );
+            assert_eq!(
+                PositionResolution::<_, ByteUnit>::resolve_position(&rope, anchor),
+                p(6)
+            );
+            rope.try_move_anchor_to(anchor, Point::new(row, CharUnit::size(1)))
+                .unwrap();
+            assert_eq!(
+                PositionResolution::<_, ByteUnit>::resolve_position(&rope, anchor),
+                p(10)
+            );
+            rope.try_move_anchor_to(anchor, Extent::new(anchor, Utf16Unit::offset(-2)))
+                .unwrap();
+            assert_eq!(
+                PositionResolution::<_, ByteUnit>::resolve_position(&rope, anchor),
+                p(6)
+            );
+            rope.try_move_anchor_to(anchor, row.end()).unwrap();
+            assert_eq!(
+                PositionResolution::<_, ByteUnit>::resolve_position(&rope, anchor),
+                p(11)
+            );
+        }};
+    }
+    check!(AnchoredAdaptiveSumTreeRope2D);
+    check!(AnchoredFixedSumTreeRope2D);
+    check!(AnchoredRopeFenwick2D);
+    check!(SnapshotAnchoredAdaptiveSumTreeRope2D);
 }

@@ -26,12 +26,15 @@ Keep handles with their originating model and retire them when they die.
 
 ## Move an anchor
 
-Import `MoveAnchor` to reposition an anchor in anchor pools, Fenwick, Fixed
-SumTree, or Adaptive SumTree models. Use `move_anchor_to` with an absolute position
-or `move_anchor_by` with a signed offset. Both preserve the handle, affinity,
-and deletion behavior. Rope models support byte, scalar, and UTF-16
-coordinates. Anchor-only models use bytes. Invalid positions and sentinel
-handles cause a panic.
+Import `MoveAnchorTo` for a target position and `MoveAnchorBy` for a signed
+displacement. Both preserve the handle, affinity, and deletion behavior.
+Target representations depend on the backend and can include coordinates,
+other anchors, and line positions. A sentinel can serve as a target.
+Offset moves clamp to the document edges in the requested unit, and
+text-backed models require the resulting position to be a scalar boundary.
+Use `try_move_anchor_to` and `try_move_anchor_by` to handle invalid or
+sentinel source handles and invalid target positions. The plain wrappers
+panic on error.
 
 ## Track a range
 

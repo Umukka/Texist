@@ -7,8 +7,8 @@ use texist::{
         anchor::{
             AnchorAffinity::{After, Before},
             AnchorDeleteBehaviour::{Collapse, Destroy},
-            AnchorHandle, CoincidentAnchorAccess, CreateAnchor, DestroyAnchor, MoveAnchor,
-            StructuralEditModel,
+            AnchorHandle, CoincidentAnchorAccess, CreateAnchor, DestroyAnchor, MoveAnchorBy,
+            MoveAnchorTo, StructuralEditModel,
         },
         unit::ByteUnit,
     },

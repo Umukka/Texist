@@ -9,8 +9,8 @@ use crate::model::{
     anchor::{
         AnchorAffinity, AnchorDeleteBehaviour, AnchorHandle, AnchorModel, BatchCreateAnchors,
         BatchStructuralEditError, CoincidentAnchorAccess, CoincidentAnchorsHandle, CreateAnchor,
-        DestroyAnchor, MoveAnchor, PositionOperations, StructuralEditError, StructuralEditModel,
-        StructuralSpanEdit,
+        DestroyAnchor, MoveAnchorBy, MoveAnchorByError, MoveAnchorTo, MoveAnchorToError,
+        PositionOperations, StructuralEditError, StructuralEditModel, StructuralSpanEdit,
     },
     unit::ByteUnit,
 };
@@ -305,21 +305,41 @@ impl<L> DestroyAnchor for AnchorPool<L> {
     }
 }
 
-impl<L> MoveAnchor<ByteUnit> for AnchorPool<L> {
-    fn move_anchor_to(&mut self, handle: AnchorPoolAnchor, target: BytePosition) {
-        let target = self.resolve_position(target);
+impl<L, P: TextPosition> MoveAnchorTo<P> for AnchorPool<L>
+where
+    Self: PositionResolution<P, ByteUnit>,
+{
+    fn try_move_anchor_to(
+        &mut self,
+        handle: AnchorPoolAnchor,
+        target: P,
+    ) -> Result<(), MoveAnchorToError> {
+        if matches!(
+            handle,
+            AnchorPoolAnchor::START_SENTINEL | AnchorPoolAnchor::END_SENTINEL
+        ) {
+            return Err(MoveAnchorToError::Sentinel);
+        }
+        let target = self
+            .try_resolve_position(target)
+            .map_err(MoveAnchorToError::Target)?;
         self.anchors
             .get_mut(handle.0.get())
-            .expect("expected a live stored anchor")
+            .ok_or(MoveAnchorToError::InvalidHandle)?
             .position = target.raw;
+        Ok(())
     }
+}
 
-    fn move_anchor_by(&mut self, handle: AnchorPoolAnchor, offset: TextOffset<ByteUnit>) {
-        let base = self.resolve_position(handle);
-        let target = base
-            .checked_shift(offset)
-            .expect("anchor target is out of bounds");
-        self.move_anchor_to(handle, target);
+impl<L> MoveAnchorBy<ByteUnit> for AnchorPool<L> {
+    fn try_move_anchor_by(
+        &mut self,
+        handle: AnchorPoolAnchor,
+        offset: TextOffset<ByteUnit>,
+    ) -> Result<(), MoveAnchorByError> {
+        let base = self.try_resolve_position(handle)?;
+        let target = ByteUnit::position(base.raw.saturating_add_signed(offset.raw).min(self.size));
+        Ok(self.try_move_anchor_to(handle, target)?)
     }
 }
 

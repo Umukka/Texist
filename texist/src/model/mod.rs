@@ -35,7 +35,8 @@ pub use edit::{
 };
 pub use error::{
     AnchorCreationError, BatchAnchorCreationError, BatchStructuralOffsetEditError,
-    DestroyAnchorError, InvalidHandle, PositionError, SortedBatchError, StructuralOffsetEditError,
+    DestroyAnchorError, InvalidHandle, MoveAnchorByError, MoveAnchorToError, PositionError,
+    SortedBatchError, StructuralOffsetEditError,
 };
 pub use io::{LoadFromReader, WriteText};
 pub(crate) use lines::append_line_ranges;

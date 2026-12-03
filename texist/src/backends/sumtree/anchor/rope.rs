@@ -5,16 +5,18 @@ use std::{
     ops::Range,
 };
 
-use super::{AnchoredAdaptiveSumTree, Leaf, SumTreeAnchorSegment};
+use super::{Anchor, AnchoredAdaptiveSumTree, Leaf, SumTreeAnchorSegment};
 use crate::{
     backends::{
         SumTreeSegment,
         text::{RopeRows, TextMetadata, split_text},
     },
     model::{
-        AbsolutePosition, LoadFromReader, Point, PositionError, ReadTextPosition, ReadTextSpan,
-        Row, TextLineCount, TextLineIndex, VisitTextLines, WriteText, anchor::PositionResolution,
-        unit::TextUnit,
+        AbsolutePosition, LineEnd, LineStart, LoadFromReader, MoveAnchorToError, Point,
+        PositionError, ReadTextPosition, ReadTextSpan, Row, TextLineCount, TextLineIndex,
+        VisitTextLines, WriteText,
+        anchor::{MoveAnchorTo, PositionResolution},
+        unit::{ByteUnit, TextUnit},
     },
     sumtree::{AdaptiveSumTree, SizeIn},
 };
@@ -137,6 +139,50 @@ where
 
     fn resolve_position(&self, point: Point<U>) -> AbsolutePosition<U> {
         self.tree.point_bounds(point).end
+    }
+}
+
+impl<U: TextUnit> MoveAnchorTo<Point<U>> for AnchoredAdaptiveSumTreeRope2D
+where
+    TextMetadata: SizeIn<U>,
+{
+    fn try_move_anchor_to(
+        &mut self,
+        anchor: Anchor,
+        target: Point<U>,
+    ) -> Result<(), MoveAnchorToError> {
+        let target = self
+            .try_resolve_position(target)
+            .map_err(MoveAnchorToError::Target)?;
+        self.try_move_anchor_to(anchor, target)
+    }
+}
+
+impl MoveAnchorTo<LineStart> for AnchoredAdaptiveSumTreeRope2D {
+    fn try_move_anchor_to(
+        &mut self,
+        anchor: Anchor,
+        target: LineStart,
+    ) -> Result<(), MoveAnchorToError> {
+        let row = self
+            .tree
+            .try_row_bounds_in::<ByteUnit>(target.row())
+            .map_err(MoveAnchorToError::Target)?;
+        self.try_move_anchor_to(anchor, row.start)
+    }
+}
+
+impl MoveAnchorTo<LineEnd> for AnchoredAdaptiveSumTreeRope2D {
+    fn try_move_anchor_to(
+        &mut self,
+        anchor: Anchor,
+        target: LineEnd,
+    ) -> Result<(), MoveAnchorToError> {
+        let row = self
+            .tree
+            .try_row_bounds_in::<ByteUnit>(target.row())
+            .map_err(MoveAnchorToError::Target)?;
+        self.try_move_anchor_to(anchor, row.end)
     }
 }
 

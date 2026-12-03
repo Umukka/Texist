@@ -60,6 +60,71 @@ error_enum! {
     }
 }
 
+/// Moving an anchor to a supplied position failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveAnchorToError {
+    /// The anchor to move has no live entry.
+    InvalidHandle,
+    /// A document-edge sentinel cannot be moved.
+    Sentinel,
+    /// The target could not be resolved to a valid boundary.
+    Target(PositionError),
+}
+
+impl fmt::Display for MoveAnchorToError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidHandle => f.write_str("invalid anchor handle"),
+            Self::Sentinel => f.write_str("cannot move a document-edge sentinel"),
+            Self::Target(error) => write!(f, "invalid anchor target: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for MoveAnchorToError {}
+
+/// Moving an anchor by a signed offset failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveAnchorByError {
+    /// The anchor to move has no live entry.
+    InvalidHandle,
+    /// A document-edge sentinel cannot be moved.
+    Sentinel,
+    /// The anchor or its displaced position could not be resolved in the requested unit.
+    Position(PositionError),
+}
+
+impl fmt::Display for MoveAnchorByError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidHandle => f.write_str("invalid anchor handle"),
+            Self::Sentinel => f.write_str("cannot move a document-edge sentinel"),
+            Self::Position(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for MoveAnchorByError {}
+
+impl From<MoveAnchorToError> for MoveAnchorByError {
+    fn from(error: MoveAnchorToError) -> Self {
+        match error {
+            MoveAnchorToError::InvalidHandle => Self::InvalidHandle,
+            MoveAnchorToError::Sentinel => Self::Sentinel,
+            MoveAnchorToError::Target(error) => Self::Position(error),
+        }
+    }
+}
+
+impl From<PositionError> for MoveAnchorByError {
+    fn from(error: PositionError) -> Self {
+        match error {
+            PositionError::InvalidHandle => Self::InvalidHandle,
+            error => Self::Position(error),
+        }
+    }
+}
+
 /// Creating an anchor failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnchorCreationError {
