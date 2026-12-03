@@ -511,6 +511,22 @@ fn relocate_batch(
     }
 }
 
+impl<R: RopeRows> crate::backends::ReplaceByteSpan for AnchoredAdaptiveSumTreeRope<R> {
+    fn replace_byte_span(
+        &mut self,
+        bounds: BoundsSpan<AbsolutePosition<ByteUnit>>,
+        content: &str,
+    ) -> Result<Box<str>, ReplaceTextError> {
+        let (prepared, removed) = self.tree
+            .prepare_edit_returning_removed::<ByteUnit>(bounds, content, MAX_LEAF_BYTES)
+            .map_err(replace_error)?;
+        if let Some(prepared) = prepared {
+            self.apply_prepared(prepared);
+        }
+        Ok(removed)
+    }
+}
+
 impl<R: RopeRows, U: TextUnit> EditText<U> for AnchoredAdaptiveSumTreeRope<R>
 where
     TextMetadata: SizeIn<U>,
@@ -553,16 +569,7 @@ where
                     .transaction_byte_at(position)
                     .map_err(replace_error)
             },
-            |rope, bounds, content| {
-                let (prepared, removed) = rope
-                    .tree
-                    .prepare_edit_returning_removed::<ByteUnit>(bounds, content, MAX_LEAF_BYTES)
-                    .map_err(replace_error)?;
-                if let Some(prepared) = prepared {
-                    rope.apply_prepared(prepared);
-                }
-                Ok(removed)
-            },
+            crate::backends::ReplaceByteSpan::replace_byte_span,
         )
     }
 

@@ -263,12 +263,20 @@ pub struct AtRelation<M: AnchorModel> {
 }
 
 /// A surrounding coincident group and its nonnegative distance in U.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct AnchorDistance<H: CoincidentAnchorsHandle, U: TextUnit> {
     /// None means document start on the left, or document end on the right.
     pub anchors: Option<H>,
     /// Nonnegative separation measured in U.
     pub distance: TextSize<U>,
+}
+
+impl<H: CoincidentAnchorsHandle, U: TextUnit> Copy for AnchorDistance<H, U> {}
+
+impl<H: CoincidentAnchorsHandle, U: TextUnit> Clone for AnchorDistance<H, U> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<H: CoincidentAnchorsHandle, U: TextUnit> AnchorDistance<H, U> {

@@ -10,7 +10,7 @@ how often it edits text, moves through lines, or resolves retained positions.
 
 ## Features
 
-- UTF-8 ropes with byte, Unicode scalar, and UTF-16 coordinates. Line-aware
+- UTF-8 ropes with byte, Unicode scalar, UTF-16, and grapheme coordinates. Line-aware
   variants support row lookup and viewport reads.
 - Anchors for carets and ranges, with explicit affinity and ownership rules.
 - Single and snapshot batch edits that return the removed text.

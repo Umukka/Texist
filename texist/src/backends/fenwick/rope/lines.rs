@@ -116,7 +116,7 @@ macro_rules! impl_lines {
             TextMetadata: SizeIn<U>,
         {
             fn try_line_at(&self, at: AbsolutePosition<U>) -> Result<Row, PositionError> {
-                if at.raw > self.size_in::<U>().raw {
+                if at.raw > self.native_size_in::<U>().raw {
                     return Err(PositionError::OutOfBounds);
                 }
                 let (part, prefix) = self.locate_payload_by(at.raw, false, SizeIn::<U>::size_in);

@@ -141,12 +141,40 @@ macro_rules! snapshot_rope {
             }
         }
 
+        impl<P: TextPosition, U: TextUnit> crate::model::ReadTextPosition<P, U> for $wrapper
+        where
+            $rope: crate::model::ReadTextPosition<P, U>,
+        {
+            fn try_read_position(&self, pos: P) -> Result<U, PositionError> {
+                self.rope.try_read_position(pos)
+            }
+        }
+
         impl<S> ReadTextSpan<S> for $wrapper
         where
             $rope: ReadTextSpan<S>,
         {
             fn try_read_span_into(&self, span: S, out: &mut String) -> Result<(), PositionError> {
                 self.rope.try_read_span_into(span, out)
+            }
+        }
+
+        impl crate::backends::ReplaceByteSpan for $wrapper {
+            fn replace_byte_span(
+                &mut self,
+                bounds: BoundsSpan<AbsolutePosition<ByteUnit>>,
+                content: &str,
+            ) -> Result<Box<str>, ReplaceTextError> {
+                let bytes = bounds.start.raw..bounds.end.raw;
+                let result = crate::backends::ReplaceByteSpan::replace_byte_span(
+                    &mut self.rope, bounds, content,
+                );
+                match &result {
+                    Ok(_) => self.text.replace_bytes(bytes, content),
+                    Err(ReplaceTextError::StorageLimit) => self.refresh_after_storage_limit(),
+                    Err(_) => {}
+                }
+                result
             }
         }
 

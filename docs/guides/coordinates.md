@@ -9,10 +9,13 @@ when an external protocol counts 16-bit code units.
 | `ByteUnit` | 1 through 5 | 7 |
 | `CharUnit` | 1 through 2 | 3 |
 | `Utf16Unit` | 1 through 3 | 4 |
+| `GraphemeUnit` | 1 through 2 | 3 |
 
-A Unicode scalar can use multiple bytes or two UTF-16 units. Grapheme
-clusters and display columns depend on segmentation, shaping, or tab policy
-in the application. The coordinate types count units from the table.
+A Unicode scalar can use multiple bytes or two UTF-16 units. An extended
+grapheme cluster can contain several scalars, such as `e` followed by a
+combining accent or the emoji sequence `👩🏽‍🔬`. Both count as one
+`GraphemeUnit`. Display columns still depend on the application's shaping
+and tab policy.
 
 ## Positions, offsets, and conversion
 
@@ -28,6 +31,29 @@ position at a scalar boundary to a scalar or UTF-16 offset. A rope with
 anchors can resolve a retained anchor in a requested supported unit. A split
 inside a scalar's UTF-8 encoding or within a UTF-16 surrogate pair is invalid
 for a text edit. [Unicode coordinates example](../../texist/examples/unicode_coordinates.rs)
+
+## Grapheme positions
+
+Ropes and text snapshots segment the whole document, including across
+chunk boundaries. Grapheme lookups scan from the start to establish
+segmentation context. A conversion into grapheme coordinates requires a
+cluster boundary. If a byte position or anchor falls inside a cluster,
+the conversion returns `PositionError::InvalidSplit`. This can happen to
+an anchor after an edit joins adjacent text into a cluster.
+
+Grapheme reads return an owned `GraphemeUnit`. Borrow its text with
+`as_ref()`. The position, size, and offset types remain `Copy`. To select
+an edit unit explicitly, use a typed offset such as `GraphemeUnit::offset(1)`
+or call `EditText::<GraphemeUnit>::try_insert`.
+
+Grapheme batches and transactions resolve every selection against the
+original text. Inserting or removing text can resegment nearby clusters.
+For example, inserting a combining mark after `e` can change the first
+cluster without increasing the document's grapheme length.
+
+Extended grapheme segmentation treats CRLF as one cluster. The LF-based
+row API still includes CR in the row text. A line end at the LF of a CRLF
+sequence lies inside that cluster and fails grapheme conversion.
 
 ## Lines and viewport data
 

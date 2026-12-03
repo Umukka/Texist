@@ -146,9 +146,9 @@ impl<S: Segment> AnchoredAdaptiveSumTree<S> {
     /// Return the length in the selected coordinate unit.
     pub fn size_in<U: TextUnit>(&self) -> TextSize<U>
     where
-        S::Summary: SizeIn<U>,
+        Self: crate::model::TextLength<U>,
     {
-        TextSize::new(self.summary().size_in())
+        crate::model::TextLength::size_in(self)
     }
 
     /// Return the number of segments.
@@ -205,7 +205,7 @@ where
     S::Summary: SizeIn<U>,
 {
     fn size_in(&self) -> TextSize<U> {
-        self.size_in::<U>()
+        TextSize::new(self.summary().size_in())
     }
 }
 

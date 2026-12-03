@@ -11,13 +11,21 @@ use unyk::marker::PhantomInvariant;
 pub trait TextPosition: Clone + Eq {}
 
 /// An unsigned length measured in U, independent of a document location.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct TextSize<U: TextUnit> {
     /// Unsigned length in U.
     pub raw: u32,
     /// Invariant marker keeping different coordinate units distinct.
     _unit: PhantomInvariant<U>,
+}
+
+impl<U: TextUnit> Copy for TextSize<U> {}
+
+impl<U: TextUnit> Clone for TextSize<U> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<U: TextUnit> PartialOrd for TextSize<U> {
@@ -52,13 +60,21 @@ impl<U: TextUnit> TextSize<U> {
 }
 
 /// A signed displacement measured in U. Negative values point toward the start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct TextOffset<U: TextUnit> {
     /// Signed displacement in U.
     pub raw: i32,
     /// Invariant marker keeping different coordinate units distinct.
     _unit: PhantomInvariant<U>,
+}
+
+impl<U: TextUnit> Copy for TextOffset<U> {}
+
+impl<U: TextUnit> Clone for TextOffset<U> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<U: TextUnit> TextOffset<U> {
@@ -98,13 +114,21 @@ impl<U: TextUnit> From<i32> for TextOffset<U> {
 /// A zero-based document coordinate measured in U.
 ///
 /// Construction does not validate document length or storage boundaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct AbsolutePosition<U: TextUnit> {
     /// Zero-based coordinate in U.
     pub raw: u32,
     /// Invariant marker distinguishing coordinate units without storing a unit value.
     _unit: PhantomInvariant<U>,
+}
+
+impl<U: TextUnit> Copy for AbsolutePosition<U> {}
+
+impl<U: TextUnit> Clone for AbsolutePosition<U> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<U: TextUnit> AbsolutePosition<U> {

@@ -383,9 +383,9 @@ impl<const MAX_WEIGHT: u32, S: TextSegment> AnchorBst<S, MAX_WEIGHT> {
     #[inline]
     pub fn size_in<U: TextUnit>(&self) -> TextSize<U>
     where
-        S::Summary: SizeIn<U>,
+        Self: crate::model::TextLength<U>,
     {
-        TextSize::new(self.bst.size_in::<U>())
+        crate::model::TextLength::size_in(self)
     }
 
     /// Walk to the nearest anchor boundary or document edge during nearby queries.
@@ -1102,7 +1102,7 @@ where
     S::Summary: SizeIn<U>,
 {
     fn size_in(&self) -> TextSize<U> {
-        AnchorBst::size_in::<U>(self)
+        TextSize::new(self.bst.size_in::<U>())
     }
 }
 

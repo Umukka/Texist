@@ -60,9 +60,9 @@ impl<R: RopeRows, S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<st
 
     pub fn size_in<U: TextUnit>(&self) -> TextSize<U>
     where
-        TextMetadata: SizeIn<U>,
+        Self: crate::model::TextLength<U>,
     {
-        TextSize::new(self.index.size_in())
+        crate::model::TextLength::size_in(self)
     }
 
     #[cfg(test)]
@@ -234,7 +234,19 @@ where
     TextMetadata: SizeIn<U>,
 {
     fn size_in(&self) -> TextSize<U> {
-        self.size_in::<U>()
+        TextSize::new(self.index.size_in())
+    }
+}
+
+impl<R: RopeRows, S> crate::backends::ReplaceByteSpan for AdaptiveSumTreeRope<S>
+where S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String> {
+    fn replace_byte_span(
+        &mut self,
+        bounds: BoundsSpan<AbsolutePosition<ByteUnit>>,
+        content: &str,
+    ) -> Result<Box<str>, ReplaceTextError> {
+        self.index.replace_returning_removed::<ByteUnit>(bounds, content)
+            .map_err(crate::backends::replace_error)
     }
 }
 
@@ -277,11 +289,7 @@ where
                     .transaction_byte_at(position)
                     .map_err(crate::backends::replace_error)
             },
-            |rope, bounds, content| {
-                rope.index
-                    .replace_returning_removed::<ByteUnit>(bounds, content)
-                    .map_err(crate::backends::replace_error)
-            },
+            crate::backends::ReplaceByteSpan::replace_byte_span,
         )
     }
 

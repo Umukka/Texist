@@ -49,6 +49,19 @@ macro_rules! rope_edits {
             }
         }
 
+        impl<const MAX_WEIGHT: u32> crate::backends::ReplaceByteSpan for AnchorBst<$segment, MAX_WEIGHT> {
+            fn replace_byte_span(
+                &mut self,
+                bounds: BoundsSpan<AbsolutePosition<ByteUnit>>,
+                content: &str,
+            ) -> Result<Box<str>, ReplaceTextError> {
+                let removed = self.try_read_span(bounds.clone())?.into_boxed_str();
+                self.try_replace::<ByteUnit>(bounds, content)
+                    .map_err(crate::backends::replace_error)?;
+                Ok(removed)
+            }
+        }
+
         impl<U: TextUnit, const MAX_WEIGHT: u32> crate::model::EditText<U>
             for AnchorBst<$segment, MAX_WEIGHT>
         where
@@ -97,12 +110,7 @@ macro_rules! rope_edits {
                             .byte_position_in_bounds::<U>(position.raw)
                             .map_err(|error| crate::backends::replace_error(error.into()))
                     },
-                    |rope, bounds, content| {
-                        let removed = rope.try_read_span(bounds.clone())?.into_boxed_str();
-                        rope.try_replace::<ByteUnit>(bounds, content)
-                            .map_err(crate::backends::replace_error)?;
-                        Ok(removed)
-                    },
+                    crate::backends::ReplaceByteSpan::replace_byte_span,
                 )
             }
 

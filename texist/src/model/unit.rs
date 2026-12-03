@@ -1,16 +1,15 @@
-//! Byte, Unicode scalar, and UTF-16 code-unit values and coordinate conversion.
-//!
-//! Character counts are scalar-value counts, not grapheme counts. A UTF-16 unit
-//! read can address either surrogate; conversion to a UTF-8 byte boundary cannot
-//! represent the middle of a surrogate pair.
+//! Byte, Unicode scalar, UTF-16 code-unit, and extended grapheme coordinates.
+
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A unit value with conversion and reading operations over UTF-8 text.
 ///
-/// Native positions count values of this unit. Byte conversion can represent only
-/// UTF-8 scalar boundaries; native UTF-16 unit reads can address individual surrogates.
-pub trait TextUnit: Copy + Eq {
-    /// The underlying byte, scalar, or UTF-16 value representation.
-    type Raw: Copy + Eq;
+/// Native positions count values of this unit. A UTF-16 read can select either
+/// surrogate of a scalar, but that split cannot be represented as a UTF-8 byte
+/// position. Grapheme positions require extended grapheme cluster boundaries.
+pub trait TextUnit: Clone + Eq {
+    /// The underlying value representation.
+    type Raw: Clone + Eq;
 
     /// Wrap one raw unit value without changing its representation.
     fn from_raw(raw: Self::Raw) -> Self;
@@ -90,6 +89,7 @@ macro_rules! impl_coordinate_constructors {
 impl_coordinate_constructors!(ByteUnit);
 impl_coordinate_constructors!(Utf16Unit);
 impl_coordinate_constructors!(CharUnit);
+impl_coordinate_constructors!(GraphemeUnit);
 
 impl TextUnit for ByteUnit {
     /// The underlying byte, scalar, or UTF-16 value representation.
@@ -229,5 +229,77 @@ impl TextUnit for CharUnit {
 
     fn try_measure_str(s: &str) -> Option<u32> {
         u32::try_from(str_indices::chars::count(s)).ok()
+    }
+}
+
+/// One extended grapheme cluster, with coordinates measured in cluster counts.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(transparent)]
+pub struct GraphemeUnit(Box<str>);
+
+impl GraphemeUnit {
+    /// Borrow the cluster's UTF-8 text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Own a string containing exactly one extended grapheme cluster.
+    pub fn try_from_str(text: &str) -> Option<Self> {
+        let mut clusters = text.graphemes(true);
+        let cluster = clusters.next()?;
+        (cluster.len() == text.len()).then(|| Self(cluster.into()))
+    }
+
+    pub(crate) fn from_cluster(cluster: Box<str>) -> Self {
+        Self(cluster)
+    }
+}
+
+impl AsRef<str> for GraphemeUnit {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl TextUnit for GraphemeUnit {
+    type Raw = Box<str>;
+
+    /// Wrap one cluster. Panics if the string is empty or contains multiple clusters.
+    fn from_raw(raw: Self::Raw) -> Self {
+        assert_eq!(
+            raw.graphemes(true).next().map(str::len),
+            Some(raw.len()),
+            "expected one extended grapheme cluster",
+        );
+        Self(raw)
+    }
+
+    fn to_raw(self) -> Self::Raw {
+        self.0
+    }
+
+    fn try_byte_position_in(s: &str, pos: u32) -> Option<u32> {
+        s.grapheme_indices(true)
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(s.len()))
+            .nth(pos as usize)
+            .and_then(|byte| u32::try_from(byte).ok())
+    }
+
+    fn try_new_at_byte_position_in(s: &str, pos: u32) -> Option<Self> {
+        let (byte, cluster) = s
+            .grapheme_indices(true)
+            .find(|(byte, _)| *byte >= pos as usize)?;
+        (byte == pos as usize).then(|| Self(cluster.into()))
+    }
+
+    fn try_new_at_native_position_in(s: &str, pos: u32) -> Option<Self> {
+        s.graphemes(true)
+            .nth(pos as usize)
+            .map(|cluster| Self(cluster.into()))
+    }
+
+    fn try_measure_str(s: &str) -> Option<u32> {
+        u32::try_from(s.graphemes(true).count()).ok()
     }
 }

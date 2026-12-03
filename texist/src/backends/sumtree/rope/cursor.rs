@@ -5,7 +5,7 @@ use crate::{
     model::{
         AbsolutePosition, BoundsSpan, CursorMutAt, EditTextCursor, PositionError, ReplaceTextError,
         SeekTextCursor, TextCursor, TextOffset,
-        unit::{ByteUnit, TextUnit},
+        unit::{ByteUnit, GraphemeUnit, TextUnit},
     },
     sumtree::{LeafIndex, Segment, SizeIn, Summary},
 };
@@ -169,5 +169,30 @@ where
         self.prefix = prefix;
         self.byte = next;
         result
+    }
+}
+
+impl<R: RopeRows, S> CursorMutAt<GraphemeUnit> for AdaptiveSumTreeRope<S>
+where
+    S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String>,
+{
+    type CursorMut<'a> = AdaptiveRopeMutationCursor<'a, S> where Self: 'a;
+
+    fn cursor_mut_at(
+        &mut self,
+        position: AbsolutePosition<GraphemeUnit>,
+    ) -> Result<Self::CursorMut<'_>, PositionError> {
+        let byte = crate::backends::grapheme::byte_at(self, position)?;
+        CursorMutAt::<ByteUnit>::cursor_mut_at(self, byte)
+    }
+}
+
+impl<R: RopeRows, S> SeekTextCursor<GraphemeUnit> for AdaptiveRopeMutationCursor<'_, S>
+where
+    S: Segment<Summary = ChunkCounts<R>> + From<String> + AsRef<str> + AsMut<String>,
+{
+    fn seek(&mut self, position: AbsolutePosition<GraphemeUnit>) -> Result<(), PositionError> {
+        let byte = crate::backends::grapheme::byte_at(self.rope, position)?;
+        SeekTextCursor::<ByteUnit>::seek(self, byte)
     }
 }

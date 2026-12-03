@@ -3,6 +3,7 @@
 mod anchor_pool;
 mod error;
 mod fenwick;
+mod grapheme;
 mod query;
 mod relocate;
 mod snapshot;
@@ -81,4 +82,16 @@ fn batch_edit_error(error: BackendEditError) -> crate::model::BatchTextEditError
         EditError::OverlappingEdits => BatchTextEditError::OverlappingEdits,
         error => BatchTextEditError::Edit(replace_error(error)),
     }
+}
+
+/// Replace resolved, ordered UTF-8 byte bounds through the backend's normal
+/// edit path, including anchor maintenance and snapshot mirroring.
+trait ReplaceByteSpan {
+    fn replace_byte_span(
+        &mut self,
+        bounds: crate::model::BoundsSpan<
+            crate::model::AbsolutePosition<crate::model::unit::ByteUnit>,
+        >,
+        content: &str,
+    ) -> Result<Box<str>, crate::model::ReplaceTextError>;
 }

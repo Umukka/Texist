@@ -5,7 +5,7 @@ use crate::{
     model::{
         AbsolutePosition, CursorMutAt, EditText, EditTextCursor, PositionError, ReplaceTextError,
         SeekTextCursor, TextCursor, TextEdit, TextOffset,
-        unit::{ByteUnit, TextUnit},
+        unit::{ByteUnit, GraphemeUnit, TextUnit},
     },
     sumtree::{NodeIndex, Segment, SizeIn, bst::TextSegment},
 };
@@ -76,6 +76,25 @@ macro_rules! rope_cursor {
                 (self.leaf, self.base, self.byte) =
                     locate(self.rope, position, <$segment>::as_str)?;
                 Ok(())
+            }
+        }
+
+        impl<const MAX_WEIGHT: u32> CursorMutAt<GraphemeUnit> for AnchorBst<$segment, MAX_WEIGHT> {
+            type CursorMut<'a> = BstRopeMutationCursor<'a, $segment, MAX_WEIGHT> where Self: 'a;
+
+            fn cursor_mut_at(
+                &mut self,
+                position: AbsolutePosition<GraphemeUnit>,
+            ) -> Result<Self::CursorMut<'_>, PositionError> {
+                let byte = crate::backends::grapheme::byte_at(self, position)?;
+                CursorMutAt::<ByteUnit>::cursor_mut_at(self, byte)
+            }
+        }
+
+        impl<const MAX_WEIGHT: u32> SeekTextCursor<GraphemeUnit> for BstRopeMutationCursor<'_, $segment, MAX_WEIGHT> {
+            fn seek(&mut self, position: AbsolutePosition<GraphemeUnit>) -> Result<(), PositionError> {
+                let byte = crate::backends::grapheme::byte_at(self.rope, position)?;
+                SeekTextCursor::<ByteUnit>::seek(self, byte)
             }
         }
 
