@@ -2,6 +2,18 @@
 
 Version history for Texist.
 
+## 0.12.4
+
+- Added `EditRecord::from_transaction` to preserve replay order when
+  transaction edits share a byte position.
+- Accelerated rightmost regex search for overlapping matches. Whole-word
+  searches fall back to a forward scan when repeated candidates fail their
+  boundary checks.
+- Limited whole-word search to nearby text when it can establish Unicode
+  word boundaries from local context.
+- Added [focused benchmarks](docs/benchmarks/results/v0.12.4/results.md)
+  for history replay, rightmost regex, and whole-word search.
+
 ## 0.12.3
 
 - Accelerated exact text searches and rightmost exact matches. Whole-word

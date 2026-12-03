@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "texist"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "caseless",
  "criterion",
