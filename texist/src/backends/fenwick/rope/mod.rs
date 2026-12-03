@@ -311,7 +311,7 @@ macro_rules! coordinate_unit {
     ($rope:ident, $unit:ty) => {
         impl<R: RopeRows> TextLength<$unit> for $rope<R> {
             fn size_in(&self) -> TextSize<$unit> {
-                self.size_in::<$unit>()
+                self.native_size_in::<$unit>()
             }
         }
 
@@ -320,7 +320,7 @@ macro_rules! coordinate_unit {
                 &self,
                 position: AbsolutePosition<$unit>,
             ) -> Result<AbsolutePosition<$unit>, PositionError> {
-                (position.raw <= self.size_in::<$unit>().raw)
+                (position.raw <= self.native_size_in::<$unit>().raw)
                     .then_some(position)
                     .ok_or(PositionError::OutOfBounds)
             }
@@ -374,6 +374,13 @@ macro_rules! impl_rope {
 
             /// Return the length in the selected coordinate unit.
             pub fn size_in<U: TextUnit>(&self) -> TextSize<U>
+            where
+                Self: TextLength<U>,
+            {
+                TextLength::size_in(self)
+            }
+
+            fn native_size_in<U: TextUnit>(&self) -> TextSize<U>
             where
                 TextMetadata: SizeIn<U>,
             {
@@ -512,7 +519,7 @@ macro_rules! impl_rope {
         impl<R: RopeRows> crate::backends::query::QueryChunks for $rope<R> {
             fn raw_query_chunks(&self, start: u32) -> (u32, impl Iterator<Item = &str>) {
                 assert!(
-                    start <= self.size_in::<ByteUnit>().raw,
+                    start <= self.native_size_in::<ByteUnit>().raw,
                     "search bound is out of bounds"
                 );
                 let measure = SizeIn::<ByteUnit>::size_in;
@@ -563,6 +570,29 @@ macro_rules! impl_rope {
             }
         }
 
+        impl<R: RopeRows> CursorAt<crate::model::unit::GraphemeUnit> for $rope<R> {
+            type Cursor<'a> = SlotRopeCursor<&'a Self, R> where Self: 'a;
+
+            fn cursor_at(
+                &self,
+                position: AbsolutePosition<crate::model::unit::GraphemeUnit>,
+            ) -> Result<Self::Cursor<'_>, PositionError> {
+                CursorAt::<ByteUnit>::cursor_at(self, crate::backends::grapheme::byte_at(self, position)?)
+            }
+        }
+
+        impl<R: RopeRows> CursorMutAt<crate::model::unit::GraphemeUnit> for $rope<R> {
+            type CursorMut<'a> = SlotRopeCursor<&'a mut Self, R> where Self: 'a;
+
+            fn cursor_mut_at(
+                &mut self,
+                position: AbsolutePosition<crate::model::unit::GraphemeUnit>,
+            ) -> Result<Self::CursorMut<'_>, PositionError> {
+                let byte = crate::backends::grapheme::byte_at(self, position)?;
+                CursorMutAt::<ByteUnit>::cursor_mut_at(self, byte)
+            }
+        }
+
         impl<R: RopeRows> CursorRope<R> for $rope<R> {
             fn cursor_pieces(&self, slot: usize) -> Option<&[RopeFenwickChunk<R>]> {
                 self.chunk(slot)
@@ -583,7 +613,7 @@ macro_rules! impl_rope {
             where
                 TextMetadata: SizeIn<U>,
             {
-                if position.raw > self.size_in::<U>().raw {
+                if position.raw > self.native_size_in::<U>().raw {
                     return Err(PositionError::OutOfBounds);
                 }
                 let measure = SizeIn::<U>::size_in;
@@ -658,7 +688,7 @@ macro_rules! impl_rope {
                 out: &mut String,
             ) -> Result<(), PositionError> {
                 if bounds.is_empty() {
-                    return if bounds.end.raw <= self.size_in::<U>().raw {
+                    return if bounds.end.raw <= self.native_size_in::<U>().raw {
                         Ok(())
                     } else {
                         Err(PositionError::OutOfBounds)
@@ -686,7 +716,7 @@ macro_rules! impl_rope {
             TextMetadata: SizeIn<U>,
         {
             fn try_read_position(&self, position: AbsolutePosition<U>) -> Result<U, PositionError> {
-                if position.raw >= self.size_in::<U>().raw {
+                if position.raw >= self.native_size_in::<U>().raw {
                     return Err(PositionError::OutOfBounds);
                 }
                 let (part, prefix) =
@@ -696,6 +726,17 @@ macro_rules! impl_rope {
                     position.raw - SizeIn::<U>::size_in(&prefix),
                 )
                 .ok_or(PositionError::OutOfBounds)
+            }
+        }
+
+        impl<R: RopeRows> crate::backends::ReplaceByteSpan for $rope<R> {
+            fn replace_byte_span(
+                &mut self,
+                bounds: BoundsSpan<AbsolutePosition<ByteUnit>>,
+                content: &str,
+            ) -> Result<Box<str>, ReplaceTextError> {
+                let first = self.cursor_locate::<ByteUnit>(bounds.start)?;
+                self.cursor_replace(first, bounds.end.raw, content)
             }
         }
 
@@ -742,10 +783,7 @@ macro_rules! impl_rope {
                     transaction,
                     self.size().raw,
                     |rope, position| rope.byte_at(position).map_err(Into::into),
-                    |rope, bounds, content| {
-                        let first = rope.cursor_locate::<ByteUnit>(bounds.start)?;
-                        rope.cursor_replace(first, bounds.end.raw, content)
-                    },
+                    crate::backends::ReplaceByteSpan::replace_byte_span,
                 )
             }
 

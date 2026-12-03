@@ -151,7 +151,7 @@ fn fixed_anchored_rope_handles_survive_splits_and_follow_deletions() {
         "X",
     ));
     assert_eq!(removed, ["cd".into(), "ab".into()]);
-    assert!(rope.try_resolve_span(endpoints).is_err());
+    assert!(SpanResolution::<_, ByteUnit>::try_resolve_span(&rope, endpoints).is_err());
     assert_eq!(
         rope.try_resolve_anchor(left),
         Err(texist::backends::AnchorFenwickEditError::InvalidHandle)

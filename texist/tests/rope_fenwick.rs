@@ -139,7 +139,7 @@ fn cross_chunk_replacement_updates_lines_and_anchors() {
         ))
         .unwrap();
     assert_eq!(&*removed, "\n🙂\nb");
-    assert!(rope.try_resolve_span(endpoints).is_err());
+    assert!(SpanResolution::<_, ByteUnit>::try_resolve_span(&rope, endpoints).is_err());
     assert_eq!(rope.line_count(), 3);
     let mut viewport = String::from("prefix");
     let mut ranges = Vec::new();

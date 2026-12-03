@@ -145,12 +145,52 @@ where
     }
 }
 
+impl<U: TextUnit> crate::model::TextLength<U> for SnapshotFixedSumTreeRope2D
+where
+    FixedSumTreeRope2D: crate::model::TextLength<U>,
+{
+    fn size_in(&self) -> crate::model::TextSize<U> {
+        self.rope.size_in()
+    }
+}
+
+impl<P: TextPosition, U: TextUnit> crate::model::ReadTextPosition<P, U> for SnapshotFixedSumTreeRope2D
+where
+    FixedSumTreeRope2D: crate::model::ReadTextPosition<P, U>,
+{
+    fn try_read_position(&self, pos: P) -> Result<U, PositionError> {
+        self.rope.try_read_position(pos)
+    }
+}
+
 impl<S> ReadTextSpan<S> for SnapshotFixedSumTreeRope2D
 where
     FixedSumTreeRope2D: ReadTextSpan<S>,
 {
     fn try_read_span_into(&self, span: S, out: &mut String) -> Result<(), PositionError> {
         self.rope.try_read_span_into(span, out)
+    }
+}
+
+impl crate::backends::ReplaceByteSpan for SnapshotFixedSumTreeRope2D {
+    fn replace_byte_span(
+        &mut self,
+        bounds: crate::model::BoundsSpan<AbsolutePosition<crate::model::unit::ByteUnit>>,
+        content: &str,
+    ) -> Result<Box<str>, ReplaceTextError> {
+        use super::cursor::CursorRope;
+        use crate::sumtree::Summary;
+
+        let first = self.rope.cursor_locate(bounds.start)?;
+        let plan = self.rope.edit_plan(
+            bounds.start.raw..bounds.end.raw,
+            0,
+            (first.slot, first.slot_prefix.size()),
+        );
+        let result = self.rope.cursor_replace(first, bounds.end.raw, content);
+        self.finish_edit(result, vec![plan.first..=plan.last], |error| {
+            matches!(error, ReplaceTextError::StorageLimit)
+        })
     }
 }
 

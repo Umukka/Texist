@@ -8,7 +8,7 @@ use crate::{
     model::{
         AbsolutePosition, EditTextCursor, PositionError, ReadTextCursor, ReplaceTextError,
         SeekTextCursor, TextCursor, TextOffset,
-        unit::{ByteUnit, TextUnit},
+        unit::{ByteUnit, GraphemeUnit, TextUnit},
     },
     sumtree::{SizeIn, Summary},
 };
@@ -257,5 +257,29 @@ where
             ..first
         };
         Ok(observed)
+    }
+}
+
+impl<B: Deref, R: RopeRows> SeekTextCursor<GraphemeUnit> for SlotRopeCursor<B, R>
+where
+    B::Target: CursorRope<R> + crate::backends::query::QueryChunks,
+{
+    fn seek(&mut self, position: AbsolutePosition<GraphemeUnit>) -> Result<(), PositionError> {
+        let byte = crate::backends::grapheme::byte_at(&*self.rope, position)?;
+        SeekTextCursor::<ByteUnit>::seek(self, byte)
+    }
+}
+
+impl<B: Deref, R: RopeRows> ReadTextCursor<GraphemeUnit> for SlotRopeCursor<B, R>
+where
+    B::Target: CursorRope<R> + crate::backends::query::QueryChunks,
+{
+    fn try_read_to(
+        &mut self,
+        end: AbsolutePosition<GraphemeUnit>,
+        out: &mut String,
+    ) -> Result<(), PositionError> {
+        let byte = crate::backends::grapheme::byte_at(&*self.rope, end)?;
+        ReadTextCursor::<ByteUnit>::try_read_to(self, byte, out)
     }
 }

@@ -23,7 +23,7 @@ error_enum! {
     PositionError {
         /// The coordinate is outside the document.
         OutOfBounds => "coordinate is out of bounds",
-        /// The coordinate cannot be used as a UTF-8 split point.
+        /// The coordinate cannot be used as a split point in the requested unit.
         InvalidSplit => "coordinate is not a valid text split",
         /// The supplied handle has no live entry.
         InvalidHandle => "invalid model handle",

@@ -76,9 +76,9 @@ impl TextSnapshot {
     /// Return the length of the captured text in the requested coordinate unit.
     pub fn size_in<U: TextUnit>(&self) -> TextSize<U>
     where
-        TextMetadata: SizeIn<U>,
+        Self: crate::model::TextLength<U>,
     {
-        TextSize::new(SizeIn::<U>::size_in(&self.root.counts))
+        crate::model::TextLength::size_in(self)
     }
 
     fn locate(
@@ -199,7 +199,7 @@ where
     TextMetadata: SizeIn<U>,
 {
     fn size_in(&self) -> TextSize<U> {
-        self.size_in::<U>()
+        TextSize::new(SizeIn::<U>::size_in(&self.root.counts))
     }
 }
 

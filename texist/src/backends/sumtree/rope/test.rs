@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::{
-    PositionSliceBatch, TextEdit, TextEditBatch, TextOffset,
+    PositionSliceBatch, TextEdit, TextEditBatch,
     unit::{CharUnit, Utf16Unit},
 };
 
@@ -8,7 +8,7 @@ use crate::model::{
 fn offset_batches_use_snapshot_positions_and_reject_underflow_before_editing() {
     let mut rope = AdaptiveSumTreeRope2D::from_text("a🙂bc");
     let at = AbsolutePosition::<CharUnit>::new;
-    let offset = TextOffset::new(-1);
+    let offset = CharUnit::offset(-1);
     let invalid = [at(4), at(0)];
     let invalid = PositionSliceBatch::new(&invalid);
     assert_eq!(
@@ -23,7 +23,7 @@ fn offset_batches_use_snapshot_positions_and_reject_underflow_before_editing() {
         .unwrap();
     assert_eq!(rope.read_span(BoundsSpan::new(at(0), at(4))), "a!b!");
     assert_eq!(
-        rope.try_apply_edit(TextEdit::new(at(u32::MAX), TextOffset::new(1), "!")),
+        rope.try_apply_edit(TextEdit::new(at(u32::MAX), CharUnit::offset(1), "!")),
         Err(ReplaceTextError::OutOfBounds)
     );
 }

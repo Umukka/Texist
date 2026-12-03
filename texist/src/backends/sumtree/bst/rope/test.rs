@@ -283,7 +283,7 @@ fn rope_edit_adapters_use_snapshot_coordinates_and_native_units() {
     macro_rules! exercise {
         ($rope:ty) => {{
             let mut rope = <$rope>::from_text("aé🙂b\nc");
-            rope.insert_or_panic::<CharUnit, _>(AbsolutePosition::new(2), "界");
+            rope.insert_or_panic::<CharUnit, _>(CharUnit::position(2), "界");
             assert_eq!(
                 rope.read_span(BoundsSpan::new(
                     Anchor::START_SENTINEL,
@@ -292,7 +292,7 @@ fn rope_edit_adapters_use_snapshot_coordinates_and_native_units() {
                 "aé界🙂b\nc"
             );
             rope.replace_or_panic::<Utf16Unit, _>(
-                BoundsSpan::new(AbsolutePosition::new(3), AbsolutePosition::new(5)),
+                BoundsSpan::new(Utf16Unit::position(3), Utf16Unit::position(5)),
                 "Z",
             );
             assert_eq!(
@@ -364,7 +364,7 @@ fn batch_edits_inside_leaves_match_snapshot_string_replacements() {
     };
     let spans = edits.map(|(start, end)| BoundsSpan::new(utf16_at(end), utf16_at(start)));
     let spans = SpanSliceBatch::new(&spans);
-    rope.batch_replace_or_panic(&spans, replacement);
+    rope.batch_replace_or_panic::<Utf16Unit, _>(&spans, replacement);
 
     let mut expected = original.to_owned();
     let mut sorted = edits;
@@ -400,7 +400,7 @@ fn batch_plans_unicode_boundaries_before_mutation() {
     let at = AbsolutePosition::<Utf16Unit>::new;
     let spans = [BoundsSpan::new(at(4), at(5)), BoundsSpan::new(at(1), at(2))];
     let spans = SpanSliceBatch::new(&spans);
-    assert!(catch_unwind(AssertUnwindSafe(|| rope.batch_replace_or_panic(&spans, "x"))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| rope.batch_replace_or_panic::<Utf16Unit, _>(&spans, "x"))).is_err());
     assert_text(&rope, "a🙂bcd");
 }
 
@@ -483,11 +483,11 @@ fn deterministic_edit_sequences_match_string_and_anchor_reference_models() {
                     match step % 3 {
                         0 => rope.insert_or_panic::<ByteUnit, _>(pos(a), replacement),
                         1 => rope.insert_or_panic::<CharUnit, _>(
-                            AbsolutePosition::new(expected[..a].chars().count() as u32),
+                            CharUnit::position(expected[..a].chars().count() as u32),
                             replacement,
                         ),
                         _ => rope.insert_or_panic::<Utf16Unit, _>(
-                            AbsolutePosition::new(expected[..a].encode_utf16().count() as u32),
+                            Utf16Unit::position(expected[..a].encode_utf16().count() as u32),
                             replacement,
                         ),
                     }
@@ -498,12 +498,12 @@ fn deterministic_edit_sequences_match_string_and_anchor_reference_models() {
                     match step % 3 {
                         0 => rope.delete_or_panic::<ByteUnit, _>(span(start, end)),
                         1 => rope.delete_or_panic::<CharUnit, _>(BoundsSpan::new(
-                            AbsolutePosition::new(expected[..start].chars().count() as u32),
-                            AbsolutePosition::new(expected[..end].chars().count() as u32),
+                            CharUnit::position(expected[..start].chars().count() as u32),
+                            CharUnit::position(expected[..end].chars().count() as u32),
                         )),
                         _ => rope.delete_or_panic::<Utf16Unit, _>(BoundsSpan::new(
-                            AbsolutePosition::new(expected[..start].encode_utf16().count() as u32),
-                            AbsolutePosition::new(expected[..end].encode_utf16().count() as u32),
+                            Utf16Unit::position(expected[..start].encode_utf16().count() as u32),
+                            Utf16Unit::position(expected[..end].encode_utf16().count() as u32),
                         )),
                     }
                     expected.replace_range(start..end, "");
@@ -514,18 +514,18 @@ fn deterministic_edit_sequences_match_string_and_anchor_reference_models() {
                         0 => rope.replace_or_panic::<ByteUnit, _>(span(end, start), replacement),
                         1 => rope.replace_or_panic::<CharUnit, _>(
                             BoundsSpan::new(
-                                AbsolutePosition::new(expected[..end].chars().count() as u32),
-                                AbsolutePosition::new(expected[..start].chars().count() as u32),
+                                CharUnit::position(expected[..end].chars().count() as u32),
+                                CharUnit::position(expected[..start].chars().count() as u32),
                             ),
                             replacement,
                         ),
                         _ => {
                             rope.replace_or_panic::<Utf16Unit, _>(
                                 BoundsSpan::new(
-                                    AbsolutePosition::new(
+                                    Utf16Unit::position(
                                         expected[..end].encode_utf16().count() as u32
                                     ),
-                                    AbsolutePosition::new(
+                                    Utf16Unit::position(
                                         expected[..start].encode_utf16().count() as u32
                                     ),
                                 ),
@@ -808,7 +808,7 @@ fn mixed_batch_handles_anchor_destruction_between_leaf_runs() {
     let replacement = "🧪\n";
     let (mut singles, single_marks, _) = setup();
     for (start, end) in edits.into_iter().rev() {
-        singles.replace_or_panic(span(start, end), replacement);
+        singles.replace_or_panic::<ByteUnit, _>(span(start, end), replacement);
     }
     let expected = text(&singles);
     let spans = edits.map(|(a, b)| span(a, b));
@@ -818,7 +818,7 @@ fn mixed_batch_handles_anchor_destruction_between_leaf_runs() {
         if checked {
             batch.try_batch_replace(&spans, replacement).unwrap();
         } else {
-            batch.batch_replace_or_panic(&spans, replacement);
+            batch.batch_replace_or_panic::<ByteUnit, _>(&spans, replacement);
         }
         assert_text(&batch, &expected);
         for (a, b) in batch_marks.into_iter().zip(single_marks) {
@@ -889,15 +889,15 @@ fn leaf_replacements_keep_before_cut_anchors_and_refresh_changed_metadata() {
     let edits = [span(2, 4), span(6, 8), span(10, 12)];
     let edits = SpanSliceBatch::new(&edits);
 
-    rope.batch_replace_or_panic(&edits, "XY");
+    rope.batch_replace_or_panic::<ByteUnit, _>(&edits, "XY");
     assert_text(&rope, "abXYefXY\niXYlm\nno");
     assert_eq!(rope.resolve_span(pair.clone()), span(2, 14));
 
     // Equal byte lengths can still change line metadata and Unicode counts.
-    rope.replace_or_panic(span(2, 4), "\nQ");
+    rope.replace_or_panic::<ByteUnit, _>(span(2, 4), "\nQ");
     assert_text(&rope, "ab\nQefXY\niXYlm\nno");
     assert_eq!(rope.resolve_span(pair.clone()), span(2, 14));
-    rope.replace_or_panic(span(2, 4), "é");
+    rope.replace_or_panic::<ByteUnit, _>(span(2, 4), "é");
     assert_text(&rope, "abéefXY\niXYlm\nno");
     assert_eq!(rope.resolve_span(pair.clone()), span(2, 14));
 }
@@ -906,7 +906,7 @@ fn leaf_replacements_keep_before_cut_anchors_and_refresh_changed_metadata() {
 fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
     use crate::{
         backends::BackendEditError as EditError,
-        model::{EditText, ReplaceTextError, TextEdit, TextOffset},
+        model::{EditText, ReplaceTextError, TextEdit},
     };
 
     let mut rope = RopeBst2D::from_text("abcdefg");
@@ -962,7 +962,7 @@ fn checked_deletion_rejects_seam_overflow_before_removing_anchors() {
         Err(EditError::ReferenceOverflow)
     );
     assert_eq!(
-        EditText::try_apply_edit(&mut rope, TextEdit::new(pos(1), TextOffset::new(4), ""),),
+        EditText::try_apply_edit(&mut rope, TextEdit::new(pos(1), ByteUnit::offset(4), ""),),
         Err(ReplaceTextError::StorageLimit)
     );
     assert_eq!(text(&rope), "abcdefg");
@@ -1035,7 +1035,7 @@ fn checked_creation_and_edits_report_unicode_and_batch_errors() {
             &mut rope,
             TextEditBatch::new(
                 &PositionSliceBatch::new(&[pos(0), pos(1)]),
-                TextOffset::new(5),
+                ByteUnit::offset(5),
                 "x"
             ),
         ),
@@ -1046,7 +1046,7 @@ fn checked_creation_and_edits_report_unicode_and_batch_errors() {
             &mut rope,
             TextEditBatch::new(
                 &PositionSliceBatch::new(&[pos(0)]),
-                TextOffset::new(99),
+                ByteUnit::offset(99),
                 "x",
             ),
         ),
@@ -1086,7 +1086,7 @@ fn checked_creation_and_edits_report_unicode_and_batch_errors() {
         1
     );
     assert_eq!(text(&rope), "a🙂bc");
-    let edit = TextEdit::new(utf16(3), TextOffset::new(-2), "é");
+    let edit = TextEdit::new(utf16(3), Utf16Unit::offset(-2), "é");
     EditText::try_apply_edit(&mut rope, edit).unwrap();
     assert_eq!(text(&rope), "aébc");
     assert_eq!(rope.resolve_position(original), pos(1));

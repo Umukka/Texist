@@ -74,12 +74,20 @@ impl TextPosition for LineEnd {}
 ///
 /// Resolving this position yields the coordinate at the column. Reading it as
 /// a span yields the row prefix ending at the column, excluding the line terminator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Point<U: TextUnit> {
     /// Zero-based logical row.
     pub row: Row,
     /// Column measured in U from the row start.
     pub col: TextSize<U>,
+}
+
+impl<U: TextUnit> Copy for Point<U> {}
+
+impl<U: TextUnit> Clone for Point<U> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<U: TextUnit> TextPosition for Point<U> {}

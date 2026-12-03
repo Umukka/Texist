@@ -150,7 +150,7 @@ impl<'a, P: TextPosition, U: TextUnit> TextEdit<'a, P, U> {
 }
 
 /// Apply the same offset and replacement at each position in the original document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct TextEditBatch<'a, B: TextPositionBatch, U: TextUnit> {
     /// Base positions in the original document.
     pub positions: &'a B,
@@ -158,6 +158,14 @@ pub struct TextEditBatch<'a, B: TextPositionBatch, U: TextUnit> {
     pub offset: TextOffset<U>,
     /// UTF-8 text to replace each selection.
     pub content: &'a str,
+}
+
+impl<B: TextPositionBatch, U: TextUnit> Copy for TextEditBatch<'_, B, U> {}
+
+impl<B: TextPositionBatch, U: TextUnit> Clone for TextEditBatch<'_, B, U> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 /// Content-free snapshot batch for models that track positions without storing text.
@@ -422,7 +430,7 @@ pub trait EditText<U: TextUnit> {
 pub enum ReplaceTextError {
     /// A coordinate is outside the document.
     OutOfBounds,
-    /// A coordinate does not identify a Unicode scalar boundary.
+    /// A coordinate does not identify a boundary required by the edit unit.
     InvalidSplit,
     /// The supplied position handle has no live entry.
     InvalidHandle,

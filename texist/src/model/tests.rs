@@ -27,7 +27,7 @@ fn checked_reads_preserve_the_output_on_invalid_input() {
     );
     assert_eq!(out, "existing");
     assert_eq!(
-        rope.try_read_position(at(2050)),
+        ReadTextPosition::<_, ByteUnit>::try_read_position(&rope, at(2050)),
         Err(PositionError::OutOfBounds)
     );
     let mut lines = String::from("existing");
@@ -191,7 +191,7 @@ fn borrowed_batches_work_with_model_operations() {
         &mut rope,
         TextEditBatch::new(
             &PositionSliceBatch::new(&positions),
-            TextOffset::new(1),
+            ByteUnit::offset(1),
             "!",
         ),
     )
@@ -200,11 +200,11 @@ fn borrowed_batches_work_with_model_operations() {
     assert_eq!(
         EditText::try_apply_edit(
             &mut rope,
-            super::TextEdit::new(at(99), TextOffset::new(0), "x"),
+            super::TextEdit::new(at(99), ByteUnit::offset(0), "x"),
         ),
         Err(super::ReplaceTextError::OutOfBounds)
     );
-    rope.apply_edit(super::TextEdit::new(at(5), TextOffset::new(0), "!"));
+    rope.apply_edit(super::TextEdit::new(at(5), ByteUnit::offset(0), "!"));
     assert_eq!(rope.read_span(BoundsSpan::new(at(0), at(6))), "!bcd!!");
 }
 

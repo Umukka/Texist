@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let range = BoundsSpan::new(start, end);
 
-    rope.try_apply_edit(TextEdit::insert(ByteUnit::position(1), "X"))?;
+    EditText::<ByteUnit>::try_insert(&mut rope, ByteUnit::position(1), "X")?;
     let resolved: BoundsSpan<AbsolutePosition<ByteUnit>> = rope.try_resolve_span(range.clone())?;
     assert_eq!((resolved.start.raw, resolved.end.raw), (1, 5));
 
