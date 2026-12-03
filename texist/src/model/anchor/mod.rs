@@ -8,7 +8,7 @@ mod operations;
 mod query;
 mod structural;
 
-pub use super::{PositionResolution, SpanResolution};
+pub use super::{MoveAnchorByError, MoveAnchorToError, PositionResolution, SpanResolution};
 pub use operations::{PositionOperations, SpanOperations};
 pub use query::{
     AnchorContainsRelation, AnchorDistance, AtRelation, BetweenRelation, ContainsRelation,
@@ -19,8 +19,8 @@ pub use structural::{
 };
 
 use super::{
-    AbsolutePosition, AnchorCreationError, BatchAnchorCreationError, DestroyAnchorError,
-    InvalidHandle, TextOffset, TextPosition, TextPositionBatch, unit::TextUnit,
+    AnchorCreationError, BatchAnchorCreationError, DestroyAnchorError, InvalidHandle, TextOffset,
+    TextPosition, TextPositionBatch, unit::TextUnit,
 };
 use std::hash::Hash;
 
@@ -162,16 +162,41 @@ pub trait DestroyAnchor: AnchorModel {
 }
 
 /// Reposition an existing anchor without changing its identity or creation policies.
-pub trait MoveAnchor<U: TextUnit>: AnchorModel {
-    /// Move a live stored anchor to an absolute scalar boundary.
+pub trait MoveAnchorTo<P: TextPosition>: AnchorModel {
+    /// Move a live stored anchor to a target position.
     ///
-    /// Panics for sentinel or invalid handles, out-of-bounds targets, or invalid splits.
-    fn move_anchor_to(&mut self, handle: Self::Anchor, target: AbsolutePosition<U>);
+    /// Returns an error for an invalid or sentinel source handle, or a target
+    /// that cannot be resolved to a valid boundary. Errors leave the anchor unchanged.
+    fn try_move_anchor_to(
+        &mut self,
+        anchor: Self::Anchor,
+        target: P,
+    ) -> Result<(), MoveAnchorToError>;
 
-    /// Move a live stored anchor by a signed displacement in the requested unit.
+    /// Move an anchor to a target position, panicking on error.
+    fn move_anchor_to(&mut self, anchor: Self::Anchor, target: P) {
+        self.try_move_anchor_to(anchor, target)
+            .expect("move anchor to failed");
+    }
+}
+
+/// Reposition an existing anchor by a signed offset without changing its identity or creation policies.
+pub trait MoveAnchorBy<U: TextUnit>: AnchorModel {
+    /// Move a live stored anchor by a signed offset, clamping to document edges.
     ///
-    /// Panics for sentinel or invalid handles, out-of-bounds targets, or invalid splits.
-    fn move_anchor_by(&mut self, handle: Self::Anchor, offset: TextOffset<U>);
+    /// Returns an error for an invalid or sentinel source handle or an invalid
+    /// split in the requested unit. Errors leave the anchor unchanged.
+    fn try_move_anchor_by(
+        &mut self,
+        anchor: Self::Anchor,
+        offset: TextOffset<U>,
+    ) -> Result<(), MoveAnchorByError>;
+
+    /// Move an anchor by a signed offset, clamping to document edges and panicking on error.
+    fn move_anchor_by(&mut self, anchor: Self::Anchor, offset: TextOffset<U>) {
+        self.try_move_anchor_by(anchor, offset)
+            .expect("move anchor by failed");
+    }
 }
 
 /// An anchor identity supporting reserved document-start and document-end sentinels.

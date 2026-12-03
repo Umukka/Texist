@@ -8,7 +8,7 @@ use crate::{
         AbsolutePosition, BoundsSpan, LineEnd, LineStart, Point, PositionError, ReadTextSpan, Row,
         TextLineCount, TextLineIndex, VisitTextLines,
         anchor::{PositionResolution, SpanResolution},
-        unit::TextUnit,
+        unit::{ByteUnit, CharUnit, TextUnit, Utf16Unit},
     },
     sumtree::{SizeIn, Summary},
 };
@@ -303,3 +303,22 @@ macro_rules! impl_line_spans {
 
 impl_line_spans!(AnchoredRopeFenwick2D);
 impl_line_spans!(AnchoredFixedSumTreeRope2D);
+
+macro_rules! anchored_point_bytes {
+    ($rope:ty, $unit:ty) => {
+        impl PositionResolution<Point<$unit>, ByteUnit> for $rope {
+            fn try_resolve_position(
+                &self,
+                target: Point<$unit>,
+            ) -> Result<AbsolutePosition<ByteUnit>, PositionError> {
+                let at = self.point_bounds(target)?.end;
+                Ok(ByteUnit::position(self.byte_at(at)?))
+            }
+        }
+    };
+}
+
+anchored_point_bytes!(AnchoredRopeFenwick2D, CharUnit);
+anchored_point_bytes!(AnchoredRopeFenwick2D, Utf16Unit);
+anchored_point_bytes!(AnchoredFixedSumTreeRope2D, CharUnit);
+anchored_point_bytes!(AnchoredFixedSumTreeRope2D, Utf16Unit);

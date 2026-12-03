@@ -20,7 +20,7 @@ use crate::backends::{
 use crate::{
     fenwick::{FenwickChunk, FenwickSummary},
     model::{
-        AbsolutePosition, BatchTextEditError, BoundsSpan, CursorAt, CursorMutAt, EditText,
+        AbsolutePosition, BatchTextEditError, BoundsSpan, CursorAt, CursorMutAt, EditText, Extent,
         LoadFromReader, PositionError, ReadTextPosition, ReadTextSpan, ReplaceTextError, TextEdit,
         TextEditBatch, TextLength, TextOffset, TextPosition, TextPositionBatch, TextSize,
         WriteText,
@@ -872,6 +872,23 @@ macro_rules! anchor_coordinates {
                     .try_resolve_anchor(anchor)
                     .map_err(crate::backends::BackendEditError::from)?;
                 self.units_at_byte(byte.raw)
+            }
+        }
+
+        impl<R: RopeRows, P: TextPosition> PositionResolution<Extent<P, $unit>, ByteUnit>
+            for $rope<R>
+        where
+            Self: PositionResolution<P, $unit>,
+        {
+            fn try_resolve_position(
+                &self,
+                target: Extent<P, $unit>,
+            ) -> Result<AbsolutePosition<ByteUnit>, PositionError> {
+                let target = self
+                    .try_resolve_position(target.base)?
+                    .checked_shift(target.offset)
+                    .ok_or(PositionError::OutOfBounds)?;
+                Ok(ByteUnit::position(self.byte_at(target)?))
             }
         }
     };

@@ -15,8 +15,9 @@ use crate::model::{
     anchor::{
         AnchorAffinity, AnchorDeleteBehaviour, AnchorHandle, AnchorModel, BatchCreateAnchors,
         BatchStructuralEditError, CoincidentAnchorAccess, CoincidentAnchorsHandle, CreateAnchor,
-        DestroyAnchor, MoveAnchor, PositionOperations, PositionResolution, SpanResolution,
-        StructuralEditError, StructuralEditModel, StructuralSpanEdit,
+        DestroyAnchor, MoveAnchorBy, MoveAnchorByError, MoveAnchorTo, MoveAnchorToError,
+        PositionOperations, PositionResolution, SpanResolution, StructuralEditError,
+        StructuralEditModel, StructuralSpanEdit,
     },
     unit::{ByteUnit, TextUnit},
 };
@@ -926,23 +927,47 @@ impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>> DestroyAnchor
     }
 }
 
-impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>, U: TextUnit> MoveAnchor<U>
+impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>, P: TextPosition> MoveAnchorTo<P>
     for ChunkedAnchors<C, I>
 where
-    Self: PositionResolution<AbsolutePosition<U>, ByteUnit> + PositionResolution<Anchor, U>,
+    Self: PositionResolution<P, ByteUnit>,
 {
-    fn move_anchor_to(&mut self, handle: Anchor, target: AbsolutePosition<U>) {
-        let target = self.resolve_position(target);
+    fn try_move_anchor_to(&mut self, handle: Anchor, target: P) -> Result<(), MoveAnchorToError> {
+        if matches!(handle, Anchor::START_SENTINEL | Anchor::END_SENTINEL) {
+            return Err(MoveAnchorToError::Sentinel);
+        }
+        let target = self
+            .try_resolve_position(target)
+            .map_err(MoveAnchorToError::Target)?;
         self.move_anchor_to_byte(handle, target)
-            .unwrap_or_else(|error| panic!("{error}"));
+            .map_err(|error| match error {
+                EditError::InvalidHandle => MoveAnchorToError::InvalidHandle,
+                error => {
+                    MoveAnchorToError::Target(crate::backends::BackendEditError::from(error).into())
+                }
+            })
     }
+}
 
-    fn move_anchor_by(&mut self, handle: Anchor, offset: TextOffset<U>) {
-        let at = <Self as PositionResolution<Anchor, U>>::resolve_position(self, handle);
-        let target = at
-            .checked_shift(offset)
-            .expect("anchor target is out of bounds");
-        self.move_anchor_to(handle, target);
+impl<C: AnchorFenwickChunk, I: SlotStorage<C, PackedAnchors>, U: TextUnit> MoveAnchorBy<U>
+    for ChunkedAnchors<C, I>
+where
+    Self: PositionResolution<AbsolutePosition<U>, ByteUnit>
+        + PositionResolution<Anchor, U>
+        + crate::model::TextLength<U>,
+{
+    fn try_move_anchor_by(
+        &mut self,
+        handle: Anchor,
+        offset: TextOffset<U>,
+    ) -> Result<(), MoveAnchorByError> {
+        if matches!(handle, Anchor::START_SENTINEL | Anchor::END_SENTINEL) {
+            return Err(MoveAnchorByError::Sentinel);
+        }
+        let at = <Self as PositionResolution<Anchor, U>>::try_resolve_position(self, handle)?;
+        let size = <Self as crate::model::TextLength<U>>::size_in(self).raw;
+        let target = AbsolutePosition::<U>::new(at.raw.saturating_add_signed(offset.raw).min(size));
+        Ok(self.try_move_anchor_to(handle, target)?)
     }
 }
 

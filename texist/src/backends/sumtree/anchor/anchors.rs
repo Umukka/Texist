@@ -7,12 +7,12 @@ use super::{
 use crate::{
     backends::BackendEditError as EditError,
     model::{
-        AbsolutePosition, AnchorCreationError, BoundsSpan, DestroyAnchorError, InvalidHandle,
-        PositionError, TextOffset, TextPosition,
+        AbsolutePosition, AnchorCreationError, BoundsSpan, DestroyAnchorError, Extent,
+        InvalidHandle, PositionError, TextOffset, TextPosition,
         anchor::{
             AnchorAffinity, AnchorDeleteBehaviour, AnchorHandle, AnchorModel, BatchCreateAnchors,
-            CoincidentAnchorAccess, CreateAnchor, DestroyAnchor, MoveAnchor, PositionResolution,
-            SpanResolution,
+            CoincidentAnchorAccess, CreateAnchor, DestroyAnchor, MoveAnchorBy, MoveAnchorByError,
+            MoveAnchorTo, MoveAnchorToError, PositionResolution, SpanResolution,
         },
         unit::{ByteUnit, TextUnit},
     },
@@ -136,25 +136,32 @@ impl<S: Segment> AnchorModel for AnchoredAdaptiveSumTree<S> {
     type CoincidentAnchors = CoincidentAnchors;
 }
 
-impl<S: Segment, U: TextUnit> MoveAnchor<U> for AnchoredAdaptiveSumTree<S>
+impl<S: Segment, U: TextUnit> MoveAnchorTo<AbsolutePosition<U>> for AnchoredAdaptiveSumTree<S>
 where
     S: SumTreeAnchorSegment<U>,
     S::Summary: SizeIn<U>,
 {
-    fn move_anchor_to(&mut self, handle: Anchor, target: AbsolutePosition<U>) {
+    fn try_move_anchor_to(
+        &mut self,
+        handle: Anchor,
+        target: AbsolutePosition<U>,
+    ) -> Result<(), MoveAnchorToError> {
+        if matches!(handle, Anchor::START_SENTINEL | Anchor::END_SENTINEL) {
+            return Err(MoveAnchorToError::Sentinel);
+        }
         let location = self
             .anchors
             .get(handle.0.get())
-            .expect("expected a live stored anchor");
+            .ok_or(MoveAnchorToError::InvalidHandle)?;
         let (source, dense) = (location.slot, location.dense);
         let affinity = self.slots[source].entries[dense].affinity;
         let (index, byte) = self
             .leaf_byte_position(target, affinity == AnchorAffinity::After)
-            .unwrap_or_else(|error| panic!("{error}"));
+            .map_err(|error| MoveAnchorToError::Target(error.into()))?;
         let destination = self.tree.get(index).slot;
         if source == destination {
             self.slots[source].entries[dense].position = byte;
-            return;
+            return Ok(());
         }
 
         self.slots[destination].entries.reserve(1);
@@ -166,14 +173,65 @@ where
             dense: entries.len(),
         };
         entries.push(entry);
+        Ok(())
     }
+}
 
-    fn move_anchor_by(&mut self, handle: Anchor, offset: TextOffset<U>) {
-        let at = self.resolve_position(handle);
-        let target = at
-            .checked_shift(offset)
-            .expect("anchor target is out of bounds");
-        self.move_anchor_to(handle, target);
+impl<S: SumTreeAnchorSegment<ByteUnit>> MoveAnchorTo<Anchor> for AnchoredAdaptiveSumTree<S>
+where
+    S::Summary: SizeIn<ByteUnit>,
+{
+    fn try_move_anchor_to(
+        &mut self,
+        handle: Anchor,
+        target: Anchor,
+    ) -> Result<(), MoveAnchorToError> {
+        let target = self
+            .try_resolve_position(target)
+            .map_err(MoveAnchorToError::Target)?;
+        self.try_move_anchor_to(handle, target)
+    }
+}
+
+impl<S: Segment, P: TextPosition, U: TextUnit> MoveAnchorTo<Extent<P, U>>
+    for AnchoredAdaptiveSumTree<S>
+where
+    S: SumTreeAnchorSegment<U>,
+    S::Summary: SizeIn<U>,
+    Self: PositionResolution<P, U>,
+{
+    fn try_move_anchor_to(
+        &mut self,
+        handle: Anchor,
+        target: Extent<P, U>,
+    ) -> Result<(), MoveAnchorToError> {
+        let base = self
+            .try_resolve_position(target.base)
+            .map_err(MoveAnchorToError::Target)?;
+        let target = base
+            .checked_shift(target.offset)
+            .ok_or(MoveAnchorToError::Target(PositionError::OutOfBounds))?;
+        self.try_move_anchor_to(handle, target)
+    }
+}
+
+impl<S: Segment, U: TextUnit> MoveAnchorBy<U> for AnchoredAdaptiveSumTree<S>
+where
+    S: SumTreeAnchorSegment<U>,
+    S::Summary: SizeIn<U>,
+{
+    fn try_move_anchor_by(
+        &mut self,
+        handle: Anchor,
+        offset: TextOffset<U>,
+    ) -> Result<(), MoveAnchorByError> {
+        if matches!(handle, Anchor::START_SENTINEL | Anchor::END_SENTINEL) {
+            return Err(MoveAnchorByError::Sentinel);
+        }
+        let at = self.try_resolve_position(handle)?;
+        let size = self.size_in::<U>().raw;
+        let target = AbsolutePosition::<U>::new(at.raw.saturating_add_signed(offset.raw).min(size));
+        Ok(self.try_move_anchor_to(handle, target)?)
     }
 }
 

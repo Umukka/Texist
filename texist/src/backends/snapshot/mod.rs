@@ -23,7 +23,7 @@ use crate::{
         TextPosition, TextPositionBatch, TextSize, TextTransaction, WriteText,
         anchor::{
             AnchorAffinity, AnchorDeleteBehaviour, AnchorModel, BatchCreateAnchors, CreateAnchor,
-            DestroyAnchor, MoveAnchor,
+            DestroyAnchor, MoveAnchorBy, MoveAnchorByError, MoveAnchorTo, MoveAnchorToError,
         },
         unit::{ByteUnit, TextUnit},
     },
@@ -313,16 +313,29 @@ macro_rules! live_anchors {
     ($wrapper:ty, $rope:ty, movable) => {
         live_anchors!($wrapper, $rope);
 
-        impl<U: TextUnit> MoveAnchor<U> for $wrapper
+        impl<P: TextPosition> MoveAnchorTo<P> for $wrapper
         where
-            $rope: MoveAnchor<U>,
+            $rope: MoveAnchorTo<P>,
         {
-            fn move_anchor_to(&mut self, handle: Self::Anchor, target: AbsolutePosition<U>) {
-                self.rope.move_anchor_to(handle, target);
+            fn try_move_anchor_to(
+                &mut self,
+                handle: Self::Anchor,
+                target: P,
+            ) -> Result<(), MoveAnchorToError> {
+                self.rope.try_move_anchor_to(handle, target)
             }
+        }
 
-            fn move_anchor_by(&mut self, handle: Self::Anchor, offset: TextOffset<U>) {
-                self.rope.move_anchor_by(handle, offset);
+        impl<U: TextUnit> MoveAnchorBy<U> for $wrapper
+        where
+            $rope: MoveAnchorBy<U>,
+        {
+            fn try_move_anchor_by(
+                &mut self,
+                handle: Self::Anchor,
+                offset: TextOffset<U>,
+            ) -> Result<(), MoveAnchorByError> {
+                self.rope.try_move_anchor_by(handle, offset)
             }
         }
     };
