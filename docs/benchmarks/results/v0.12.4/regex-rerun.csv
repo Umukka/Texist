@@ -1,0 +1,7 @@
+revision,case,operations_per_sample,samples,min_ns,median_ns,max_ns
+baseline,regex_overlap,1,9,1138513971.0,1184799539.0,1242700974.0
+baseline,regex_overlap_whole_word,1,9,1166866102.0,1194554624.0,1278923168.0
+baseline,regex_whole_word_rejected_ends,1,9,4506095.0,4626643.0,7688194.0
+fallback,regex_overlap,1,9,198161.0,204394.0,209113.0
+fallback,regex_overlap_whole_word,1,9,549005.0,552051.0,563844.0
+fallback,regex_whole_word_rejected_ends,1,9,4493579.0,4704495.0,8824365.0

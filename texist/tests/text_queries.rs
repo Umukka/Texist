@@ -257,3 +257,19 @@ fn rightmost_regex_handles_long_runs_of_overlapping_matches() {
         Some(span(0, size))
     );
 }
+
+#[cfg(feature = "regex")]
+#[test]
+fn rightmost_whole_word_regex_finds_earlier_matches_after_rejections() {
+    let text = "ok ok a a a a xz";
+    let rope = RopeFenwick2D::with_chunk_size(text, ByteUnit::size(4));
+    let range = span(0, text.len() as u32);
+    assert_eq!(
+        rope.find_last(range.clone(), Pattern::new("ok|a .*x", true, true, true)),
+        Some(span(3, 5))
+    );
+    assert_eq!(
+        rope.find_last(range, Pattern::new("a .*x", true, true, true)),
+        None
+    );
+}

@@ -534,7 +534,10 @@ fn regex_last(rope: &impl QueryChunks, span: MatchSpan, pattern: Pattern<'_>) ->
     let first = regex.find(&text)?;
     let mut upper = text.len();
     let mut boundaries = WordBoundaries::default();
-    loop {
+    // Most patterns resolve on the first lookup. Allow one retry for a match
+    // inside a word, then scan forward to avoid repeatedly bisecting the
+    // same haystack when many matches fail the whole-word check.
+    for _ in 0..2 {
         if upper < first.start() {
             return None;
         }
@@ -547,8 +550,29 @@ fn regex_last(rope: &impl QueryChunks, span: MatchSpan, pattern: Pattern<'_>) ->
 
         // Skip starts that cannot pass the whole-word filter. Keep the
         // original haystack so anchors and look-around retain their context.
-        upper = (boundaries.start.previous(rope, start)?.checked_sub(base)?) as usize;
+        upper = boundaries.start.previous(rope, start)?.checked_sub(base)? as usize;
     }
+
+    // Preserve overlap and regex preference by advancing one scalar from
+    // each match start. Keep the full haystack for span-relative assertions.
+    let mut found = first;
+    let mut last = None;
+    while found.start() <= upper {
+        let start = base + found.start() as u32;
+        let end = base + found.end() as u32;
+        if boundaries.contains_match(rope, start, end) {
+            last = Some(match_span(start, end));
+        }
+        let next = scalar_after(&text, found.start());
+        if next > upper {
+            break;
+        }
+        let Some(candidate) = regex.find_at(&text, next) else {
+            break;
+        };
+        found = candidate;
+    }
+    last
 }
 
 #[cfg(feature = "regex")]
@@ -597,12 +621,6 @@ fn regex_matches<'a>(
     };
     let mut next = 0;
     let mut previous_end = None;
-    let scalar_after = |text: &str, at: usize| {
-        text[at..]
-            .chars()
-            .next()
-            .map_or(text.len() + 1, |ch| at + ch.len_utf8())
-    };
     std::iter::from_fn(move || {
         let regex = regex.as_ref()?;
         while next <= haystack.len() {
@@ -625,6 +643,14 @@ fn regex_matches<'a>(
         }
         None
     })
+}
+
+#[cfg(feature = "regex")]
+fn scalar_after(text: &str, at: usize) -> usize {
+    text[at..]
+        .chars()
+        .next()
+        .map_or(text.len() + 1, |ch| at + ch.len_utf8())
 }
 
 fn build_prefixes<T: Copy + Eq>(needle: &[T]) -> Vec<usize> {
