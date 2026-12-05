@@ -10,6 +10,3 @@ pub mod edit_history;
 pub mod fenwick;
 pub mod model;
 pub mod sumtree;
-
-/// The boundary subdivision tree. Its canonical module is [sumtree::bst].
-pub use sumtree::bst;

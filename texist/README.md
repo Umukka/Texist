@@ -1,16 +1,16 @@
 # Texist
 
 Texist provides UTF-8 ropes, persistent anchors, and edit history for Rust
-editors. Rope APIs use typed byte, Unicode scalar, or UTF-16 coordinates.
+editors. Rope APIs use typed coordinates for bytes, Unicode scalars,
+UTF-16 code units, and grapheme clusters.
 Line-aware variants also support line lookup and viewport reads.
 
 ## Installation
 
-Texist 0.12 requires Rust 1.95 or later. Add it to your dependencies.
+Texist requires Rust 1.95 or later. Add the published crate with Cargo.
 
-```toml
-[dependencies]
-texist = "0.12"
+```sh
+cargo add texist
 ```
 
 ## Edit a rope
@@ -83,23 +83,15 @@ independent anchors in a `BoundsSpan`.
 Import concrete types directly from `texist::backends`. Shared types and
 traits are available under `texist::model`.
 
-| Import | Use |
+| What you need | Start with |
 | --- | --- |
-| `backends::{AdaptiveSumTreeRope1D, AdaptiveSumTreeRope2D}` | Store text in adaptive chunks. |
-| `backends::{RopeBst1D, RopeBst2D}` | Store text with anchors backed by stable tree boundaries. |
-| `backends::{AnchoredAdaptiveSumTreeRope1D, AnchoredAdaptiveSumTreeRope2D}` | Store text with packed anchors in each leaf. |
-| `backends::{FixedSumTreeRope1D, FixedSumTreeRope2D}` | Store text in fixed-depth SumTree slots. |
-| `backends::{AnchoredFixedSumTreeRope1D, AnchoredFixedSumTreeRope2D}` | Store text with anchors in fixed-depth SumTree slots. |
-| `backends::{AdaptiveSumTreeAnchor1D, FixedSumTreeAnchor1D, FixedSumTreeAnchor2D}` | Maintain anchors for external text. The fixed-depth 2D variant accepts LF offsets. |
-| `backends::{RopeFenwick1D, RopeFenwick2D}` | Store text in fixed-identity chunks indexed by a Fenwick tree. |
-| `backends::{AnchoredRopeFenwick1D, AnchoredRopeFenwick2D}` | Store text and anchors in fixed-identity chunks indexed by a Fenwick tree. |
-| `backends::{StructuralAnchorBst1D, StructuralAnchorBst2D}` | Maintain tree-backed anchors for external text. Supply line metadata to the 2D variant. |
-| `backends::{AnchorPool1D, AnchorPool2D}` | Store absolute byte anchors for external text. The 2D variant also indexes caller-supplied LF metadata. |
-| `backends::{AnchorFenwick1D, AnchorFenwick2D}` | Maintain byte anchors for external text in fixed chunks. The 2D variant also indexes caller-supplied LF metadata. |
+| Text storage | `AdaptiveSumTreeRope2D` |
+| Text storage and anchors | `AnchoredAdaptiveSumTreeRope2D` |
+| Anchors for a buffer you own | `AnchorPool2D` |
 
-The `1D` rope aliases index offsets. The `2D` rope aliases also maintain LF
-line metadata. Particular position forms and conversions depend on the
-backend's capability implementations.
+Use a 2D variant when you need LF line lookups. See the project docs for
+the full backend list, constructor choices, and storage trade-offs.
+[Choosing a backend](https://codeberg.org/umukka/Texist/src/branch/main/docs/guides/choosing-a-backend.md)
 
 For external text, apply the same edit to your text buffer and anchor index.
 Byte-oriented indexes accept `StructuralEdit` and `StructuralEditBatch` via

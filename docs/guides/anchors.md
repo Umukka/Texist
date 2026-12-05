@@ -19,8 +19,9 @@ Use `AnchorDeleteBehaviour::Destroy` for a marker that should expire
 when its text is removed. At the start of a deletion, `Before` survives
 and `After` is covered. At the end, `After` survives and `Before` is covered.
 For replacements, a covered anchor that collapses follows its affinity
-around the replacement text. Track which application objects an edit can invalidate. A checked lookup
-can report a vacant slot, and a later allocation can reuse that slot.
+around the replacement text. Track which application objects an edit can
+invalidate. A checked lookup can report a vacant slot, and a later
+allocation can reuse that slot.
 Keep handles with their originating model and retire them when they die.
 [Complete lifetime rules](../semantics.md#anchors)
 
@@ -39,6 +40,32 @@ can reposition that anchor at any valid target boundary.
 Use `try_move_anchor_to` and `try_move_anchor_by` to handle invalid or
 sentinel source handles and invalid target positions. The plain wrappers
 panic on error.
+
+This moves a caret one grapheme to the right, past the base letter and
+its combining accent in one step.
+
+```rust
+use texist::{
+    backends::AnchoredAdaptiveSumTreeRope2D,
+    model::{
+        PositionResolution,
+        anchor::{AnchorAffinity, AnchorDeleteBehaviour, CreateAnchor, MoveAnchorBy},
+        unit::{ByteUnit, GraphemeUnit},
+    },
+};
+
+let mut rope = AnchoredAdaptiveSumTreeRope2D::from_text("e\u{301}x");
+let caret = CreateAnchor::create_anchor(
+    &mut rope,
+    ByteUnit::position(0),
+    AnchorAffinity::After,
+    AnchorDeleteBehaviour::Collapse,
+);
+
+rope.try_move_anchor_by(caret, GraphemeUnit::offset(1)).unwrap();
+let position = PositionResolution::<_, ByteUnit>::resolve_position(&rope, caret);
+assert_eq!(position, ByteUnit::position(3));
+```
 
 ## Track a range
 

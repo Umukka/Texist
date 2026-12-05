@@ -4,12 +4,15 @@ Choose a unit at the boundary of each operation. Bytes match Rust string
 indices, Unicode scalars match `str::chars()`, and UTF-16 units are useful
 when an external protocol counts 16-bit code units.
 
-| Unit | Example positions around the emoji in `a🙂é` | Document length |
-| --- | --- | ---: |
-| `ByteUnit` | 1 through 5 | 7 |
-| `CharUnit` | 1 through 2 | 3 |
-| `Utf16Unit` | 1 through 3 | 4 |
-| `GraphemeUnit` | 1 through 2 | 3 |
+The table uses `a👩🏽‍🔬c` and counts positions from zero. Both listed offsets
+are valid boundaries for replacing the emoji.
+
+| Unit | Before emoji | After emoji | End of text |
+| --- | ---: | ---: | ---: |
+| `ByteUnit` | 1 | 16 | 17 |
+| `CharUnit` | 1 | 5 | 6 |
+| `Utf16Unit` | 1 | 8 | 9 |
+| `GraphemeUnit` | 1 | 2 | 3 |
 
 A Unicode scalar can use multiple bytes or two UTF-16 units. An extended
 grapheme cluster can contain several scalars, such as `e` followed by a

@@ -12,7 +12,7 @@ also needs handles for carets, diagnostics, folds, or ranges.
 | Byte anchors over external text | `AnchorPool1D/2D`, `StructuralAnchorBst1D/2D`, `AdaptiveSumTreeAnchor1D`, `FixedSumTreeAnchor1D/2D`, `AnchorFenwick1D/2D` |
 
 Use a 2D alias for row or line queries. Text ropes support byte, Unicode scalar,
-and UTF-16 offsets in both dimensions. External-text anchor models use byte
+UTF-16, and grapheme offsets in both dimensions. External-text anchor models use byte
 coordinates. With a 2D external-text model, include replacement LF offsets
 when you apply structural edits. See the [coordinate guide](coordinates.md)
 and [external text storage example](../../texist/examples/external_text_storage.rs).

@@ -41,11 +41,12 @@ text. The returned `TextSnapshot` supports typed span reads, line queries,
 and writing to a stream. Anchor operations act on the live rope.
 
 Capturing a snapshot shares the root of a balanced text tree in constant
-time. Snapshot reads use subtree summaries to seek in logarithmic time and
-then visit the chunks they need. Edits rebuild affected chunks and share
+time. Byte, scalar, and UTF-16 reads use subtree summaries to reach a starting
+chunk in logarithmic time. Edits rebuild affected chunks and share
 untouched subtrees with older snapshots. Each wrapper maintains a separate
 text tree alongside its live rope. The standalone 2D Fixed SumTree wrapper
-mirrors live slots in that tree; the other wrappers use their own UTF-8 chunks.
+mirrors live slots in that tree. The other wrappers use their own UTF-8
+chunks. [Persistent snapshot tree](../data-structures/snapshot_tree.md)
 
 The [anchored adaptive rope](anchored_adaptive_sumtree.md) uses adaptive
 leaves and has a separate anchor migration policy.

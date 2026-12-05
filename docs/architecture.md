@@ -3,9 +3,10 @@
 Texist provides storage and positional state for applications that already own
 their editor event loop. Its public traits describe capabilities so a caller
 can depend on the operations it uses. The concrete models are exported directly
-from `backends`. The underlying trees are available under `bst`, `sumtree`, and
-`fenwick`.
-[Crate modules](../texist/src/lib.rs)
+from `backends`. Import the boundary subdivision tree from
+`texist::sumtree::bst`. Adaptive and fixed SumTrees are under `texist::sumtree`,
+and the Fenwick tree is under `texist::fenwick`.
+[BST module](../texist/src/sumtree/bst.rs) · [Crate modules](../texist/src/lib.rs)
 
 The implementation files are grouped by tree family under `backends/sumtree/bst`,
 `backends/fenwick`, and `backends/sumtree`. UTF-8 measurements and chunk
@@ -21,6 +22,9 @@ types depend on the backend. Apply the same principle to line and anchor
 capabilities when writing generic editor code. [Model module](../texist/src/model/mod.rs)
 
 ## Storage and anchors
+
+Snapshot wrappers keep a [persistent snapshot tree](data-structures/snapshot_tree.md)
+alongside the live rope to preserve earlier versions of the text.
 
 | Layer | Responsibility |
 | --- | --- |

@@ -2,6 +2,16 @@
 
 Version history for Texist.
 
+## 0.13.0
+
+- Added `GraphemeUnit` to read, resolve, and edit text in extended grapheme
+  clusters across rope chunks. [Coordinate guide](docs/guides/coordinates.md)
+- Replaced `MoveAnchor` with `MoveAnchorTo` for target positions and
+  `MoveAnchorBy` for relative moves. The checked methods report invalid
+  handles or positions, and relative moves clamp at document edges.
+  [Anchor guide](docs/guides/anchors.md#move-an-anchor)
+- Use `texist::sumtree::bst` for imports that previously used `texist::bst`.
+
 ## 0.12.4
 
 - Added `EditRecord::from_transaction` to preserve replay order when

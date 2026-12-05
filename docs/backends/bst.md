@@ -2,7 +2,7 @@
 
 `RopeBst1D` and `RopeBst2D` store UTF-8 text and retain anchors at stable
 tree boundaries. Construct either rope with `from_text`. Both support
-byte, Unicode scalar, and UTF-16 offsets. Use the 2D alias for row and
+byte, Unicode scalar, UTF-16, and grapheme offsets. Use the 2D alias for row and
 line lookup.
 
 `StructuralAnchorBst1D` tracks byte anchors over external text. Initialize it
