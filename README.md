@@ -52,14 +52,13 @@ Use the edit history guide to add undo and redo. [Anchors and tracked ranges](do
 Texist benchmarks standalone text operations, anchor-only editor sessions, and
 sessions that combine text and anchors.
 
-| Workload | 0.12.3 observations |
+| Structural medium workload | 0.13.0 observations |
 | --- | --- |
-| Text queries | Collecting 4,096 exact matches took 98–179 µs across the four Texist ropes. Finding the rightmost exact match took 1.32–2.86 µs. |
-| Editor tail latency | On structural medium, combined-editor all-action p99 was 21.6 µs for Anchored Adaptive SumTree and 24.3 µs for Rope BST. |
+| Combined editor | Rope BST completed the session in 6.33 ms with a 23.77 µs action p99. Anchored Fixed SumTree had a 27.46 µs p99 and used 1.03 MiB of peak operation heap versus 3.03 MiB for Rope BST. |
+| Anchor only | Fenwick completed the session in 1.48 ms, the fastest in this run. |
+| Rope only | Crop completed the edit workload in 1.09 ms. Fenwick was the fastest Texist rope at 1.39 ms. |
 
-The 0.12.3 report focuses on text query changes and the new tail latency
-profile. Earlier reports cover the full benchmark suites.
-[0.12.3 results](docs/benchmarks/results/v0.12.3/results.md) ·
+[0.13.0 results](docs/benchmarks/results/v0.13.0/results.md) ·
 [All benchmark results](docs/benchmarks/results/README.md) ·
 [Methodology and reproduction](docs/benchmarks/methodology.md)
 
